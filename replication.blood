@@ -6,8 +6,10 @@ namespace bredis
 // `is_replica` after PSYNC. Every mutating command is serialised once (the
 // same deterministic form the AOF uses: `alt` rewrites for SPOP/expiry/etc.,
 // SELECT framing per database) into the replication backlog and appended to
-// each replica's outbox, in order. Full sync sends a snapshot generated on
-// the serving thread (clients wait, as with SAVE; documented in README).
+// each replica's outbox, in order. Full sync forks a snapshot child (see
+// disk.blood); stream bytes written meanwhile buffer on the pending
+// replica and follow the snapshot. If another child is already running,
+// the snapshot is generated on the serving thread instead of queueing.
 //
 // Replica side: one outbound connection owned by the event loop in
 // main.blood, driven by the state machine here. Handshake is sequential
@@ -20,18 +22,30 @@ namespace bredis
 // fed through the backlog do.
 
 /// Bytes of backlog kept for partial resync.
-priv fn backlog_size(s: State) -> u64 { memory(setting(s, "repl-backlog-size")) ?? 1048576 }
+priv fn backlog_size(s: State) -> u64 { s.backlog_cap }
+
+/// Live backlog bytes (excluding the dead prefix before `backlog_head`).
+priv fn backlog_len(s: State) -> u64 { s.backlog.len() - s.backlog_head }
 
 /// Appends stream bytes to the backlog, trimming to the configured size.
-/// `end` is the stream offset just past these bytes.
+/// `end` is the stream offset just past these bytes. Trimming advances
+/// `backlog_head` rather than shifting the buffer: consume() memmoves the
+/// whole backlog, so trimming per write once the backlog filled cost
+/// ~22 us per SET (44k SET/s pipelined, measured 1 Jan 2027). The dead
+/// prefix is compacted away only when it is at least 1 MiB and at least
+/// the live length, so compaction moves at most one byte per byte written.
 priv fn feed_backlog(mut s: State, bytes: [u8], end: u64) {
-    if s.backlog.len() == 0 { s.backlog_first = end - bytes.len() }
+    if backlog_len(s) == 0 { s.backlog_first = end - bytes.len() }
     s.backlog.push_bytes(bytes)
     let cap = backlog_size(s)
-    if s.backlog.len() > cap {
-        let excess = s.backlog.len() - cap
-        s.backlog.consume(excess)
+    if backlog_len(s) > cap {
+        let excess = backlog_len(s) - cap
+        s.backlog_head += excess
         s.backlog_first += excess
+        if s.backlog_head >= 1048576 && s.backlog_head >= backlog_len(s) {
+            s.backlog.consume(s.backlog_head)
+            s.backlog_head = 0
+        }
     }
 }
 
@@ -43,6 +57,11 @@ priv fn feed_replicas(mut s: State, bytes: [u8]) {
             s.clients[i].outbox.push_bytes(bytes)
             if s.clients[i].outbox.len() > 268435456 { s.clients[i].closing = true }
             s.flush.push(i)
+        } else if s.clients[i].open && s.clients[i].sync_pending {
+            // Its snapshot is being written by a child; these bytes
+            // follow the snapshot when it lands.
+            s.clients[i].sync_buf.push_bytes(bytes)
+            if s.clients[i].sync_buf.len() > 268435456 { s.clients[i].closing = true }
         }
     }
 }
@@ -56,13 +75,46 @@ priv fn propagate_raw(mut s: State, bytes: [u8], count: bool) {
         return
     }
     if count { s.repl_offset += bytes.len() }
+    // No replica has ever connected and we follow no primary: there is no
+    // backlog to feed and nobody to send to (Redis creates the backlog on
+    // the first replica). The offset above still advances, so a later
+    // full sync reports the same offset as if every byte had been fed.
+    if !s.backlog_active && s.master_host.len() == 0 { return }
     feed_backlog(mut s, bytes, s.repl_offset)
     feed_replicas(mut s, bytes)
+}
+
+/// Decimal digits of `n` (n >= 0).
+priv fn digits(n: u64) -> u64 {
+    let d: u64 = 1
+    let m = n
+    while m >= 10 { m /= 10; d += 1 }
+    d
+}
+
+/// Length of `a` serialised as a RESP array of bulk strings, as
+/// push_command writes it, without building it.
+priv fn resp_len(a: Args) -> u64 {
+    let n = 1 + digits(a.len()) + 2
+    for i in 0..a.len() { n += 1 + digits(a.at(i).len()) + 2 + a.at(i).len() + 2 }
+    n
 }
 
 /// Serialises one command (with SELECT framing when the database changes)
 /// into the replication stream.
 priv fn propagate_cmd(mut s: State, a: Args) {
+    // Standalone primary, no replica ever: count the stream bytes without
+    // serialising them (see propagate_raw). Deferred (MULTI) commands still
+    // serialise, so the wrapped length propagate_raw counts stays exact.
+    if !s.backlog_active && s.master_host.len() == 0 && !s.repl_defer {
+        if s.repl_db != s.cur.to_i64() {
+            s.repl_db = s.cur.to_i64()
+            // *2\r\n $6\r\nSELECT\r\n $<digits>\r\n<cur>\r\n
+            s.repl_offset += 4 + 4 + 6 + 2 + 1 + digits(s.cur) + 2 + digits(s.cur) + 2
+        }
+        s.repl_offset += resp_len(a)
+        return
+    }
     let r = Reply { buf: std.bytes.Bytes.new() }
     if s.repl_db != s.cur.to_i64() {
         s.repl_db = s.cur.to_i64()
@@ -135,6 +187,7 @@ priv fn cmd_wait_repl(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
 
 priv fn mark_replica(mut s: State, ack: u64) {
     let c = s.cid
+    s.backlog_active = true
     s.clients[c].is_replica = true
     s.clients[c].repl_ack = ack
     s.clients[c].repl_since = s.now
@@ -144,9 +197,21 @@ priv fn mark_replica(mut s: State, ack: u64) {
 
 /// Full sync: +FULLRESYNC, then the snapshot as a bulk string with no
 /// trailing CRLF, exactly as Redis frames it for a replica that did not
-/// announce the EOF capability. Snapshot generation blocks the serving
-/// thread, as SAVE does.
+/// announce the EOF capability. The snapshot is written by a forked
+/// child (see disk.blood): the replica waits, writes meanwhile collect
+/// in its `sync_buf`, and snapshot + buffered stream are sent when the
+/// child lands. When another child is already running the snapshot is
+/// generated on the serving thread instead, as SAVE does, rather than
+/// queueing the replica behind it.
 priv fn full_sync(mut s: State, mut r: Reply) {
+    if s.child_pid == 0 && !s.bgsave_want && !s.rewrite_want && !s.sync_want {
+        s.sync_want = true
+        s.sync_old = false
+        s.sync_client = s.cid.to_i64()
+        s.sync_client_id = s.clients[s.cid].id
+        s.save_soon = true
+        return
+    }
     let snap = snapshot(s)
     r.buf.push_str("+FULLRESYNC ${s.repl_id} ${s.repl_offset}\r\n")
     r.buf.push_str("$$${snap.len()}\r\n")
@@ -154,7 +219,7 @@ priv fn full_sync(mut s: State, mut r: Reply) {
     mark_replica(mut s, s.repl_offset)
     s.sync_full += 1
     s.repl_db = -1
-    if s.backlog.len() == 0 { s.backlog_first = s.repl_offset }
+    if backlog_len(s) == 0 { s.backlog_first = s.repl_offset }
 }
 
 priv fn cmd_psync(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
@@ -176,15 +241,15 @@ priv fn cmd_psync(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     if want > 0 && (want_id == s.repl_id || want_id == s.repl_id2) {
         let from = (want - 1).to_u64()
         let id_ok = want_id == s.repl_id || (s.second_offset >= 0 && from <= s.second_offset.to_u64())
-        if id_ok && from >= s.backlog_first && from <= s.repl_offset {
+        if id_ok && s.backlog_active && from >= s.backlog_first && from <= s.repl_offset {
             if want_id == s.repl_id {
                 r.buf.push_str("+CONTINUE\r\n")
             } else {
                 r.buf.push_str("+CONTINUE ${s.repl_id}\r\n")
             }
             let skip = from - s.backlog_first
-            if skip < s.backlog.len() {
-                r.buf.push_bytes(s.backlog.view_of()[skip..])
+            if skip < backlog_len(s) {
+                r.buf.push_bytes(s.backlog.view_of()[(s.backlog_head + skip)..])
             }
             mark_replica(mut s, from)
             s.repl_db = -1
@@ -199,12 +264,20 @@ priv fn cmd_psync(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
 
 priv fn cmd_sync(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
     // Old-style SYNC: just the snapshot bulk string, then the stream.
+    if s.child_pid == 0 && !s.bgsave_want && !s.rewrite_want && !s.sync_want {
+        s.sync_want = true
+        s.sync_old = true
+        s.sync_client = s.cid.to_i64()
+        s.sync_client_id = s.clients[s.cid].id
+        s.save_soon = true
+        return .Ok(())
+    }
     let snap = snapshot(s)
     r.buf.push_str("$$${snap.len()}\r\n")
     r.buf.push_bytes(snap.view_of())
     mark_replica(mut s, s.repl_offset)
     s.sync_full += 1
-    if s.backlog.len() == 0 { s.backlog_first = s.repl_offset }
+    if backlog_len(s) == 0 { s.backlog_first = s.repl_offset }
     .Ok(())
 }
 
@@ -274,6 +347,7 @@ priv fn set_replicaof(mut s: State, host: str, port: u64) {
         s.master_replid = ""
         s.repl_offset = 0
         s.backlog.clear()
+        s.backlog_head = 0
         s.backlog_first = 0
         s.repl_db = -1
     }
@@ -284,6 +358,9 @@ priv fn set_replicaof(mut s: State, host: str, port: u64) {
 }
 
 priv fn cmd_replicaof_repl(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if s.cl_enabled {
+        return .Err(.Msg("ERR REPLICAOF not allowed in cluster mode."))
+    }
     if s.fo_state > 0 {
         return .Err(.Msg("ERR REPLICAOF not allowed while failing over."))
     }
@@ -297,7 +374,7 @@ priv fn cmd_replicaof_repl(mut s: State, a: Args, mut r: Reply) -> Result<(), Fa
         return .Err(.Msg("ERR Invalid master port"))
     }
     let host = lossy(a.at(1))
-    if host == "127.0.0.1" && port.to_u64() == s.port {
+    if host == "127.0.0.1" && (port.to_u64() == s.port || (limit_of(s, "tls-port") > 0 && port.to_u64() == limit_of(s, "tls-port"))) {
         return .Err(.Msg("ERR Replica cannot replicate itself"))
     }
     set_replicaof(mut s, host, port.to_u64())
@@ -368,7 +445,8 @@ priv fn hs_send(mut s: State) {
         1 => queue_master(mut s, [bytes_of("PING")]),
         2 => {
             let announce = limit_of(s, "replica-announce-port")
-            queue_master(mut s, [bytes_of("REPLCONF"), bytes_of("listening-port"), bytes_of("${if announce > 0 { announce } else { s.port }}")])
+            let own = if setting(s, "tls-replication") == "yes" && limit_of(s, "tls-port") > 0 { limit_of(s, "tls-port") } else { s.port }
+            queue_master(mut s, [bytes_of("REPLCONF"), bytes_of("listening-port"), bytes_of("${if announce > 0 { announce } else { own }}")])
         },
         _ => queue_master(mut s, [bytes_of("REPLCONF"), bytes_of("capa"), bytes_of("psync2")]),
     }
@@ -545,7 +623,9 @@ priv fn finish_rdb(mut s: State, body: Vec<u8>) -> bool needs { lua.Host } {
         return false
     }
     s.repl_offset = s.fullresync_offset
+    s.backlog_active = true
     s.backlog.clear()
+    s.backlog_head = 0
     s.backlog_first = s.repl_offset
     s.repl_db = -1
     s.repl_state = 3
@@ -625,7 +705,7 @@ priv fn repl_info(s: State) -> str {
     if s.master_host.len() > 0 {
         let link = if s.repl_state == 3 { "up" } else { "down" }
         let down = if s.master_link_down_since > 0 { (s.now - s.master_link_down_since) / 1000 } else { 0 }
-        out.push("role:slave\r\nmaster_host:${s.master_host}\r\nmaster_port:${s.master_port}\r\nmaster_link_status:$link\r\nmaster_last_io_seconds_ago:${std.num.max((s.now - s.master_last_data_at) / 1000, 0)}\r\nmaster_sync_in_progress:${if s.repl_state == 2 { 1u64 } else { 0u64 }}\r\nslave_repl_offset:${s.repl_offset}\r\nslave_priority:100\r\nslave_read_only:${if setting(s, "replica-read-only") == "yes" { 1u64 } else { 0u64 }}\r\nmaster_replid:${s.master_replid}\r\nmaster_link_down_since_seconds:$down\r\n")
+        out.push("role:slave\r\nmaster_host:${s.master_host}\r\nmaster_port:${s.master_port}\r\nmaster_link_status:$link\r\nmaster_last_io_seconds_ago:${std.num.max((s.now - s.master_last_data_at) / 1000, 0)}\r\nmaster_sync_in_progress:${if s.repl_state == 2 { 1u64 } else { 0u64 }}\r\nslave_repl_offset:${s.repl_offset}\r\nslave_priority:${limit_of(s, "replica-priority")}\r\nslave_read_only:${if setting(s, "replica-read-only") == "yes" { 1u64 } else { 0u64 }}\r\nmaster_replid:${s.master_replid}\r\nmaster_link_down_since_seconds:$down\r\n")
     } else {
         out.push("role:master\r\n")
     }
@@ -638,7 +718,7 @@ priv fn repl_info(s: State) -> str {
             n += 1
         }
     }
-    out.push("master_failover_state:${match s.fo_state { 1 => "waiting-for-sync", 2 => "failover-in-progress", _ => "no-failover" }}\r\nmaster_replid:${s.repl_id}\r\nmaster_replid2:${s.repl_id2}\r\nmaster_repl_offset:${s.repl_offset}\r\nsecond_repl_offset:${s.second_offset}\r\nrepl_backlog_active:${if s.backlog.len() > 0 || replica_count(s) > 0 { 1u64 } else { 0u64 }}\r\nrepl_backlog_size:${backlog_size(s)}\r\nrepl_backlog_first_byte_offset:${s.backlog_first}\r\nrepl_backlog_histlen:${s.backlog.len()}\r\n")
+    out.push("master_failover_state:${match s.fo_state { 1 => "waiting-for-sync", 2 => "failover-in-progress", _ => "no-failover" }}\r\nmaster_replid:${s.repl_id}\r\nmaster_replid2:${s.repl_id2}\r\nmaster_repl_offset:${s.repl_offset}\r\nsecond_repl_offset:${s.second_offset}\r\nrepl_backlog_active:${if s.backlog_active { 1u64 } else { 0u64 }}\r\nrepl_backlog_size:${backlog_size(s)}\r\nrepl_backlog_first_byte_offset:${s.backlog_first}\r\nrepl_backlog_histlen:${backlog_len(s)}\r\n")
     out
 }
 
@@ -669,12 +749,17 @@ priv fn cmd_role_repl(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> 
 
 test "backlog trims and offsets" {
     let s = State.new(std.crypto.SipKey.from_bytes([3; 16]), 1)
-    s.config.insert("repl-backlog-size", "10")
+    s.backlog_cap = 10
+    // Before any replica connects, writes advance the offset only.
     propagate_raw(mut s, b"0123456789", true)
-    assert s.repl_offset == 10 && s.backlog_first == 0 && s.backlog.len() == 10
+    assert s.repl_offset == 10 && backlog_len(s) == 0
+    s.repl_offset = 0
+    s.backlog_active = true
+    propagate_raw(mut s, b"0123456789", true)
+    assert s.repl_offset == 10 && s.backlog_first == 0 && backlog_len(s) == 10
     propagate_raw(mut s, b"abcde", true)
-    assert s.repl_offset == 15 && s.backlog_first == 5 && s.backlog.len() == 10
-    assert s.backlog.view_of().eq(b"56789abcde")
+    assert s.repl_offset == 15 && s.backlog_first == 5 && backlog_len(s) == 10
+    assert s.backlog.view_of()[s.backlog_head..].eq(b"56789abcde")
 }
 
 // ---------- coordinated failover ----------
@@ -765,6 +850,9 @@ priv fn update_failover(mut s: State) {
 
 /// `FAILOVER [TO host port [FORCE]] [ABORT] [TIMEOUT milliseconds]`.
 priv fn cmd_failover(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if s.cl_enabled {
+        return .Err(.Msg("ERR FAILOVER not allowed in cluster mode. Use CLUSTER FAILOVER instead."))
+    }
     if a.len() == 2 && a.is(1, "abort") {
         if s.fo_state == 0 { return .Err(.Msg("ERR No failover in progress.")) }
         abort_failover(mut s)

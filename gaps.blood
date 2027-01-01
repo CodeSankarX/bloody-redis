@@ -199,7 +199,12 @@ priv fn acl_check(s: State, u: User, i: u64, a: Args) -> str {
     if !u.allcommands {
         let sub = if a.len() > 1 { "${spec.name}|${lower_str(a.at(1))}" } else { "" }
         let allowed = u.cmds.contains(spec.name) || (sub.len() > 0 && u.cmds.contains(sub))
-        let cats = if spec.name == "function" && a.len() > 1 {
+        let cats = if spec.name == "module" && a.len() > 1 {
+            match lower_str(a.at(1)) {
+                "load" | "loadex" | "unload" | "list" => "admin slow dangerous",
+                _ => "slow",
+            }
+        } else if spec.name == "function" && a.len() > 1 {
             match lower_str(a.at(1)) {
                 "load" | "delete" | "flush" | "restore" => "write slow scripting",
                 _ => "slow scripting",
@@ -443,6 +448,7 @@ priv fn track_reads(mut s: State, i: u64, a: Args) {
 
 /// Sends invalidation pushes for a changed key to tracking clients.
 priv fn track_invalidate(mut s: State, k: [u8]) {
+    if s.tracking_clients == 0 { return }
     for c in 0..s.clients.len() {
         if !s.clients[c].open || !s.clients[c].tracking { continue }
         if s.clients[c].track_noloop && c == s.cid { continue }
@@ -735,7 +741,8 @@ priv fn do_migrate(mut s: State) needs { std.sys.Net } {
         if !migrate_send(fd, [bytes_of("SELECT"), bytes_of("${job.db}")]) || !migrate_reply(fd).starts_with("+OK") { fail = "select" }
     }
     if fail.len() == 0 {
-        let words: Vec<Vec<u8>> = [bytes_of("RESTORE"), job.key.clone(), bytes_of("${job.ttl}"), job.payload.clone()]
+        let restore_cmd = if s.cl_enabled { "RESTORE-ASKING" } else { "RESTORE" }
+        let words: Vec<Vec<u8>> = [bytes_of(restore_cmd), job.key.clone(), bytes_of("${job.ttl}"), job.payload.clone()]
         if job.replace { words.push(bytes_of("REPLACE")) }
         if !migrate_send(fd, words) {
             fail = "io"
