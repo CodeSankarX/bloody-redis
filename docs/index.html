@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bloody-redis 🩸 — Redis, rewritten in Blood</title>
+<meta name="description" content="A Redis 7.0.0 server written in Blood. Same protocol, 230 of 240 commands, same RDB/AOF files — faster, and uses less memory.">
+<style>
+:root{
+  --bg:#0a0507; --bg2:#140a0e; --card:rgba(255,255,255,.04); --line:rgba(255,255,255,.09);
+  --text:#f5ecee; --muted:#b8a3a9; --red:#e11d48; --red2:#fb7185; --gold:#fbbf24;
+  --radius:20px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;line-height:1.6;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+a{color:var(--red2);text-decoration:none}
+a:hover{text-decoration:underline}
+.wrap{max-width:1080px;margin:0 auto;padding:0 24px}
+.glow{position:absolute;border-radius:50%;filter:blur(120px);opacity:.5;pointer-events:none}
+nav{position:sticky;top:0;z-index:10;backdrop-filter:blur(14px);background:rgba(10,5,7,.72);border-bottom:1px solid var(--line)}
+nav .wrap{display:flex;align-items:center;justify-content:space-between;height:64px}
+.logo{font-weight:800;font-size:1.15rem;letter-spacing:-.02em;color:var(--text)}
+.logo span{color:var(--red2)}
+.navlinks{display:flex;gap:26px;font-size:.92rem}
+.navlinks a{color:var(--muted)}
+.navlinks a:hover{color:var(--text);text-decoration:none}
+.btn{display:inline-block;padding:12px 24px;border-radius:999px;font-weight:650;font-size:.95rem;transition:transform .15s ease,box-shadow .15s ease}
+.btn:hover{text-decoration:none;transform:translateY(-1px)}
+.btn-primary{background:linear-gradient(135deg,var(--red),#9f1239);color:#fff;box-shadow:0 8px 32px rgba(225,29,72,.35)}
+.btn-ghost{border:1px solid var(--line);color:var(--text);background:var(--card)}
+header{position:relative;padding:110px 0 80px;text-align:center}
+.badge{display:inline-block;padding:6px 14px;border:1px solid rgba(251,113,133,.4);border-radius:999px;color:var(--red2);font-size:.82rem;font-weight:650;letter-spacing:.06em;text-transform:uppercase;background:rgba(225,29,72,.08)}
+h1{font-size:clamp(3rem,8vw,5.6rem);line-height:1.02;letter-spacing:-.035em;font-weight:850;margin:26px 0 18px}
+h1 .grad{background:linear-gradient(100deg,#fff 20%,var(--red2) 55%,var(--red) 90%);-webkit-background-clip:text;background-clip:text;color:transparent}
+.sub{font-size:clamp(1.05rem,2.4vw,1.3rem);color:var(--muted);max-width:720px;margin:0 auto 36px}
+.sub strong{color:var(--text)}
+.cta{display:flex;gap:14px;justify-content:center;flex-wrap:wrap}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;margin:64px 0 0}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:26px 18px}
+.stat .n{font-size:2rem;font-weight:820;letter-spacing:-.03em}
+.stat .n em{font-style:normal;color:var(--red2)}
+.stat .l{color:var(--muted);font-size:.88rem;margin-top:4px}
+section{padding:72px 0}
+h2{font-size:clamp(1.8rem,4vw,2.5rem);letter-spacing:-.03em;font-weight:800;margin-bottom:12px}
+.lede{color:var(--muted);max-width:760px;margin-bottom:36px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:28px}
+.card h3{font-size:1.08rem;margin-bottom:8px}
+.card p{color:var(--muted);font-size:.95rem}
+.card .icon{font-size:1.5rem;margin-bottom:14px;display:block}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;font-size:.94rem}
+th,td{padding:13px 16px;text-align:right;border-bottom:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left}
+th{color:var(--muted);font-weight:650;font-size:.82rem;text-transform:uppercase;letter-spacing:.05em;background:rgba(255,255,255,.03)}
+tr:last-child td{border-bottom:none}
+.win{color:var(--red2);font-weight:750}
+.loss{color:var(--gold);font-weight:750}
+.note{color:var(--muted);font-size:.88rem;margin-top:14px}
+pre{background:#0d0709;border:1px solid var(--line);border-radius:var(--radius);padding:24px;overflow-x:auto;font-size:.92rem;line-height:1.7}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.pill{display:inline-block;padding:4px 12px;border-radius:999px;border:1px solid var(--line);background:var(--card);font-size:.85rem;margin:0 6px 8px 0;color:var(--muted)}
+.pill.done{color:#fda4af;border-color:rgba(251,113,133,.35)}
+footer{border-top:1px solid var(--line);padding:44px 0 56px;color:var(--muted);font-size:.92rem;text-align:center}
+@media(max-width:640px){.navlinks{display:none}header{padding:72px 0 56px}th,td{padding:10px}}
+</style>
+</head>
+<body>
+<nav><div class="wrap">
+  <a class="logo" href="#">🩸 bloody<span>-redis</span></a>
+  <div class="navlinks">
+    <a href="#benchmarks">Benchmarks</a><a href="#ohlc">OHLC</a><a href="#features">Features</a><a href="#run">Run it</a>
+    <a href="https://github.com/CodeSankarX/bloody-redis">GitHub</a>
+  </div>
+</div></nav>
+
+<header>
+  <div class="glow" style="width:560px;height:560px;background:#9f1239;top:-220px;left:50%;transform:translateX(-50%)"></div>
+  <div class="wrap" style="position:relative">
+    <span class="badge">v1 released</span>
+    <h1>Redis, rewritten<br>in <span class="grad">Blood.</span></h1>
+    <p class="sub">Same protocol. <strong>230 of Redis's 240 commands.</strong> Same RDB and AOF files — each server reads the other's snapshots. <strong>Faster than Redis, and uses less memory.</strong></p>
+    <div class="cta">
+      <a class="btn btn-primary" href="https://github.com/CodeSankarX/bloody-redis">View on GitHub</a>
+      <a class="btn btn-ghost" href="https://github.com/CodeSankarX/bloody-redis/releases/tag/v1">Download v1</a>
+    </div>
+    <div class="stats">
+      <div class="stat"><div class="n">1.84<em>x</em></div><div class="l">SET throughput, pipelined (M5 Pro)</div></div>
+      <div class="stat"><div class="n">66<em>MB</em></div><div class="l">for 1M strings — Redis uses 108MB</div></div>
+      <div class="stat"><div class="n">3.89<em>x</em></div><div class="l">OHLC day-chart range query</div></div>
+      <div class="stat"><div class="n">230<em>/240</em></div><div class="l">Redis commands implemented</div></div>
+    </div>
+  </div>
+</header>
+
+<section id="why"><div class="wrap">
+  <h2>Why rebuild Redis?</h2>
+  <p class="lede">Infra is limited and costly. If the same server can handle ~2x the traffic just by rewriting in an optimised, secure language, that's worth trying. Earlier, rebuilding Redis would take months, so nobody would attempt it. Now that building with AI is easy, the experiment is cheap — so test it, and measure.</p>
+  <div class="grid">
+    <div class="card"><span class="icon">🩸</span><h3>Blood, not C</h3><p>Compiles to native code. Compile-time ownership checks, memory safety, no garbage collector, no lifetime parameters.</p></div>
+    <div class="card"><span class="icon">🔌</span><h3>Drop-in protocol</h3><p>Speaks RESP, reads and writes the same RDB snapshots and AOF logs as Redis 7.0. Point an existing client at it.</p></div>
+    <div class="card"><span class="icon">📏</span><h3>Measured, not claimed</h3><p>Benchmarked against real Redis with controls stated, profiled to find where time goes, and honest about the paths where Redis still wins.</p></div>
+  </div>
+</div></section>
+
+<section id="benchmarks"><div class="wrap">
+  <h2>Benchmarks</h2>
+  <p class="lede">Apple M5 Pro, <code>redis-benchmark</code>, 50 clients, 100,000 random keys, no persistence, medians of alternating rounds. One request at a time the two are level — network calls dominate there.</p>
+  <table>
+    <tr><th>Requests/s, 16 pipelined</th><th>Redis</th><th>bloody-redis</th><th></th></tr>
+    <tr><td>SET</td><td>749k</td><td>1,379k</td><td class="win">1.84x</td></tr>
+    <tr><td>GET</td><td>1,019k</td><td>1,325k</td><td class="win">1.30x</td></tr>
+    <tr><td>HSET</td><td>860k</td><td>1,354k</td><td class="win">1.57x</td></tr>
+    <tr><td>ZADD</td><td>380k</td><td>784k</td><td class="win">2.06x</td></tr>
+    <tr><td>MSET</td><td>160k</td><td>376k</td><td class="win">2.35x</td></tr>
+    <tr><td>LPOP</td><td>1,309k</td><td>1,843k</td><td class="win">1.41x</td></tr>
+  </table>
+  <p class="note">Controlled re-benchmark on a Linux VM (persistence off, maxmemory 0, io-threads 1): 1.12–1.27x pipelined SET/GET with 22–32% less server CPU per request. Kernel/network cost per request is identical — the whole gap is user-space command handling.</p>
+  <div style="height:28px"></div>
+  <table>
+    <tr><th>Memory, whole process</th><th>Redis</th><th>bloody-redis</th><th></th></tr>
+    <tr><td>1M strings</td><td>108 MB</td><td>66 MB</td><td class="win">0.6x</td></tr>
+    <tr><td>1M hash fields</td><td>76 MB</td><td>66 MB</td><td class="win">0.9x</td></tr>
+    <tr><td>1M set members</td><td>60 MB</td><td>50 MB</td><td class="win">0.8x</td></tr>
+    <tr><td>100k small hashes</td><td>33 MB</td><td>30 MB</td><td class="win">0.9x</td></tr>
+  </table>
+  <p class="note">Small collections are packed in Redis's own listpack and intset layouts. That was the hard part.</p>
+</div></section>
+
+<section id="ohlc"><div class="wrap">
+  <h2>OHLC market-data workload</h2>
+  <p class="lede">600,000 synthetic one-minute candles — 80 symbols × 20 days × 375 candles (NSE session). Identical command streams replayed to both servers. Sorted-set and hash work is where the gap widens.</p>
+  <table>
+    <tr><th>Phase</th><th>bloody-redis</th><th>Redis</th><th>Ratio</th></tr>
+    <tr><td>Ingest (hash schema)</td><td>418,585 /s</td><td>185,609 /s</td><td class="win">2.26x</td></tr>
+    <tr><td>Latest candle</td><td>772,947 /s</td><td>329,727 /s</td><td class="win">2.34x</td></tr>
+    <tr><td>Day-chart range, 375 candles</td><td>2,904 /s</td><td>1,221 /s</td><td class="win">2.38x</td></tr>
+    <tr><td>Day-chart range, compact schema</td><td>18,377 /s</td><td>4,727 /s</td><td class="win">3.89x</td></tr>
+    <tr><td>Update forming candle, compact</td><td>264,901 /s</td><td>291,651 /s</td><td class="loss">0.91x</td></tr>
+  </table>
+  <p class="note">Honest loss included: updating the forming candle in compact form is a path Redis wins. Schema choice mattered as much as server choice.</p>
+</div></section>
+
+<section id="features"><div class="wrap">
+  <h2>Production gaps, closing</h2>
+  <p class="lede">v1 filled the gaps that matter most for running it seriously — replication interop with real Redis is verified in both directions.</p>
+  <div>
+    <span class="pill done">✓ Replication (PSYNC, partial resync, WAIT)</span>
+    <span class="pill done">✓ maxmemory + eviction (8 policies)</span>
+    <span class="pill done">✓ ACL users</span>
+    <span class="pill done">✓ Unix sockets</span>
+    <span class="pill done">✓ CLIENT PAUSE / TRACKING</span>
+    <span class="pill done">✓ COMMAND DOCS</span>
+    <span class="pill done">✓ MIGRATE</span>
+    <span class="pill done">✓ RDB + AOF compatibility</span>
+    <span class="pill">Cluster</span>
+    <span class="pill">Sentinel</span>
+    <span class="pill">TLS</span>
+    <span class="pill">FUNCTION / FCALL</span>
+    <span class="pill">Modules</span>
+    <span class="pill">Non-blocking snapshots</span>
+  </div>
+  <p class="note">Still missing cluster, Sentinel and TLS — so not a production Redis replacement yet. The honest status is "closing the gaps".</p>
+</div></section>
+
+<section id="run"><div class="wrap">
+  <h2>Run it</h2>
+  <p class="lede">Needs the <a href="https://blood-lang.org">Blood</a> compiler.</p>
+  <pre><code>git clone https://github.com/CodeSankarX/bloody-redis
+cd bloody-redis
+blood build -o bredis
+./bredis --port 6400</code></pre>
+  <p class="note">Listens on 127.0.0.1 only. Settings are flags, as for <code>redis-server</code> — <code>--appendonly yes</code>, <code>--save ""</code>, <code>--requirepass ...</code>, <code>--replicaof host port</code>.</p>
+</div></section>
+
+<footer><div class="wrap">
+  <p>🩸 <strong>bloody-redis</strong> by <a href="https://github.com/CodeSankarX">Sankar K</a> · <a href="https://github.com/CodeSankarX/bloody-redis">GitHub</a> · <a href="https://github.com/CodeSankarX/bloody-redis/releases/tag/v1">v1 release</a></p>
+  <p style="margin-top:8px">Building the thing you depend on daily teaches you what docs don't.</p>
+</div></footer>
+</body>
+</html>
