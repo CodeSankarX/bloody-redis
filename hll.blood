@@ -100,8 +100,8 @@ priv fn hll_sparse(regs: Vec<u8>) -> Option<Vec<u8>> {
     .Some(move v)
 }
 
-priv fn hll_write(regs: Vec<u8>) -> Vec<u8> {
-    if hll_sparse(regs) is .Some(small) { return small.clone() }
+/// The dense form of these registers, whatever size it takes.
+priv fn hll_dense(regs: Vec<u8>) -> Vec<u8> {
     let v: Vec<u8> = Vec.zeroed_u8(HLL_SIZE)
     v.copy_from_slice(0, b"HYLL", 0, 4)
     // The top bit marks the cached count as stale.
@@ -113,6 +113,11 @@ priv fn hll_write(regs: Vec<u8>) -> Vec<u8> {
         if bits > 255 { v[at + 1] = v[at + 1] | (bits >> 8).to_u8() }
     }
     v
+}
+
+priv fn hll_write(regs: Vec<u8>) -> Vec<u8> {
+    if hll_sparse(regs) is .Some(small) { return small.clone() }
+    hll_dense(regs)
 }
 
 priv fn hll_sigma(p: f64) -> f64 {
@@ -215,4 +220,79 @@ test "registers survive packing" {
     for i in 0..HLL_REGS { regs[i] = if i % 977 < 6 { 3 } else { 0 } }
     assert hll_write(regs).len() < 100
     assert (hll_read(hll_write(regs)) is .Ok(few)) && few == regs
+}
+
+/// `PFDEBUG GETREG|DECODE|ENCODING|TODENSE <key>`. The key is looked up and checked before the
+/// subcommand is, as in Redis.
+priv fn cmd_pfdebug(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let .Some(raw) = string_at(mut s, a.at(2))? else {
+        return .Err(.Msg("ERR The specified key does not exist"))
+    }
+    let v = raw.to_vec()
+    let regs = hll_read(v)?
+    let sparse = v[4] == 1
+    if a.is(1, "getreg") {
+        if sparse {
+            set_string(mut s, a.at(2), hll_dense(regs), true)
+            s.dirty += 1
+        }
+        r.array(HLL_REGS)
+        for x in regs { r.count(x.to_u64()) }
+    } else if a.is(1, "decode") {
+        if !sparse { return .Err(.Msg("ERR HLL encoding is not sparse")) }
+        let out = ""
+        let at: u64 = 16
+        while at < v.len() {
+            let b = v[at].to_u64()
+            if b >> 6 == 0 {
+                out = "$out z:${(b & 63) + 1}"
+                at += 1
+            } else if b >> 6 == 1 {
+                out = "$out Z:${((b & 63) << 8) + v[at + 1].to_u64() + 1}"
+                at += 2
+            } else {
+                out = "$out v:${((b >> 2) & 31) + 1},${(b & 3) + 1}"
+                at += 1
+            }
+        }
+        r.text(if out.len() > 0 { out[1..].clone() } else { out })
+    } else if a.is(1, "encoding") {
+        r.status(if sparse { "sparse" } else { "dense" })
+    } else if a.is(1, "todense") {
+        if sparse {
+            set_string(mut s, a.at(2), hll_dense(regs), true)
+            s.dirty += 1
+        }
+        r.flag(sparse)
+    } else {
+        return .Err(.Msg("ERR Unknown PFDEBUG subcommand '${lossy(a.at(1))}'"))
+    }
+    .Ok(())
+}
+
+/// `PFSELFTEST`: dense packing round-trips, sparse and dense agree, and the count of a known
+/// number of distinct elements lands within the error Redis allows itself (5%). Redis runs the
+/// count check to ten million elements; a hundred thousand keeps the same check honest without
+/// stalling the server for seconds.
+priv fn cmd_pfselftest(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let regs: Vec<u8> = Vec.zeroed_u8(HLL_REGS)
+    for i in 0..HLL_REGS { regs[i] = s.rng.below(64).to_u8() }
+    let back = hll_read(hll_dense(regs))?
+    if back != regs { return .Err(.Msg("TESTFAILED Register encoding/decoding error")) }
+    let few: Vec<u8> = Vec.zeroed_u8(HLL_REGS)
+    for i in 0..100000u64 {
+        let (at, n) = hll_vote(int_bytes(i.to_i64()))
+        if n > few[at] { few[at] = n }
+    }
+    let sparse = hll_sparse(few)
+    if sparse is .Some(small) {
+        let back = hll_read(small)?
+        if back != few { return .Err(.Msg("TESTFAILED Sparse encoding/decoding error")) }
+    }
+    let counted = hll_count(few)
+    if counted < 95000 || counted > 105000 {
+        return .Err(.Msg("TESTFAILED Cardinality estimation error: counted $counted of 100000"))
+    }
+    r.ok()
+    .Ok(())
 }

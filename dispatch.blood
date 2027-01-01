@@ -163,14 +163,17 @@ priv fn call(mut s: State, i: u64, a: Args, mut r: Reply) needs { lua.Host } {
     }
     // A read-only replica refuses writes from ordinary clients; the master
     // link (and scripts/transactions it drives) is exempt.
+    let fn_write = s.commands.specs[i].name == "function" && a.len() > 1
+        && (a.is(1, "load") || a.is(1, "delete") || a.is(1, "flush") || a.is(1, "restore"))
     if s.master_host.len() > 0 && s.cid.to_i64() != s.master_slot && !s.applying_repl
-        && setting(s, "replica-read-only") == "yes" && s.commands.specs[i].flags & F_WRITE != 0 {
+        && setting(s, "replica-read-only") == "yes" && (s.commands.specs[i].flags & F_WRITE != 0 || fn_write) {
         s.stat_errors += 1
         r.err("READONLY You can't write against a read only replica.")
         return
     }
     // maxmemory: denyoom commands evict first, or fail OOM.
-    if s.maxmemory > 0 && s.commands.specs[i].flag_words.contains("denyoom") && !evict_if_needed(mut s) {
+    let fn_denyoom = s.commands.specs[i].name == "function" && a.len() > 1 && (a.is(1, "load") || a.is(1, "restore"))
+    if s.maxmemory > 0 && (s.commands.specs[i].flag_words.contains("denyoom") || fn_denyoom) && !evict_if_needed(mut s) {
         s.stat_errors += 1
         r.err(OOM)
         return

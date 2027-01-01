@@ -275,8 +275,8 @@ priv fn later(mut s: State, mut d: Disk) needs { std.sys.Fs, std.sys.Stdio } {
 
 /// Ten times a second: expiry, idle clients, save points and the log's upkeep.
 priv fn cron(mut s: State, mut d: Disk) needs { std.sys.Fs, lua.Host } {
-    replay_paused(mut s)
     repl_cron(mut s)
+    replay_paused(mut s)
     // A replica does not expire keys itself; the primary sends DEL.
     if s.master_host.len() == 0 { sweep(mut s) }
     s.pid = std.os.current_pid().to_u64()

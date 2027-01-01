@@ -199,13 +199,21 @@ priv fn acl_check(s: State, u: User, i: u64, a: Args) -> str {
     if !u.allcommands {
         let sub = if a.len() > 1 { "${spec.name}|${lower_str(a.at(1))}" } else { "" }
         let allowed = u.cmds.contains(spec.name) || (sub.len() > 0 && u.cmds.contains(sub))
+        let cats = if spec.name == "function" && a.len() > 1 {
+            match lower_str(a.at(1)) {
+                "load" | "delete" | "flush" | "restore" => "write slow scripting",
+                _ => "slow scripting",
+            }
+        } else {
+            spec.cats
+        }
         if !allowed {
-            for c in words_of(spec.cats) {
+            for c in words_of(cats) {
                 if u.cats.contains(c) { allowed = true }
             }
         }
         if u.deny_cmds.contains(spec.name) || (sub.len() > 0 && u.deny_cmds.contains(sub)) { allowed = false }
-        for c in words_of(spec.cats) {
+        for c in words_of(cats) {
             if u.deny_cats.contains(c) { allowed = false }
         }
         if !allowed { return "NOPERM this user has no permissions to run the '${spec.name}' command" }
@@ -374,6 +382,8 @@ priv fn commands_string(u: User) -> str {
 /// Whether the running command must wait out a CLIENT PAUSE.
 priv fn pause_holds(s: State, i: u64, a: Args) -> bool {
     if s.cid.to_i64() == s.master_slot { return false }
+    // A coordinated failover holds writes whatever CLIENT PAUSE says.
+    if s.fo_state > 0 && s.commands.specs[i].flags & F_WRITE != 0 { return true }
     if s.pause_until <= s.now { return false }
     let spec = s.commands.specs[i]
     if spec.name == "client" && a.len() > 1 && (a.is(1, "unpause") || a.is(1, "pause")) { return false }
@@ -383,6 +393,7 @@ priv fn pause_holds(s: State, i: u64, a: Args) -> bool {
 
 /// Replays commands held by a pause that has ended (or was lifted).
 priv fn replay_paused(mut s: State) needs { lua.Host } {
+    if s.fo_state > 0 { return }
     if s.pause_until > s.now { return }
     s.pause_until = 0
     for c in 0..s.clients.len() {
@@ -492,6 +503,44 @@ priv fn describe_docs(s: State, i: u64, mut r: Reply) {
 
 /// Key specifications for COMMAND INFO, from first/last/step (Redis 7 shape).
 priv fn describe_keyspecs(spec: Spec, mut r: Reply) {
+    if spec.name == "fcall" || spec.name == "fcall_ro" || spec.name == "eval" || spec.name == "evalsha"
+        || spec.name == "eval_ro" || spec.name == "evalsha_ro" {
+        let read_only = spec.name.ends_with("_ro")
+        r.array(1)
+        r.map(4)
+        r.text("notes")
+        r.text(if read_only {
+            "We cannot tell how the keys will be used so we assume the worst, RO and ACCESS"
+        } else {
+            "We cannot tell how the keys will be used so we assume the worst, RW and UPDATE"
+        })
+        r.text("flags")
+        r.set(if read_only { 2 } else { 3 })
+        r.status(if read_only { "RO" } else { "RW" })
+        r.status("access")
+        if !read_only { r.status("update") }
+        r.text("begin_search")
+        r.map(2)
+        r.text("type")
+        r.text("index")
+        r.text("spec")
+        r.map(1)
+        r.text("index")
+        r.int(2)
+        r.text("find_keys")
+        r.map(2)
+        r.text("type")
+        r.text("keynum")
+        r.text("spec")
+        r.map(3)
+        r.text("keynumidx")
+        r.int(0)
+        r.text("firstkey")
+        r.int(1)
+        r.text("keystep")
+        r.int(1)
+        return
+    }
     if spec.first <= 0 {
         r.array(0)
         return

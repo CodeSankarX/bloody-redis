@@ -1,8 +1,8 @@
 # bloody-redis 🩸
 
 A Redis 7.0.0 server written in Blood — formerly **bredis**, renamed after a LinkedIn commenter
-pointed out the better name. The binary is still built as `bredis`. It speaks the same protocol, runs 230 of Redis's 240
-commands, and reads and writes the same snapshot (RDB) and append-only (AOF) files.
+pointed out the better name. The binary is still built as `bredis`. It speaks the same protocol, runs all 240 of Redis's 240 top-level commands (counted as `COMMAND COUNT` counts them),
+ and reads and writes the same snapshot (RDB) and append-only (AOF) files.
 
 ## Run
 
@@ -196,7 +196,7 @@ Redis wins that path. Schema choice mattered as much as server choice.
 
 ## Production gaps: filled and remaining
 
-Filled (1 Jan 2027, tested in `tests/gaps.py` and `tests/replication.py` against real Redis 7.0.15):
+Filled (1 Jan 2027, tested in `tests/gaps.py`, `tests/replication.py` and `tests/remaining.py` against real Redis 7.0.15):
 
 - `maxmemory` + eviction: `--maxmemory`, `--maxmemory-policy`, `--maxmemory-samples`,
   `CONFIG GET/SET`, all eight policies (`noeviction`, `allkeys-lru`, `volatile-lru`,
@@ -233,16 +233,34 @@ Filled (1 Jan 2027, tested in `tests/gaps.py` and `tests/replication.py` against
   MULTI/EXEC, script effects propagate command by command); expiry and eviction
   deletions propagate too. Replica chaining works (applied bytes are forwarded raw).
   Interoperates with real Redis 7.0.15 in both directions, including partial resync
-  both ways. Honest limits: no diskless replication, no Sentinel/cluster failover,
+  both ways. Honest limits: no diskless replication, no Sentinel or cluster failover (coordinated `FAILOVER` between a primary and its replica works, including against real Redis in both directions),
   snapshot generation and RDB loading block the serving thread (as SAVE/startup do),
   the primary dial is blocking with a five-second connect timeout, hostnames other
   than `localhost` are not resolved, `min-replicas-to-write` is not implemented, and
   the replication offset counts from process start (Redis starts counting when the
   first replica creates the backlog).
 
+- Function libraries: `FUNCTION LOAD [REPLACE]`, `LIST [LIBRARYNAME pattern] [WITHCODE]`,
+  `DELETE`, `FLUSH`, `STATS`, `KILL`, `DUMP`/`RESTORE` (payloads restore on real Redis and
+  vice versa), and `FCALL`/`FCALL_RO` running Lua callbacks through the script engine, with
+  function flags (`no-writes`, `allow-oom`, `allow-stale`, `no-cluster`,
+  `allow-cross-slot-keys`) and descriptions. Libraries persist in RDB (opcode 245, read and
+  written) and AOF, replicate, and survive full sync. `FUNCTION KILL` answers `NOTBUSY` when
+  idle, as Redis does; a function running past the script step limit is ended the same way
+  scripts are. Error wording for Lua compile errors and the `@user_function` line suffix
+  differ in detail from Redis's Lua.
+- Coordinated failover: `FAILOVER [TO host port [FORCE]] [TIMEOUT ms]`, `FAILOVER ABORT`,
+  write pause while waiting, `master_failover_state` in `INFO replication`, and the
+  `PSYNC ... FAILOVER` handover — verified bredis-to-bredis and against real Redis in both
+  directions.
+- `PFDEBUG GETREG|DECODE|ENCODING|TODENSE` and `PFSELFTEST` (register packing round-trip,
+  sparse/dense agreement, and a 100,000-element cardinality check within 5%; Redis runs its
+  count check to ten million elements).
+
 Still missing:
 
-- Cluster mode, Sentinel, `FUNCTION`/`FCALL`, modules, TLS.
+- Cluster mode, Sentinel, modules, TLS. (`CLUSTER` and `MODULE` answer as Redis does with
+  cluster support disabled / no modules loaded, but there is no cluster mode or module API.)
 - Snapshots and log rewrites run on the serving thread, so clients wait meanwhile: about
   0.1 s for a million small keys.
 - Scripts: no `cmsgpack`, `struct`, `loadstring` or RESP3. One that runs about five seconds is ended,
