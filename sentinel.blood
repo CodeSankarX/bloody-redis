@@ -1,0 +1,1824 @@
+namespace bredis
+
+// Sentinel mode (`--sentinel`): monitor primaries, discover replicas and
+// peer Sentinels, detect subjective/objective down, elect a failover
+// leader by epoch vote, promote the best replica and reconfigure the
+// rest. The wire behaviour follows Redis 7.0's sentinel.c where it is
+// observable: PING every second (faster when down-after is small), INFO
+// every ten seconds, `__sentinel__:hello` published every two seconds on
+// each instance's command link and received on a second, subscribed
+// link, votes via SENTINEL IS-MASTER-DOWN-BY-ADDR, and the usual
+// `+sdown`/`+odown`/`+switch-master`/`+failover-state-*` pub/sub events.
+//
+// Outbound sockets live in the event loop (main.blood), two per node
+// (command + pub/sub) exactly as Redis's instanceLink does; everything
+// here is pure state work queued into per-link outboxes, so command
+// handlers and cron never dial. Nodes are never removed from the table,
+// only marked `gone`, which keeps link indices (and poll tokens) stable
+// across resets, removals and failovers.
+//
+// Configuration is by flags (`--sentinel-monitor "name host port
+// quorum"` and friends) or a minimal sentinel.conf (first positional
+// argument). Neither is rewritten: SENTINEL FLUSHCONFIG is accepted but
+// the file is left alone, so a restart re-reads the configured primary,
+// not a promoted one. That is the documented flags-mode trade-off.
+
+/// One monitored primary and its failover tuning.
+pub struct SentMaster {
+    name: str = ""
+    quorum: u64 = 1
+    down_after: i64 = 30000
+    failover_timeout: i64 = 180000
+    parallel_syncs: u64 = 1
+    auth_user: str = ""
+    auth_pass: str = ""
+    notif_script: str = ""
+    reconfig_script: str = ""
+    config_epoch: u64 = 0
+    /// Our vote for this master: who, and in which epoch.
+    leader: str = ""
+    leader_epoch: u64 = 0
+    vote_time: i64 = 0
+    /// 0 none, 1 wait_start, 2 select_slave, 3 send_slaveof_noone,
+    /// 4 wait_promotion, 5 reconf_slaves, 6 update_config.
+    failover_state: u64 = 0
+    failover_start: i64 = 0
+    failover_deadline: i64 = 0
+    /// Node index of the replica being promoted, -1 for none.
+    promoted: i64 = -1
+    manual: bool = false
+    old_host: str = ""
+    old_port: u64 = 0
+    last_ask_at: i64 = 0
+    gone: bool = false
+}
+
+/// One instance: the primary (kind 0), a replica (1) or a peer
+/// Sentinel (2) of master `master`.
+pub struct SentNode {
+    master: u64 = 0
+    kind: u64 = 0
+    host: str = ""
+    port: u64 = 0
+    runid: str = ""
+    gone: bool = false
+    disconnected: bool = true
+    s_down: bool = false
+    o_down: bool = false
+    /// A peer Sentinel reported this master down (SRI_MASTER_DOWN).
+    master_down: bool = false
+    /// For peer Sentinels: who they voted for, and in which epoch.
+    leader: str = ""
+    leader_epoch: u64 = 0
+    last_hello: i64 = 0
+    last_down_reply: i64 = 0
+    /// When the oldest unanswered PING was sent (0 = none pending).
+    ping_sent_at: i64 = 0
+    last_ok: i64 = 0
+    last_pong: i64 = 0
+    next_ping_at: i64 = 0
+    next_info_at: i64 = 0
+    next_hello_at: i64 = 0
+    info_refresh: i64 = 0
+    role_reported: str = ""
+    role_time: i64 = 0
+    s_down_since: i64 = 0
+    o_down_since: i64 = 0
+    priority: u64 = 100
+    offset: u64 = 0
+    master_host: str = ""
+    master_port: u64 = 0
+    master_link_ok: bool = true
+    master_link_down_time: i64 = 0
+    replica_announced: bool = false
+    info_cache: str = ""
+    promoted: bool = false
+    reconf_sent: bool = false
+    reconf_inprog: bool = false
+    reconf_done: bool = false
+    reconf_at: i64 = 0
+    force_failover: bool = false
+    created: i64 = 0
+}
+
+/// One outbound link. Node `i` owns links `2i` (commands) and `2i+1`
+/// (pub/sub hello). The socket itself is the event loop's.
+pub struct SentLink {
+    connected: bool = false
+    want_close: bool = false
+    retry_at: i64 = 0
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Command kinds awaiting a reply, oldest first.
+    pending: Vec<str> = []
+    tls: bool = false
+    tls_hs: bool = false
+    tls_want: u8 = 0
+    poll_want: u8 = 0
+    hs_deadline: i64 = 0
+    conn_at: i64 = 0
+}
+
+/// A notification / client-reconfig script waiting to be spawned.
+pub struct SentScript {
+    argv: Vec<str> = []
+    scheduled_at: i64 = 0
+}
+
+/// A parsed RESP reply from an outbound link.
+pub struct SentReply {
+    /// `+`, `-`, `:`, `$`, `*`, `_`.
+    kind: u8 = 0
+    text: str = ""
+    num: i64 = 0
+    items: Vec<SentReply> = []
+}
+
+priv fn sent_master_idx(s: State, name: str) -> Option<u64> {
+    for i in 0..s.sent_masters.len() {
+        if !s.sent_masters[i].gone && s.sent_masters[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sent_master_node(s: State, mi: u64) -> Option<u64> {
+    for i in 0..s.sent_nodes.len() {
+        if !s.sent_nodes[i].gone && s.sent_nodes[i].master == mi && s.sent_nodes[i].kind == 0 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sent_nodes_of(s: State, mi: u64, kind: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.sent_nodes.len() {
+        if !s.sent_nodes[i].gone && s.sent_nodes[i].master == mi && s.sent_nodes[i].kind == kind { out.push(i) }
+    }
+    out
+}
+
+priv fn sent_node_name(s: State, i: u64) -> str {
+    if s.sent_nodes[i].kind == 0 { s.sent_masters[s.sent_nodes[i].master].name.clone() } else { "${s.sent_nodes[i].host}:${s.sent_nodes[i].port}" }
+}
+
+priv fn sent_kind_word(kind: u64) -> str {
+    match kind { 0 => "master", 1 => "slave", _ => "sentinel" }
+}
+
+/// The `%@` instance description Redis puts in event messages.
+priv fn sent_desc(s: State, i: u64) -> str {
+    let n = s.sent_nodes[i]
+    let head = "${sent_kind_word(n.kind)} ${sent_node_name(s, i)} ${n.host} ${n.port}"
+    if n.kind == 0 { return head }
+    match sent_master_node(s, n.master) {
+        .Some(m) => "$head @ ${s.sent_masters[n.master].name} ${s.sent_nodes[m].host} ${s.sent_nodes[m].port}",
+        .None => head,
+    }
+}
+
+/// Publishes a Sentinel event on its channel, logs it, and queues the
+/// master's notification script when one is configured.
+priv fn sent_event(mut s: State, event: str, msg: str, mi: i64) {
+    let _ = publish(mut s, bytes_of(event), bytes_of(msg))
+    s.sent_log.push("$event $msg")
+    if mi >= 0 && s.sent_masters[mi.to_u64()].notif_script.len() > 0 {
+        s.sent_scripts.push(SentScript {
+            argv: [s.sent_masters[mi.to_u64()].notif_script.clone(), event.clone(), msg.clone()],
+            scheduled_at: s.now,
+        })
+    }
+}
+
+priv fn sent_node_event(mut s: State, event: str, i: u64, extra: str) {
+    let msg = if extra.len() > 0 { "${sent_desc(s, i)} $extra" } else { sent_desc(s, i) }
+    sent_event(mut s, event, msg, s.sent_nodes[i].master.to_i64())
+}
+
+/// Adds (or revives) a node and its two links. Returns its index.
+priv fn sent_add_node(mut s: State, mi: u64, kind: u64, host: str, port: u64) -> u64 {
+    for i in 0..s.sent_nodes.len() {
+        let n = s.sent_nodes[i]
+        if n.master == mi && n.kind == kind && n.host == host && n.port == port {
+            if n.gone {
+                s.sent_nodes[i].gone = false
+                s.sent_nodes[i].disconnected = true
+                s.sent_nodes[i].s_down = false
+                s.sent_nodes[i].o_down = false
+                s.sent_nodes[i].last_ok = s.now
+                s.sent_nodes[i].last_pong = s.now
+                s.sent_nodes[i].created = s.now
+            }
+            return i
+        }
+    }
+    s.sent_nodes.push(SentNode {
+        master: mi, kind, host: host.clone(), port,
+        disconnected: true, last_ok: s.now, last_pong: s.now,
+        role_time: s.now, created: s.now,
+        role_reported: if kind == 0 { "master" } else if kind == 1 { "slave" } else { "sentinel" },
+        replica_announced: kind == 1,
+    })
+    while s.sent_links.len() < s.sent_nodes.len() * 2 { s.sent_links.push(SentLink {}) }
+    s.sent_nodes.len() - 1
+}
+
+/// Starts monitoring a primary with the current flag defaults.
+priv fn sent_add_master(mut s: State, name: str, host: str, port: u64, quorum: u64) -> Result<u64, str> {
+    if sent_master_idx(s, name) is .Some(_) { return .Err("ERR Duplicate master name.") }
+    if quorum == 0 { return .Err("ERR Quorum must be 1 or greater.") }
+    if port == 0 || port > 65535 { return .Err("ERR Invalid port") }
+    if ipv4_bits(host) is .None { return .Err("ERR Invalid IP address or hostname specified") }
+    s.sent_masters.push(SentMaster {
+        name: name.clone(), quorum,
+        down_after: s.sent_def_down,
+        failover_timeout: s.sent_def_failover,
+        parallel_syncs: s.sent_def_parallel,
+        auth_user: s.sent_def_auth_user.clone(),
+        auth_pass: s.sent_def_auth_pass.clone(),
+        notif_script: s.sent_def_notif.clone(),
+        reconfig_script: s.sent_def_reconfig.clone(),
+    })
+    let mi = s.sent_masters.len() - 1
+    let ni = sent_add_node(mut s, mi, 0, host, port)
+    sent_node_event(mut s, "+monitor", ni, "quorum $quorum")
+    .Ok(mi)
+}
+
+/// Drops a node's links (the event loop closes the sockets) and marks
+/// it disconnected; it reconnects on the usual retry unless `gone`.
+priv fn sent_drop_links(mut s: State, i: u64) {
+    for k in 0..2u64 {
+        let li = i * 2 + k
+        if li < s.sent_links.len() {
+            s.sent_links[li].want_close = true
+            s.sent_links[li].pending = []
+            s.sent_links[li].inbox.clear()
+            s.sent_links[li].outbox.clear()
+        }
+    }
+    s.sent_nodes[i].disconnected = true
+    s.sent_nodes[i].ping_sent_at = 0
+}
+
+/// Queues one command on node `i`'s command link (or pub/sub link when
+/// `pc`), remembering what reply to expect. False when not connected.
+priv fn sent_queue(mut s: State, i: u64, pc: bool, kind: str, words: Vec<str>) -> bool {
+    let li = i * 2 + if pc { 1 } else { 0 }
+    if li >= s.sent_links.len() || !s.sent_links[li].connected || s.sent_links[li].want_close { return false }
+    if s.sent_links[li].pending.len() >= 100 { return false }
+    let r = Reply { buf: std.mem.take(mut s.sent_links[li].outbox) }
+    r.array(words.len())
+    for w in words { r.text(w) }
+    s.sent_links[li].outbox = move r.buf
+    s.sent_links[li].pending.push(kind.clone())
+    true
+}
+
+/// AUTH words for a link, or empty when no password is configured.
+/// Peer Sentinels use the sentinel-user/pass pair; data nodes use the
+/// master's auth-user/pass.
+priv fn sent_auth_words(s: State, i: u64) -> Vec<str> {
+    let user = ""
+    let pass = ""
+    if s.sent_nodes[i].kind == 2 {
+        user = s.sent_user.clone()
+        pass = s.sent_pass.clone()
+    } else {
+        user = s.sent_masters[s.sent_nodes[i].master].auth_user.clone()
+        pass = s.sent_masters[s.sent_nodes[i].master].auth_pass.clone()
+    }
+    if pass.len() == 0 { return [] }
+    if user.len() > 0 { ["AUTH", user, pass] } else { ["AUTH", pass] }
+}
+
+/// Called by the event loop when a link connects: AUTH, name the
+/// connection, and subscribe the pub/sub link to hello messages.
+priv fn sent_link_up(mut s: State, li: u64) {
+    let i = li / 2
+    let pc = li % 2 == 1
+    s.sent_links[li].connected = true
+    s.sent_links[li].want_close = false
+    s.sent_links[li].conn_at = s.now
+    s.sent_links[li].pending = []
+    s.sent_links[li].inbox.clear()
+    let auth = sent_auth_words(s, i)
+    if auth.len() > 0 { let _ = sent_queue(mut s, i, pc, "auth", auth) }
+    if pc {
+        let _ = sent_queue(mut s, i, true, "subscribe", ["SUBSCRIBE", "__sentinel__:hello"])
+    } else {
+        let _ = sent_queue(mut s, i, false, "client", ["CLIENT", "SETNAME", "sentinel-${s.run_id}"])
+        s.sent_nodes[i].next_ping_at = s.now
+        s.sent_nodes[i].next_info_at = s.now
+        s.sent_nodes[i].next_hello_at = s.now
+    }
+    if s.sent_links[i * 2].connected && s.sent_links[i * 2 + 1].connected {
+        s.sent_nodes[i].disconnected = false
+    }
+}
+
+/// Called by the event loop when a link drops.
+priv fn sent_link_down(mut s: State, li: u64) {
+    if li >= s.sent_links.len() { return }
+    s.sent_links[li].connected = false
+    s.sent_links[li].want_close = false
+    s.sent_links[li].pending = []
+    s.sent_links[li].inbox.clear()
+    s.sent_links[li].outbox.clear()
+    s.sent_links[li].retry_at = s.now + 1000
+    let i = li / 2
+    if i < s.sent_nodes.len() {
+        s.sent_nodes[i].disconnected = true
+        if li % 2 == 0 { s.sent_nodes[i].ping_sent_at = 0 }
+    }
+}
+
+// ---------- outbound reply parsing ----------
+
+/// Parses one RESP reply at `buf[at..]`. `.None` when incomplete or
+/// malformed (the caller distinguishes by length: a huge buffered
+/// reply with no complete parse is dropped as malformed).
+priv fn sent_parse(buf: [u8], at: u64) -> Option<(SentReply, u64)> {
+    if at >= buf.len() { return .None }
+    let kind = buf[at]
+    let eol = std.bytes.find_byte(buf, at, buf.len(), '\n')
+    if eol == buf.len() || eol == at { return .None }
+    let line = buf[at + 1..eol - 1]
+    let next = eol + 1
+    match kind {
+        '+' | '-' => .Some((SentReply { kind, text: lossy(line) }, next)),
+        ':' => match parse_int(line) {
+            .Some(n) => .Some((SentReply { kind, num: n, text: lossy(line) }, next)),
+            .None => .None,
+        },
+        '$' | '=' => {
+            let .Some(n) = parse_int(line) else { return .None }
+            if n < 0 { return .Some((SentReply { kind: '$', text: "" }, next)) }
+            let len = n.to_u64()
+            if next + len + 2 > buf.len() { return .None }
+            .Some((SentReply { kind: '$', text: lossy(buf[next..next + len]) }, next + len + 2))
+        },
+        '*' | '%' | '~' | '>' => {
+            let .Some(n) = parse_int(line) else { return .None }
+            if n < 0 { return .Some((SentReply { kind: '*', num: -1 }, next)) }
+            let count = if kind == '%' { n.to_u64() * 2 } else { n.to_u64() }
+            if count > 100000 { return .None }
+            let items: Vec<SentReply> = []
+            let pos = next
+            for _ in 0..count {
+                let .Some(parsed) = sent_parse(buf, pos) else { return .None }
+                items.push(parsed.0.clone())
+                pos = parsed.1
+            }
+            .Some((SentReply { kind: '*', num: n, items: move items }, pos))
+        },
+        '_' => .Some((SentReply { kind: '_' }, next)),
+        _ => .None,
+    }
+}
+
+/// Consumes every complete reply buffered on link `li`.
+priv fn sent_link_data(mut s: State, li: u64) {
+    loop {
+        if li >= s.sent_links.len() || !s.sent_links[li].connected { return }
+        let buf = s.sent_links[li].inbox.view_of().to_vec()
+        if buf.len() == 0 { return }
+        match sent_parse(buf, 0) {
+            .Some(parsed) => {
+                s.sent_links[li].inbox.consume(parsed.1)
+                sent_handle_reply(mut s, li, parsed.0)
+            },
+            .None => {
+                if buf.len() > 1048576 { sent_drop_links(mut s, li / 2) }
+                return
+            },
+        }
+    }
+}
+
+priv fn sent_handle_reply(mut s: State, li: u64, rep: SentReply) {
+    let i = li / 2
+    if i >= s.sent_nodes.len() || s.sent_nodes[i].gone { return }
+    // Pub/sub link: subscribe confirmations and hello messages only.
+    if li % 2 == 1 {
+        if s.sent_links[li].pending.len() > 0 {
+            let _ = s.sent_links[li].pending.remove(0) ?? ""
+        }
+        if rep.kind == '*' && rep.items.len() == 3 && rep.items[0].text == "message" {
+            sent_hello(mut s, rep.items[2].text.clone())
+        }
+        return
+    }
+    if s.sent_links[li].pending.len() == 0 { return }
+    let kind = s.sent_links[li].pending.remove(0) ?? ""
+    match kind {
+        "ping" => {
+            s.sent_nodes[i].last_pong = s.now
+            if rep.kind == '+' && rep.text.starts_with("PONG")
+                || rep.text.starts_with("LOADING") || rep.text.starts_with("MASTERDOWN") {
+                s.sent_nodes[i].last_ok = s.now
+                s.sent_nodes[i].ping_sent_at = 0
+            }
+        },
+        "info" => {
+            if rep.kind == '$' && rep.text.len() > 0 { sent_info(mut s, i, rep.text.clone()) }
+        },
+        "ask" => {
+            if rep.kind == '*' && rep.items.len() == 3 {
+                s.sent_nodes[i].last_down_reply = s.now
+                s.sent_nodes[i].master_down = rep.items[0].num == 1
+                if rep.items[1].text != "*" && rep.items[1].text.len() > 0 {
+                    s.sent_nodes[i].leader = rep.items[1].text.clone()
+                    s.sent_nodes[i].leader_epoch = std.num.max(rep.items[2].num, 0).to_u64()
+                }
+            }
+        },
+        "replicaof" => {
+            if rep.kind == '+' {
+                // Promotion/reconfiguration accepted; INFO confirms.
+                s.sent_nodes[i].next_info_at = s.now
+            }
+        },
+        _ => {},
+    }
+}
+
+/// `key:value` lines of an INFO reply, as parallel lookups.
+priv fn sent_info_field(info: str, key: str) -> str {
+    for line in info.split("\n") {
+        let clean = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        if clean.starts_with("$key:") { return clean[key.len() + 1..].clone() }
+    }
+    ""
+}
+
+/// Refreshes a node from its INFO reply and discovers replicas from a
+/// primary's `slaveN:` lines.
+priv fn sent_info(mut s: State, i: u64, info: str) {
+    let mi = s.sent_nodes[i].master
+    s.sent_nodes[i].info_cache = info.clone()
+    s.sent_nodes[i].info_refresh = s.now
+    let runid = sent_info_field(info, "run_id")
+    if runid.len() > 0 { s.sent_nodes[i].runid = runid }
+    let role = sent_info_field(info, "role")
+    if role.len() > 0 {
+        let reported = if role == "master" { "master" } else { "slave" }
+        if s.sent_nodes[i].role_reported != reported {
+            s.sent_nodes[i].role_reported = reported.clone()
+            s.sent_nodes[i].role_time = s.now
+        }
+    }
+    if s.sent_nodes[i].kind == 1 || role == "slave" {
+        let mh = sent_info_field(info, "master_host")
+        if mh.len() > 0 { s.sent_nodes[i].master_host = mh }
+        let mp = std.num.parse_u64(sent_info_field(info, "master_port")) ?? 0
+        if mp > 0 { s.sent_nodes[i].master_port = mp }
+        s.sent_nodes[i].master_link_ok = sent_info_field(info, "master_link_status") == "up"
+        s.sent_nodes[i].master_link_down_time =
+            (std.num.parse_u64(sent_info_field(info, "master_link_down_since_seconds")) ?? 0).to_i64() * 1000
+        let prio = sent_info_field(info, "slave_priority")
+        let prio2 = if prio.len() > 0 { prio } else { sent_info_field(info, "replica_priority") }
+        if prio2.len() > 0 { s.sent_nodes[i].priority = std.num.parse_u64(prio2) ?? 100 }
+        let off = sent_info_field(info, "slave_repl_offset")
+        if off.len() > 0 { s.sent_nodes[i].offset = std.num.parse_u64(off) ?? 0 }
+    }
+    if role == "master" {
+        let off = sent_info_field(info, "master_repl_offset")
+        if off.len() > 0 { s.sent_nodes[i].offset = std.num.parse_u64(off) ?? 0 }
+        // Replica discovery: slave0:ip=..,port=..,state=..,offset=..
+        if s.sent_nodes[i].kind == 0 {
+            let seen: Vec<u64> = []
+            for line in info.split("\n") {
+                let clean = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+                if !clean.starts_with("slave") { continue }
+                let colon = clean.find(":") ?? clean.len()
+                if colon == 0 || colon >= clean.len() { continue }
+                let head = clean[0..colon]
+                if parse_u64(bytes_of(head[5..])) is .None { continue }
+                let ip = ""
+                let port: u64 = 0
+                let offset: u64 = 0
+                for part in clean[colon + 1..].clone().split(",") {
+                    let kv = part.split("=")
+                    if kv.len() != 2 { continue }
+                    if kv[0] == "ip" { ip = kv[1].clone() }
+                    if kv[0] == "port" { port = std.num.parse_u64(kv[1]) ?? 0 }
+                    if kv[0] == "offset" { offset = std.num.parse_u64(kv[1]) ?? 0 }
+                }
+                if ip.len() == 0 || port == 0 { continue }
+                // During/after a failover the promoted node is the
+                // primary; never rediscover it as a replica.
+                if sent_master_node(s, mi) is .Some(mn) && s.sent_nodes[mn].host == ip && s.sent_nodes[mn].port == port { continue }
+                let ni = sent_add_node(mut s, mi, 1, ip, port)
+                s.sent_nodes[ni].replica_announced = true
+                if offset > 0 && s.sent_nodes[ni].offset == 0 { s.sent_nodes[ni].offset = offset }
+                seen.push(ni)
+                if s.sent_nodes[ni].created >= s.now - 100 && s.sent_nodes[ni].runid.len() == 0 {
+                    sent_node_event(mut s, "+slave", ni, "")
+                }
+            }
+            let _ = seen
+        }
+    }
+}
+
+/// A hello message: `ip,port,runid,epoch,master,master_ip,master_port,config_epoch`.
+priv fn sent_hello(mut s: State, payload: str) {
+    let t = payload.split(",")
+    if t.len() != 8 { return }
+    if t[2] == s.run_id { return }
+    let .Some(mi) = sent_master_idx(s, t[4]) else { return }
+    let port = std.num.parse_u64(t[1]) ?? 0
+    if port == 0 { return }
+    let epoch = std.num.parse_u64(t[3]) ?? 0
+    if epoch > s.sent_epoch {
+        s.sent_epoch = epoch
+        if sent_master_node(s, mi) is .Some(mn) {
+            sent_node_event(mut s, "+new-epoch", mn, "$epoch")
+        }
+    }
+    // Same runid at a new address: retire the old peer entry.
+    for i in 0..s.sent_nodes.len() {
+        let n = s.sent_nodes[i]
+        if !n.gone && n.master == mi && n.kind == 2 && n.runid == t[2] && (n.host != t[0] || n.port != port) {
+            s.sent_nodes[i].gone = true
+            sent_drop_links(mut s, i)
+        }
+    }
+    let known = false
+    for i in sent_nodes_of(s, mi, 2) {
+        if s.sent_nodes[i].host == t[0] && s.sent_nodes[i].port == port { known = true }
+    }
+    let ni = sent_add_node(mut s, mi, 2, t[0].clone(), port)
+    s.sent_nodes[ni].runid = t[2].clone()
+    s.sent_nodes[ni].last_hello = s.now
+    if !known { sent_node_event(mut s, "+sentinel", ni, "") }
+    // A higher config epoch means another Sentinel already switched
+    // this master: adopt its address (observer path).
+    let cfg_epoch = std.num.parse_u64(t[7]) ?? 0
+    let mport = std.num.parse_u64(t[6]) ?? 0
+    if cfg_epoch > s.sent_masters[mi].config_epoch && mport > 0 {
+        if sent_master_node(s, mi) is .Some(mn) {
+            if s.sent_nodes[mn].host != t[5] || s.sent_nodes[mn].port != mport {
+                sent_switch_master(mut s, mi, t[5].clone(), mport, cfg_epoch, false)
+            } else {
+                s.sent_masters[mi].config_epoch = cfg_epoch
+            }
+        }
+    }
+}
+
+/// Points master `mi` at a new primary address after a failover (ours
+/// or another Sentinel's): the old primary becomes a replica to be
+/// reconfigured, the promoted replica becomes the primary node.
+priv fn sent_switch_master(mut s: State, mi: u64, host: str, port: u64, cfg_epoch: u64, leader: bool) {
+    let .Some(mn) = sent_master_node(s, mi) else { return }
+    let old_host = s.sent_nodes[mn].host.clone()
+    let old_port = s.sent_nodes[mn].port
+    if old_host == host && old_port == port {
+        s.sent_masters[mi].config_epoch = std.num.max(s.sent_masters[mi].config_epoch, cfg_epoch)
+        return
+    }
+    // Promoted replica node becomes the primary; old primary demotes.
+    let promoted = sent_add_node(mut s, mi, 1, host.clone(), port)
+    s.sent_nodes[mn].kind = 1
+    s.sent_nodes[mn].promoted = false
+    s.sent_nodes[mn].reconf_sent = false
+    s.sent_nodes[mn].reconf_inprog = false
+    s.sent_nodes[mn].reconf_done = false
+    s.sent_nodes[promoted].kind = 0
+    s.sent_nodes[promoted].promoted = false
+    s.sent_nodes[promoted].s_down = false
+    s.sent_nodes[promoted].o_down = false
+    s.sent_nodes[promoted].role_reported = "master"
+    s.sent_nodes[promoted].role_time = s.now
+    s.sent_masters[mi].config_epoch = cfg_epoch
+    s.sent_masters[mi].leader = ""
+    s.sent_masters[mi].failover_state = 0
+    s.sent_masters[mi].promoted = -1
+    s.sent_masters[mi].manual = false
+    sent_event(mut s, "+switch-master",
+        "${s.sent_masters[mi].name} $old_host $old_port $host $port", mi.to_i64())
+    if s.sent_masters[mi].reconfig_script.len() > 0 {
+        s.sent_scripts.push(SentScript {
+            argv: [s.sent_masters[mi].reconfig_script.clone(), s.sent_masters[mi].name.clone(),
+                   if leader { "leader" } else { "observer" }, "start",
+                   old_host, "$old_port", host.clone(), "$port"],
+            scheduled_at: s.now,
+        })
+    }
+    // Reconfigure every other replica (and the old primary when it
+    // returns) onto the new primary, honouring parallel-syncs in cron.
+    for i in sent_nodes_of(s, mi, 1) {
+        s.sent_nodes[i].reconf_sent = false
+        s.sent_nodes[i].reconf_inprog = false
+        s.sent_nodes[i].reconf_done = false
+        s.sent_nodes[i].next_info_at = s.now
+    }
+    s.sent_nodes[promoted].next_info_at = s.now
+    s.sent_nodes[promoted].next_hello_at = s.now
+}
+
+// ---------- monitoring, election, failover ----------
+
+priv fn sent_ping_period(s: State, mi: u64) -> i64 {
+    std.num.min(1000, std.num.max(100, s.sent_masters[mi].down_after / 2))
+}
+
+priv fn sent_info_period(s: State, mi: u64) -> i64 {
+    std.num.min(10000, std.num.max(1000, s.sent_masters[mi].down_after))
+}
+
+priv fn sent_announce(s: State) -> (str, u64) {
+    let ip = if s.sent_announce_ip.len() > 0 { s.sent_announce_ip.clone() } else { "127.0.0.1" }
+    let port = if s.sent_announce_port > 0 { s.sent_announce_port }
+        else if setting(s, "tls-replication") == "yes" && s.tls_listen_port > 0 { s.tls_listen_port }
+        else { s.port }
+    (ip, port)
+}
+
+priv fn sent_hello_payload(s: State, mi: u64) -> str {
+    let announce = sent_announce(s)
+    let mhost = ""
+    let mport: u64 = 0
+    if sent_master_node(s, mi) is .Some(mn) {
+        mhost = s.sent_nodes[mn].host.clone()
+        mport = s.sent_nodes[mn].port
+    }
+    "${announce.0},${announce.1},${s.run_id},${s.sent_epoch},${s.sent_masters[mi].name},$mhost,$mport,${s.sent_masters[mi].config_epoch}"
+}
+
+/// Usable Sentinels for ckquorum: ourselves plus peers not s_down.
+priv fn sent_usable(s: State, mi: u64) -> u64 {
+    let n: u64 = 1
+    for i in sent_nodes_of(s, mi, 2) {
+        if !s.sent_nodes[i].s_down && !s.sent_nodes[i].disconnected { n += 1 }
+    }
+    n
+}
+
+priv fn sent_voters(s: State, mi: u64) -> u64 {
+    sent_nodes_of(s, mi, 2).len() + 1
+}
+
+/// Best replica to promote: lowest priority (0 never), then highest
+/// offset, then smallest runid; disconnected / s_down / link-down
+/// replicas are excluded, as in Redis.
+priv fn sent_select_replica(s: State, mi: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in sent_nodes_of(s, mi, 1) {
+        let n = s.sent_nodes[i]
+        if n.disconnected || n.s_down || n.priority == 0 { continue }
+        // A replica whose link to the old primary has been down far
+        // longer than the primary itself is too stale to promote.
+        if n.master_link_down_time > s.sent_masters[mi].down_after * 10 + 60000 { continue }
+        if n.role_reported == "master" { continue }
+        match best {
+            .None => best = .Some(i),
+            .Some(b) => {
+                let cur = s.sent_nodes[b]
+                if n.priority < cur.priority
+                    || (n.priority == cur.priority && n.offset > cur.offset)
+                    || (n.priority == cur.priority && n.offset == cur.offset && n.runid < cur.runid) {
+                    best = .Some(i)
+                }
+            },
+        }
+    }
+    best
+}
+
+priv fn sent_failover_state_word(state: u64) -> str {
+    match state {
+        1 => "wait_start",
+        2 => "select_slave",
+        3 => "send_slaveof_noone",
+        4 => "wait_promotion",
+        5 => "reconf_slaves",
+        6 => "update_config",
+        _ => "none",
+    }
+}
+
+priv fn sent_set_failover_state(mut s: State, mi: u64, state: u64) {
+    if s.sent_masters[mi].failover_state == state { return }
+    s.sent_masters[mi].failover_state = state
+    if sent_master_node(s, mi) is .Some(mn) {
+        sent_node_event(mut s, "+failover-state-${sent_failover_state_word(state)}", mn, "")
+    }
+}
+
+/// Starts a failover (manual, or as elected leader). The epoch is
+/// bumped and we vote for ourselves, as Redis does.
+priv fn sent_start_failover(mut s: State, mi: u64, manual: bool) {
+    s.sent_epoch += 1
+    s.sent_masters[mi].leader = s.run_id.clone()
+    s.sent_masters[mi].leader_epoch = s.sent_epoch
+    s.sent_masters[mi].manual = manual
+    s.sent_masters[mi].failover_start = s.now
+    s.sent_masters[mi].failover_deadline = s.now + s.sent_masters[mi].failover_timeout
+    s.sent_masters[mi].promoted = -1
+    if sent_master_node(s, mi) is .Some(mn) {
+        s.sent_masters[mi].old_host = s.sent_nodes[mn].host.clone()
+        s.sent_masters[mi].old_port = s.sent_nodes[mn].port
+        s.sent_nodes[mn].force_failover = manual
+        sent_node_event(mut s, "+try-failover", mn, "")
+    }
+    sent_set_failover_state(mut s, mi, 1)
+}
+
+/// Votes for `candidate` in `epoch` if we have not voted in that epoch
+/// or a later one. Returns (leader, leader_epoch) for the reply.
+priv fn sent_vote(mut s: State, mi: u64, epoch: u64, candidate: str) -> (str, u64) {
+    if epoch > s.sent_epoch {
+        s.sent_epoch = epoch
+        if sent_master_node(s, mi) is .Some(mn) {
+            sent_node_event(mut s, "+new-epoch", mn, "$epoch")
+        }
+    }
+    if s.sent_masters[mi].leader_epoch < epoch && s.sent_epoch <= epoch {
+        s.sent_masters[mi].leader = candidate.clone()
+        s.sent_masters[mi].leader_epoch = s.sent_epoch
+        s.sent_masters[mi].vote_time = s.now
+        if sent_master_node(s, mi) is .Some(mn) {
+            sent_node_event(mut s, "+vote-for-leader", mn, "$candidate ${s.sent_epoch}")
+        }
+    }
+    (s.sent_masters[mi].leader.clone(), s.sent_masters[mi].leader_epoch)
+}
+
+/// Votes naming us leader in the current epoch (ours + peers').
+priv fn sent_my_votes(s: State, mi: u64) -> u64 {
+    let n: u64 = 0
+    if s.sent_masters[mi].leader == s.run_id && s.sent_masters[mi].leader_epoch == s.sent_epoch { n += 1 }
+    for i in sent_nodes_of(s, mi, 2) {
+        if s.sent_nodes[i].leader == s.run_id && s.sent_nodes[i].leader_epoch == s.sent_epoch { n += 1 }
+    }
+    n
+}
+
+/// Ten times a second from cron: ping/info/hello schedules, s_down and
+/// o_down transitions, vote requests, and the failover state machine.
+priv fn sentinel_cron(mut s: State) needs { std.sys.Process } {
+    if !s.sentinel_mode { return }
+    sent_run_scripts(mut s)
+    for mi in 0..s.sent_masters.len() {
+        if s.sent_masters[mi].gone { continue }
+        sent_master_cron(mut s, mi)
+    }
+}
+
+priv fn sent_master_cron(mut s: State, mi: u64) {
+    let down_after = s.sent_masters[mi].down_after
+    // Schedules + s_down for every node of this master.
+    let nodes: Vec<u64> = []
+    for i in 0..s.sent_nodes.len() {
+        if !s.sent_nodes[i].gone && s.sent_nodes[i].master == mi { nodes.push(i) }
+    }
+    for i in nodes {
+        if s.sent_links[i * 2].connected && s.now >= s.sent_nodes[i].next_ping_at {
+            if sent_queue(mut s, i, false, "ping", ["PING"]) {
+                if s.sent_nodes[i].ping_sent_at == 0 { s.sent_nodes[i].ping_sent_at = s.now }
+                s.sent_nodes[i].next_ping_at = s.now + sent_ping_period(s, mi)
+            }
+        }
+        if s.sent_nodes[i].kind != 2 && s.sent_links[i * 2].connected && s.now >= s.sent_nodes[i].next_info_at {
+            if sent_queue(mut s, i, false, "info", ["INFO"]) {
+                s.sent_nodes[i].next_info_at = s.now + sent_info_period(s, mi)
+            }
+        }
+        if s.sent_links[i * 2].connected && s.now >= s.sent_nodes[i].next_hello_at {
+            if sent_queue(mut s, i, false, "publish",
+                ["PUBLISH", "__sentinel__:hello", sent_hello_payload(s, mi)]) {
+                s.sent_nodes[i].next_hello_at = s.now + 2000
+            }
+        }
+        // Subjective down: no acceptable PING reply for down-after.
+        let elapsed = s.now - s.sent_nodes[i].last_ok
+        let role_down = s.sent_nodes[i].kind == 0 && s.sent_nodes[i].role_reported == "slave"
+            && s.now - s.sent_nodes[i].role_time > down_after + sent_info_period(s, mi) * 2
+            && s.sent_masters[mi].failover_state == 0
+        if (elapsed > down_after || role_down) && !s.sent_nodes[i].s_down {
+            s.sent_nodes[i].s_down = true
+            s.sent_nodes[i].s_down_since = s.now
+            sent_node_event(mut s, "+sdown", i, "")
+        } else if elapsed <= down_after && !role_down && s.sent_nodes[i].s_down {
+            s.sent_nodes[i].s_down = false
+            s.sent_nodes[i].s_down_since = 0
+            sent_node_event(mut s, "-sdown", i, "")
+        }
+    }
+    let .Some(mn) = sent_master_node(s, mi) else { return }
+    // Ask peers whether they also see the master down (and, during a
+    // failover, for their vote), once a second while s_down.
+    if s.sent_nodes[mn].s_down && s.now - s.sent_masters[mi].last_ask_at >= 1000 {
+        s.sent_masters[mi].last_ask_at = s.now
+        for i in sent_nodes_of(s, mi, 2) {
+            if s.now - s.sent_nodes[i].last_down_reply > 5000 {
+                s.sent_nodes[i].master_down = false
+            }
+            let seeking = s.sent_masters[mi].failover_state > 0
+            let _ = sent_queue(mut s, i, false, "ask",
+                ["SENTINEL", "is-master-down-by-addr", s.sent_nodes[mn].host.clone(),
+                 "${s.sent_nodes[mn].port}", "${s.sent_epoch}",
+                 if seeking { s.run_id.clone() } else { "*" }])
+        }
+    }
+    // Objective down: quorum of Sentinels (us included) see it down.
+    let down_votes: u64 = if s.sent_nodes[mn].s_down { 1 } else { 0 }
+    for i in sent_nodes_of(s, mi, 2) {
+        if s.sent_nodes[i].master_down { down_votes += 1 }
+    }
+    if s.sent_nodes[mn].s_down && down_votes >= s.sent_masters[mi].quorum && !s.sent_nodes[mn].o_down {
+        s.sent_nodes[mn].o_down = true
+        s.sent_nodes[mn].o_down_since = s.now
+        sent_node_event(mut s, "+odown", mn, "#quorum $down_votes/${s.sent_masters[mi].quorum}")
+    } else if !s.sent_nodes[mn].s_down && s.sent_nodes[mn].o_down {
+        s.sent_nodes[mn].o_down = false
+        s.sent_nodes[mn].o_down_since = 0
+        sent_node_event(mut s, "-odown", mn, "")
+    }
+    // Start a failover when o_down and no failover is running and the
+    // previous one is not too recent (failover-timeout * 2 in Redis;
+    // a manual failover ignores this).
+    if s.sent_nodes[mn].o_down && s.sent_masters[mi].failover_state == 0 {
+        let since = s.now - s.sent_masters[mi].failover_start
+        let voted_other = s.sent_masters[mi].leader.len() > 0
+            && s.sent_masters[mi].leader != s.run_id
+            && s.now - s.sent_masters[mi].vote_time < s.sent_masters[mi].failover_timeout
+        if !voted_other && (s.sent_masters[mi].failover_start == 0
+            || since > s.sent_masters[mi].failover_timeout * 2) {
+            sent_start_failover(mut s, mi, false)
+        }
+    }
+    if s.sent_masters[mi].failover_state > 0 {
+        sent_failover_cron(mut s, mi, mn)
+    }
+    // Reconfigure replicas onto the current primary whenever they
+    // report a different master (old primary returning, observers).
+    if s.sent_masters[mi].failover_state == 0 {
+        sent_reconf_cron(mut s, mi, mn)
+    }
+}
+
+/// Sends REPLICAOF to replicas that are not following the current
+/// primary, at most parallel-syncs at a time.
+priv fn sent_reconf_cron(mut s: State, mi: u64, mn: u64) {
+    let inprog: u64 = 0
+    for i in sent_nodes_of(s, mi, 1) {
+        if s.sent_nodes[i].reconf_inprog { inprog += 1 }
+    }
+    for i in sent_nodes_of(s, mi, 1) {
+        let n = s.sent_nodes[i]
+        let following = n.master_host == s.sent_nodes[mn].host && n.master_port == s.sent_nodes[mn].port
+            && n.role_reported == "slave"
+        if following {
+            if n.reconf_inprog || (n.reconf_sent && !n.reconf_done) {
+                s.sent_nodes[i].reconf_inprog = false
+                s.sent_nodes[i].reconf_done = true
+                sent_node_event(mut s, "+slave-reconf-done", i, "")
+            }
+            continue
+        }
+        if n.disconnected || n.s_down { continue }
+        // A replica that just reported itself master was probably
+        // promoted by another Sentinel whose hello we have not seen
+        // yet; give the switch a few seconds to reach us before
+        // demoting it back.
+        if n.role_reported == "master"
+            && (s.sent_nodes[mn].s_down || s.now - n.role_time < 10000) { continue }
+        // Only reconfigure replicas we have heard INFO from, and only
+        // when they are not already syncing to the right primary.
+        if n.info_refresh == 0 { continue }
+        if n.reconf_inprog && s.now - n.reconf_at < 10000 { continue }
+        if inprog >= std.num.max(s.sent_masters[mi].parallel_syncs, 1) && !n.reconf_inprog { continue }
+        if sent_queue(mut s, i, false, "replicaof",
+            ["REPLICAOF", s.sent_nodes[mn].host.clone(), "${s.sent_nodes[mn].port}"]) {
+            if !n.reconf_inprog { inprog += 1 }
+            s.sent_nodes[i].reconf_sent = true
+            s.sent_nodes[i].reconf_inprog = true
+            s.sent_nodes[i].reconf_done = false
+            s.sent_nodes[i].reconf_at = s.now
+            s.sent_nodes[i].next_info_at = s.now + 1000
+            sent_node_event(mut s, "+slave-reconf-sent", i, "")
+        }
+    }
+}
+
+priv fn sent_failover_cron(mut s: State, mi: u64, mn: u64) {
+    // Timeout: abort (unless already promoted, handled below).
+    if s.now > s.sent_masters[mi].failover_deadline && s.sent_masters[mi].failover_state < 5 {
+        sent_node_event(mut s, "+failover-abort-no-good-slave", mn, "")
+        s.sent_masters[mi].failover_state = 0
+        s.sent_masters[mi].promoted = -1
+        s.sent_nodes[mn].force_failover = false
+        return
+    }
+    match s.sent_masters[mi].failover_state {
+        1 => {
+            // wait_start: elected when votes reach quorum + majority,
+            // or immediately for a manual failover / single Sentinel.
+            let votes = sent_my_votes(s, mi)
+            let need = std.num.max(s.sent_masters[mi].quorum, sent_voters(s, mi) / 2 + 1)
+            if s.sent_masters[mi].manual || votes >= need {
+                sent_node_event(mut s, "+elected-leader", mn, "")
+                sent_set_failover_state(mut s, mi, 2)
+            } else if s.now - s.sent_masters[mi].failover_start
+                > std.num.min(10000, s.sent_masters[mi].failover_timeout) {
+                sent_node_event(mut s, "-failover-abort-not-elected", mn, "")
+                s.sent_masters[mi].failover_state = 0
+                s.sent_nodes[mn].force_failover = false
+            }
+        },
+        2 => {
+            match sent_select_replica(s, mi) {
+                .Some(i) => {
+                    s.sent_masters[mi].promoted = i.to_i64()
+                    sent_set_failover_state(mut s, mi, 3)
+                },
+                .None => {
+                    if s.now > s.sent_masters[mi].failover_deadline {
+                        sent_node_event(mut s, "+failover-abort-no-good-slave", mn, "")
+                        s.sent_masters[mi].failover_state = 0
+                    }
+                },
+            }
+        },
+        3 => {
+            let i = s.sent_masters[mi].promoted
+            if i < 0 { sent_set_failover_state(mut s, mi, 2); return }
+            let idx = i.to_u64()
+            if sent_queue(mut s, idx, false, "replicaof", ["REPLICAOF", "NO", "ONE"]) {
+                s.sent_nodes[idx].promoted = true
+                s.sent_nodes[idx].next_info_at = s.now + 200
+                sent_node_event(mut s, "+promoted-slave", idx, "")
+                sent_set_failover_state(mut s, mi, 4)
+            } else if s.sent_nodes[idx].disconnected {
+                // Promoted candidate vanished; pick another.
+                s.sent_masters[mi].promoted = -1
+                sent_set_failover_state(mut s, mi, 2)
+            }
+        },
+        4 => {
+            let i = s.sent_masters[mi].promoted
+            if i < 0 { sent_set_failover_state(mut s, mi, 2); return }
+            let idx = i.to_u64()
+            if s.sent_nodes[idx].role_reported == "master" && !s.sent_nodes[idx].disconnected {
+                sent_set_failover_state(mut s, mi, 5)
+                sent_set_failover_state(mut s, mi, 6)
+                let host = s.sent_nodes[idx].host.clone()
+                let port = s.sent_nodes[idx].port
+                let epoch = s.sent_epoch
+                sent_switch_master(mut s, mi, host, port, epoch, true)
+                if sent_master_node(s, mi) is .Some(new_mn) {
+                    sent_node_event(mut s, "+failover-end", new_mn, "")
+                }
+            } else {
+                s.sent_nodes[idx].next_info_at = std.num.min(s.sent_nodes[idx].next_info_at, s.now + 200)
+            }
+        },
+        _ => {
+            s.sent_masters[mi].failover_state = 0
+        },
+    }
+}
+
+/// Spawns queued notification / reconfig scripts, detached. Exit
+/// status and retries are not tracked (documented partial).
+priv fn sent_run_scripts(mut s: State) needs { std.sys.Process } {
+    while s.sent_scripts.len() > 0 {
+        let job = s.sent_scripts.remove(0) ?? SentScript {}
+        if job.argv.len() == 0 { continue }
+        let cmd = std.sys.argv_command(job.argv.clone())
+        let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+            _ => {
+                s.sent_log.push("-script-error ${job.argv[0]} spawn failed")
+                continue
+            },
+        }
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => {},
+            .Err(e) => {
+                let std.sys.IoDetachError { child: c2, error: _ } = move e
+                std.sys.IoChild.abort(move c2)
+            },
+        }
+    }
+}
+
+// ---------- SENTINEL command ----------
+
+priv fn sent_flag_add(mut out: str, word: str) {
+    if out.len() > 0 { out.push(",") }
+    out.push(word)
+}
+
+priv fn sent_flags(s: State, i: u64) -> str {
+    let n = s.sent_nodes[i]
+    let out = ""
+    if n.s_down { sent_flag_add(mut out, "s_down") }
+    if n.o_down { sent_flag_add(mut out, "o_down") }
+    sent_flag_add(mut out, sent_kind_word(n.kind))
+    if n.disconnected { sent_flag_add(mut out, "disconnected") }
+    if n.master_down { sent_flag_add(mut out, "master_down") }
+    let mi = n.master
+    if n.kind == 0 && s.sent_masters[mi].failover_state > 0 { sent_flag_add(mut out, "failover_in_progress") }
+    if n.promoted { sent_flag_add(mut out, "promoted") }
+    if n.reconf_sent { sent_flag_add(mut out, "reconf_sent") }
+    if n.reconf_inprog { sent_flag_add(mut out, "reconf_inprog") }
+    if n.reconf_done { sent_flag_add(mut out, "reconf_done") }
+    if n.force_failover { sent_flag_add(mut out, "force_failover") }
+    out
+}
+
+/// One instance as Redis's addReplySentinelRedisInstance: a flat
+/// key/value array (a map in RESP3) with bulk-string values.
+priv fn sent_put(mut pairs: Vec<(str, str)>, k: str, v: str) {
+    pairs.push((k.clone(), v.clone()))
+}
+
+priv fn sent_instance_reply(mut s: State, i: u64, mut r: Reply) {
+    let n = s.sent_nodes[i]
+    let mi = n.master
+    let pairs: Vec<(str, str)> = []
+    sent_put(mut pairs, "name", sent_node_name(s, i))
+    sent_put(mut pairs, "ip", n.host.clone())
+    sent_put(mut pairs, "port", "${n.port}")
+    sent_put(mut pairs, "runid", n.runid.clone())
+    sent_put(mut pairs, "flags", sent_flags(s, i))
+    let pending = s.sent_links[i * 2].pending.len() + s.sent_links[i * 2 + 1].pending.len()
+    sent_put(mut pairs, "link-pending-commands", "$pending")
+    sent_put(mut pairs, "link-refcount", "1")
+    if n.kind == 0 && s.sent_masters[mi].failover_state > 0 {
+        sent_put(mut pairs, "failover-state", sent_failover_state_word(s.sent_masters[mi].failover_state))
+    }
+    sent_put(mut pairs, "last-ping-sent", if n.ping_sent_at > 0 { "${std.num.max(s.now - n.ping_sent_at, 0)}" } else { "0" })
+    sent_put(mut pairs, "last-ok-ping-reply", "${std.num.max(s.now - n.last_ok, 0)}")
+    sent_put(mut pairs, "last-ping-reply", "${std.num.max(s.now - n.last_pong, 0)}")
+    if n.s_down { sent_put(mut pairs, "s-down-time", "${std.num.max(s.now - n.s_down_since, 0)}") }
+    if n.o_down { sent_put(mut pairs, "o-down-time", "${std.num.max(s.now - n.o_down_since, 0)}") }
+    sent_put(mut pairs, "down-after-milliseconds", "${s.sent_masters[mi].down_after}")
+    if n.kind != 2 {
+        sent_put(mut pairs, "info-refresh", if n.info_refresh > 0 { "${std.num.max(s.now - n.info_refresh, 0)}" } else { "0" })
+        sent_put(mut pairs, "role-reported", if n.role_reported.len() > 0 { n.role_reported.clone() } else { sent_kind_word(n.kind) })
+        sent_put(mut pairs, "role-reported-time", "${std.num.max(s.now - n.role_time, 0)}")
+    }
+    if n.kind == 0 {
+        sent_put(mut pairs, "config-epoch", "${s.sent_masters[mi].config_epoch}")
+        sent_put(mut pairs, "num-slaves", "${sent_nodes_of(s, mi, 1).len()}")
+        sent_put(mut pairs, "num-other-sentinels", "${sent_nodes_of(s, mi, 2).len()}")
+        sent_put(mut pairs, "quorum", "${s.sent_masters[mi].quorum}")
+        sent_put(mut pairs, "failover-timeout", "${s.sent_masters[mi].failover_timeout}")
+        sent_put(mut pairs, "parallel-syncs", "${s.sent_masters[mi].parallel_syncs}")
+        if s.sent_masters[mi].notif_script.len() > 0 {
+            sent_put(mut pairs, "notification-script", s.sent_masters[mi].notif_script.clone())
+        }
+        if s.sent_masters[mi].reconfig_script.len() > 0 {
+            sent_put(mut pairs, "client-reconfig-script", s.sent_masters[mi].reconfig_script.clone())
+        }
+    }
+    if n.kind == 1 {
+        sent_put(mut pairs, "master-link-down-time", "${n.master_link_down_time}")
+        sent_put(mut pairs, "master-link-status", if n.master_link_ok { "ok" } else { "err" })
+        sent_put(mut pairs, "master-host", if n.master_host.len() > 0 { n.master_host.clone() } else { "?" })
+        sent_put(mut pairs, "master-port", "${n.master_port}")
+        sent_put(mut pairs, "slave-priority", "${n.priority}")
+        sent_put(mut pairs, "slave-repl-offset", "${n.offset}")
+        sent_put(mut pairs, "replica-announced", if n.replica_announced { "1" } else { "0" })
+    }
+    if n.kind == 2 {
+        sent_put(mut pairs, "last-hello-message", "${std.num.max(s.now - n.last_hello, 0)}")
+        sent_put(mut pairs, "voted-leader", if n.leader.len() > 0 { n.leader.clone() } else { "?" })
+        sent_put(mut pairs, "voted-leader-epoch", "${n.leader_epoch}")
+    }
+    r.map(pairs.len())
+    for p in pairs {
+        r.text(p.0)
+        r.text(p.1)
+    }
+}
+
+priv fn sent_no_master() -> Fail { .Msg("ERR No such master with that name") }
+
+priv fn sent_arity() -> Fail { .Msg(bad_arity("sentinel")) }
+
+/// The `# Sentinel` INFO section.
+priv fn sent_info_section(s: State) -> str {
+    let out = "# Sentinel\r\n"
+    let masters: u64 = 0
+    for m in s.sent_masters { if !m.gone { masters += 1 } }
+    out.push("sentinel_masters:$masters\r\nsentinel_tilt:0\r\nsentinel_tilt_since_seconds:-1\r\nsentinel_running_scripts:0\r\nsentinel_scripts_queue_length:${s.sent_scripts.len()}\r\nsentinel_simulate_failure_flags:0\r\n")
+    let id: u64 = 0
+    for mi in 0..s.sent_masters.len() {
+        if s.sent_masters[mi].gone { continue }
+        let status = "ok"
+        let addr = ":0"
+        if sent_master_node(s, mi) is .Some(mn) {
+            if s.sent_nodes[mn].o_down { status = "odown" }
+            else if s.sent_nodes[mn].s_down { status = "sdown" }
+            addr = "${s.sent_nodes[mn].host}:${s.sent_nodes[mn].port}"
+        }
+        out.push("master$id:name=${s.sent_masters[mi].name},status=$status,address=$addr,slaves=${sent_nodes_of(s, mi, 1).len()},sentinels=${sent_nodes_of(s, mi, 2).len() + 1}\r\n")
+        id += 1
+    }
+    out
+}
+
+priv fn cmd_sentinel(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.len() < 2 { return .Err(sent_arity()) }
+    if a.is(1, "help") && a.len() == 2 {
+        let lines = [
+            "SENTINEL <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+            "CKQUORUM <master-name>",
+            "    Check if the current Sentinel configuration is able to reach the quorum",
+            "    needed to failover a master and the majority needed to authorize the",
+            "    failover.",
+            "CONFIG SET <param> <value>",
+            "    Set a global Sentinel configuration parameter.",
+            "CONFIG GET <param>",
+            "    Get global Sentinel configuration parameter.",
+            "DEBUG [<param> <value> ...]",
+            "    Show a list of configurable time parameters and their values (milliseconds).",
+            "GET-MASTER-ADDR-BY-NAME <master-name>",
+            "    Return the ip and port number of the master with that name.",
+            "FAILOVER <master-name>",
+            "    Manually failover a master node without asking for agreement from other",
+            "    Sentinels",
+            "FLUSHCONFIG",
+            "    Force Sentinel to rewrite its configuration on disk, including the current",
+            "    Sentinel state.",
+            "INFO-CACHE <master-name>",
+            "    Return last cached INFO output from masters and all its replicas.",
+            "IS-MASTER-DOWN-BY-ADDR <ip> <port> <current-epoch> <runid>",
+            "    Check if the master specified by ip:port is down from current Sentinel's",
+            "    point of view.",
+            "MASTER <master-name>",
+            "    Show the state and info of the specified master.",
+            "MASTERS",
+            "    Show a list of monitored masters and their state.",
+            "MONITOR <name> <ip> <port> <quorum>",
+            "    Start monitoring a new master with the specified name, ip, port and quorum.",
+            "MYID",
+            "    Return the ID of the Sentinel instance.",
+            "PENDING-SCRIPTS",
+            "    Get pending scripts information.",
+            "REMOVE <master-name>",
+            "    Remove master from Sentinel's monitor list.",
+            "REPLICAS <master-name>",
+            "    Show a list of replicas for this master and their state.",
+            "RESET <pattern>",
+            "    Reset masters for specific master name matching this pattern.",
+            "SENTINELS <master-name>",
+            "    Show a list of Sentinel instances for this master and their state.",
+            "SET <master-name> <option> <value> [<option> <value> ...]",
+            "    Set configuration parameters for certain masters.",
+            "SIMULATE-FAILURE [CRASH-AFTER-ELECTION] [CRASH-AFTER-PROMOTION] [HELP]",
+            "    Simulate a Sentinel crash.",
+        ]
+        r.array(lines.len())
+        for line in lines { r.status(line) }
+        return .Ok(())
+    }
+    if a.is(1, "masters") {
+        if a.len() != 2 { return .Err(sent_arity()) }
+        let list: Vec<u64> = []
+        for mi in 0..s.sent_masters.len() {
+            if !s.sent_masters[mi].gone {
+                if sent_master_node(s, mi) is .Some(mn) { list.push(mn) }
+            }
+        }
+        r.array(list.len())
+        for i in list { sent_instance_reply(mut s, i, mut r) }
+        return .Ok(())
+    }
+    if a.is(1, "master") || a.is(1, "replicas") || a.is(1, "slaves") || a.is(1, "sentinels") {
+        if a.len() != 3 { return .Err(sent_arity()) }
+        let .Some(mi) = sent_master_idx(s, lossy(a.at(2))) else { return .Err(sent_no_master()) }
+        if a.is(1, "master") {
+            let .Some(mn) = sent_master_node(s, mi) else { return .Err(sent_no_master()) }
+            sent_instance_reply(mut s, mn, mut r)
+        } else {
+            let kind: u64 = if a.is(1, "sentinels") { 2 } else { 1 }
+            let list = sent_nodes_of(s, mi, kind)
+            r.array(list.len())
+            for i in list { sent_instance_reply(mut s, i, mut r) }
+        }
+        return .Ok(())
+    }
+    if a.is(1, "myid") {
+        if a.len() != 2 { return .Err(sent_arity()) }
+        r.text(s.run_id)
+        return .Ok(())
+    }
+    if a.is(1, "get-master-addr-by-name") {
+        if a.len() != 3 { return .Err(sent_arity()) }
+        match sent_master_idx(s, lossy(a.at(2))) {
+            .None => r.null_array(),
+            .Some(mi) => match sent_master_node(s, mi) {
+                .Some(mn) => {
+                    r.array(2)
+                    r.text(s.sent_nodes[mn].host)
+                    r.text("${s.sent_nodes[mn].port}")
+                },
+                .None => r.null_array(),
+            },
+        }
+        return .Ok(())
+    }
+    if a.is(1, "ckquorum") {
+        if a.len() != 3 { return .Err(sent_arity()) }
+        let .Some(mi) = sent_master_idx(s, lossy(a.at(2))) else { return .Err(sent_no_master()) }
+        let usable = sent_usable(s, mi)
+        let voters = sent_voters(s, mi)
+        if usable >= s.sent_masters[mi].quorum && usable >= voters / 2 + 1 {
+            r.status("OK $usable usable Sentinels. Quorum and failover authorization can be reached")
+        } else {
+            let why = ""
+            if usable < s.sent_masters[mi].quorum {
+                why.push("Not enough available Sentinels to reach the specified quorum for this master")
+            }
+            if usable < voters / 2 + 1 {
+                if why.len() > 0 { why.push(". ") }
+                why.push("Not enough available Sentinels to reach the majority and authorize a failover")
+            }
+            return .Err(.Msg("NOQUORUM $usable usable Sentinels. $why"))
+        }
+        return .Ok(())
+    }
+    if a.is(1, "reset") {
+        if a.len() != 3 { return .Err(sent_arity()) }
+        let n: u64 = 0
+        for mi in 0..s.sent_masters.len() {
+            if s.sent_masters[mi].gone { continue }
+            if !glob(a.at(2), bytes_of(s.sent_masters[mi].name), false) { continue }
+            sent_reset_master(mut s, mi)
+            n += 1
+        }
+        r.count(n)
+        return .Ok(())
+    }
+    if a.is(1, "failover") {
+        if a.len() != 3 { return .Err(sent_arity()) }
+        let .Some(mi) = sent_master_idx(s, lossy(a.at(2))) else { return .Err(sent_no_master()) }
+        if s.sent_masters[mi].failover_state > 0 {
+            return .Err(.Msg("INPROG Failover already in progress"))
+        }
+        if sent_select_replica(s, mi) is .None {
+            return .Err(.Msg("NOGOODSLAVE No suitable replica to promote"))
+        }
+        sent_start_failover(mut s, mi, true)
+        r.ok()
+        return .Ok(())
+    }
+    if a.is(1, "flushconfig") {
+        if a.len() != 2 { return .Err(sent_arity()) }
+        // No config rewrite in flags mode (documented); accepted as Redis does.
+        r.ok()
+        return .Ok(())
+    }
+    if a.is(1, "pending-scripts") {
+        if a.len() != 2 { return .Err(sent_arity()) }
+        r.array(s.sent_scripts.len())
+        for job in s.sent_scripts {
+            r.map(5)
+            r.text("argv")
+            r.array(job.argv.len())
+            for w in job.argv { r.text(w) }
+            r.text("flags")
+            r.text("scheduled")
+            r.text("pid")
+            r.text("0")
+            r.text("run-delay")
+            r.text("0")
+            r.text("retry-num")
+            r.text("0")
+        }
+        return .Ok(())
+    }
+    if a.is(1, "is-master-down-by-addr") {
+        if a.len() != 6 { return .Err(sent_arity()) }
+        let host = lossy(a.at(2))
+        let port = a.int(3)?
+        let epoch = a.int(4)?
+        let candidate = lossy(a.at(5))
+        let found: Option<u64> = .None
+        for mi in 0..s.sent_masters.len() {
+            if s.sent_masters[mi].gone { continue }
+            if sent_master_node(s, mi) is .Some(mn) {
+                if s.sent_nodes[mn].host == host && s.sent_nodes[mn].port.to_i64() == port { found = .Some(mi) }
+            }
+        }
+        let isdown = false
+        let leader = "*"
+        let leader_epoch: u64 = 0
+        if found is .Some(mi) {
+            if sent_master_node(s, mi) is .Some(mn) { isdown = s.sent_nodes[mn].s_down }
+            if candidate != "*" {
+                let vote = sent_vote(mut s, mi, std.num.max(epoch, 0).to_u64(), candidate)
+                leader = if vote.0.len() > 0 { vote.0 } else { "*" }
+                leader_epoch = vote.1
+            }
+        }
+        r.array(3)
+        r.flag(isdown)
+        r.text(leader)
+        r.count(leader_epoch)
+        return .Ok(())
+    }
+    if a.is(1, "monitor") {
+        if a.len() != 6 { return .Err(sent_arity()) }
+        let quorum = a.int(5)?
+        let port = a.int(4)?
+        if quorum <= 0 { return .Err(.Msg("ERR Quorum must be 1 or greater.")) }
+        if port <= 0 || port > 65535 { return .Err(.Msg("ERR Invalid port")) }
+        match sent_add_master(mut s, lossy(a.at(2)), lossy(a.at(3)), port.to_u64(), quorum.to_u64()) {
+            .Ok(_) => r.ok(),
+            .Err(why) => return .Err(.Msg(why)),
+        }
+        return .Ok(())
+    }
+    if a.is(1, "remove") {
+        if a.len() != 3 { return .Err(sent_arity()) }
+        let .Some(mi) = sent_master_idx(s, lossy(a.at(2))) else { return .Err(sent_no_master()) }
+        if sent_master_node(s, mi) is .Some(mn) { sent_node_event(mut s, "-monitor", mn, "") }
+        s.sent_masters[mi].gone = true
+        for i in 0..s.sent_nodes.len() {
+            if s.sent_nodes[i].master == mi && !s.sent_nodes[i].gone {
+                s.sent_nodes[i].gone = true
+                sent_drop_links(mut s, i)
+            }
+        }
+        r.ok()
+        return .Ok(())
+    }
+    if a.is(1, "set") {
+        return sent_cmd_set(mut s, a, mut r)
+    }
+    if a.is(1, "config") {
+        return sent_cmd_config(mut s, a, mut r)
+    }
+    if a.is(1, "info-cache") {
+        let list: Vec<u64> = []
+        if a.len() == 2 {
+            for mi in 0..s.sent_masters.len() { if !s.sent_masters[mi].gone { list.push(mi) } }
+        } else {
+            for j in 2..a.len() {
+                if sent_master_idx(s, lossy(a.at(j))) is .Some(mi) { list.push(mi) }
+            }
+        }
+        r.array(list.len() * 2)
+        for mi in list {
+            r.text(s.sent_masters[mi].name)
+            let nodes: Vec<u64> = []
+            if sent_master_node(s, mi) is .Some(mn) { nodes.push(mn) }
+            for i in sent_nodes_of(s, mi, 1) { nodes.push(i) }
+            r.array(nodes.len())
+            for i in nodes {
+                r.array(2)
+                r.int(if s.sent_nodes[i].info_refresh > 0 { std.num.max(s.now - s.sent_nodes[i].info_refresh, 0) } else { 0 })
+                if s.sent_nodes[i].info_cache.len() > 0 { r.text(s.sent_nodes[i].info_cache) } else { r.null() }
+            }
+        }
+        return .Ok(())
+    }
+    if a.is(1, "info") {
+        // Extension (Redis 7.0 rejects SENTINEL INFO): the sentinel
+        // INFO section as a bulk string.
+        r.text(sent_info_section(s))
+        return .Ok(())
+    }
+    if a.is(1, "debug") {
+        if a.len() == 2 {
+            let pairs = [("INFO-PERIOD", "10000"), ("PING-PERIOD", "1000"), ("ASK-PERIOD", "1000"),
+                ("PUBLISH-PERIOD", "2000"), ("DEFAULT-DOWN-AFTER", "30000"),
+                ("DEFAULT-FAILOVER-TIMEOUT", "180000"), ("TILT-TRIGGER", "2000"),
+                ("TILT-PERIOD", "30000"), ("SLAVE-RECONF-TIMEOUT", "10000"),
+                ("MIN-LINK-RECONNECT-PERIOD", "15000"), ("ELECTION-TIMEOUT", "10000"),
+                ("SCRIPT-MAX-RUNTIME", "60000"), ("SCRIPT-RETRY-DELAY", "30000")]
+            r.map(pairs.len())
+            for p in pairs { r.text(p.0); r.text(p.1) }
+            return .Ok(())
+        }
+        r.ok()
+        return .Ok(())
+    }
+    if a.is(1, "simulate-failure") {
+        if a.len() == 3 && a.is(2, "help") {
+            r.array(2)
+            r.text("crash-after-election")
+            r.text("crash-after-promotion")
+            return .Ok(())
+        }
+        return .Err(.Msg("ERR Unknown failure simulation specified"))
+    }
+    .Err(.Msg("ERR unknown subcommand '${lossy(a.at(1))}'. Try SENTINEL HELP."))
+}
+
+priv fn sent_reset_master(mut s: State, mi: u64) {
+    for i in 0..s.sent_nodes.len() {
+        if s.sent_nodes[i].master == mi && s.sent_nodes[i].kind != 0 && !s.sent_nodes[i].gone {
+            s.sent_nodes[i].gone = true
+            sent_drop_links(mut s, i)
+        }
+    }
+    s.sent_masters[mi].failover_state = 0
+    s.sent_masters[mi].promoted = -1
+    s.sent_masters[mi].leader = ""
+    s.sent_masters[mi].failover_start = 0
+    if sent_master_node(s, mi) is .Some(mn) {
+        s.sent_nodes[mn].s_down = false
+        s.sent_nodes[mn].o_down = false
+        s.sent_nodes[mn].runid = ""
+        s.sent_nodes[mn].last_ok = s.now
+        s.sent_nodes[mn].last_pong = s.now
+        s.sent_nodes[mn].role_reported = "master"
+        s.sent_nodes[mn].role_time = s.now
+        sent_drop_links(mut s, mn)
+        sent_node_event(mut s, "+reset-master", mn, "")
+    }
+}
+
+priv fn sent_cmd_set(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.len() < 5 { return .Err(sent_arity()) }
+    let .Some(mi) = sent_master_idx(s, lossy(a.at(2))) else { return .Err(sent_no_master()) }
+    let j: u64 = 3
+    while j < a.len() {
+        if j + 1 >= a.len() {
+            return .Err(.Msg("ERR Unknown option or number of arguments for SENTINEL SET '${lossy(a.at(j))}'"))
+        }
+        let option = lower_str(a.at(j))
+        let value = lossy(a.at(j + 1))
+        let num = parse_int(a.at(j + 1))
+        match option {
+            "down-after-milliseconds" | "failover-timeout" | "parallel-syncs" | "quorum" => {
+                let .Some(n) = num else {
+                    return .Err(.Msg("ERR Invalid argument '$value' for SENTINEL SET '$option'"))
+                }
+                if n <= 0 {
+                    return .Err(.Msg("ERR Invalid argument '$value' for SENTINEL SET '$option'"))
+                }
+                match option {
+                    "down-after-milliseconds" => s.sent_masters[mi].down_after = n,
+                    "failover-timeout" => s.sent_masters[mi].failover_timeout = n,
+                    "parallel-syncs" => s.sent_masters[mi].parallel_syncs = n.to_u64(),
+                    _ => s.sent_masters[mi].quorum = n.to_u64(),
+                }
+            },
+            "notification-script" | "client-reconfig-script" => {
+                if s.sent_deny_scripts {
+                    return .Err(.Msg("ERR Reconfiguration of scripts path is denied for security reasons. Check the deny-scripts-reconfig configuration directive in your Sentinel configuration"))
+                }
+                if option == "notification-script" { s.sent_masters[mi].notif_script = value.clone() }
+                else { s.sent_masters[mi].reconfig_script = value.clone() }
+            },
+            "auth-pass" => {
+                s.sent_masters[mi].auth_pass = value.clone()
+                sent_drop_master_links(mut s, mi)
+            },
+            "auth-user" => {
+                s.sent_masters[mi].auth_user = value.clone()
+                sent_drop_master_links(mut s, mi)
+            },
+            "deny-scripts-reconfig" => {
+                // Extension: Redis only allows this in the config file.
+                if value == "yes" { s.sent_deny_scripts = true }
+                else if value == "no" { s.sent_deny_scripts = false }
+                else { return .Err(.Msg("ERR Invalid argument '$value' for SENTINEL SET '$option'")) }
+            },
+            _ => return .Err(.Msg("ERR Unknown option or number of arguments for SENTINEL SET '$option'")),
+        }
+        if sent_master_node(s, mi) is .Some(mn) {
+            let shown = if option == "auth-pass" { "******" } else { value.clone() }
+            sent_node_event(mut s, "+set", mn, "$option $shown")
+        }
+        j += 2
+    }
+    r.ok()
+    .Ok(())
+}
+
+priv fn sent_drop_master_links(mut s: State, mi: u64) {
+    for i in 0..s.sent_nodes.len() {
+        if s.sent_nodes[i].master == mi && s.sent_nodes[i].kind != 2 && !s.sent_nodes[i].gone {
+            sent_drop_links(mut s, i)
+        }
+    }
+}
+
+priv fn sent_cmd_config(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.len() >= 3 && a.is(2, "get") && a.len() == 4 {
+        let pairs = [
+            ("resolve-hostnames", if s.sent_resolve_hostnames { "yes" } else { "no" }),
+            ("announce-hostnames", if s.sent_announce_hostnames { "yes" } else { "no" }),
+            ("announce-ip", s.sent_announce_ip.clone()),
+            ("announce-port", "${s.sent_announce_port}"),
+            ("sentinel-user", s.sent_user.clone()),
+            ("sentinel-pass", s.sent_pass.clone()),
+        ]
+        let hits: Vec<(str, str)> = []
+        for p in pairs {
+            if glob(a.at(3), bytes_of(p.0), true) { hits.push(p.clone()) }
+        }
+        r.map(hits.len())
+        for p in hits { r.text(p.0); r.text(p.1) }
+        return .Ok(())
+    }
+    if a.len() >= 3 && a.is(2, "set") && a.len() == 5 {
+        let option = lower_str(a.at(3))
+        let value = lossy(a.at(4))
+        match option {
+            "announce-ip" => s.sent_announce_ip = value,
+            "announce-port" => {
+                let .Some(n) = parse_int(a.at(4)) else { return .Err(.Msg("ERR Invalid argument '$value' for SENTINEL CONFIG SET")) }
+                if n < 0 || n > 65535 { return .Err(.Msg("ERR Invalid argument '$value' for SENTINEL CONFIG SET")) }
+                s.sent_announce_port = n.to_u64()
+            },
+            "sentinel-user" => s.sent_user = value,
+            "sentinel-pass" => s.sent_pass = value,
+            "resolve-hostnames" => s.sent_resolve_hostnames = value == "yes",
+            "announce-hostnames" => s.sent_announce_hostnames = value == "yes",
+            _ => return .Err(.Msg("ERR Unknown option or number of arguments for SENTINEL CONFIG SET '$option'")),
+        }
+        r.ok()
+        return .Ok(())
+    }
+    .Err(.Msg("ERR Only SENTINEL CONFIG GET <option> / SET <option> <value> are supported."))
+}
+
+test "sentinel reply parsing and replica choice" {
+    let parsed = sent_parse(b"*3\r\n:1\r\n$3\r\nabc\r\n:5\r\n", 0)
+    assert parsed is .Some(p) && p.0.items.len() == 3 && p.0.items[1].text == "abc" && p.1 == 21
+    assert sent_parse(b"$5\r\nab", 0) is .None
+    assert sent_info_field("# Replication\r\nrole:slave\r\nslave_priority:50\r\n", "slave_priority") == "50"
+    let s = State.new(std.crypto.SipKey.from_bytes([9; 16]), 1)
+    s.sentinel_mode = true
+    s.now = 100000
+    let mi = match sent_add_master(mut s, "m", "127.0.0.1", 7001, 1) { .Ok(x) => x, .Err(_) => 99 }
+    let a = sent_add_node(mut s, mi, 1, "127.0.0.1", 7002)
+    let b = sent_add_node(mut s, mi, 1, "127.0.0.1", 7003)
+    s.sent_nodes[a].disconnected = false
+    s.sent_nodes[b].disconnected = false
+    s.sent_nodes[a].priority = 100
+    s.sent_nodes[a].offset = 500
+    s.sent_nodes[b].priority = 50
+    s.sent_nodes[b].offset = 100
+    assert sent_select_replica(s, mi) == .Some(b)
+    s.sent_nodes[b].priority = 0
+    assert sent_select_replica(s, mi) == .Some(a)
+}
+
+/// COMMAND in sentinel mode: Redis exposes 15 top-level commands there.
+priv fn sent_command_names() -> Vec<str> {
+    ["command", "shutdown", "ping", "role", "hello", "psubscribe", "subscribe",
+     "sentinel", "unsubscribe", "auth", "publish", "client", "info",
+     "punsubscribe", "acl"]
+}
+
+priv fn sent_sub_names() -> Vec<(str, i64)> {
+    [("sentinel|info-cache", -3), ("sentinel|ckquorum", 3), ("sentinel|pending-scripts", 2),
+     ("sentinel|flushconfig", 2), ("sentinel|debug", -2), ("sentinel|remove", 3),
+     ("sentinel|replicas", 3), ("sentinel|slaves", 3), ("sentinel|set", -5),
+     ("sentinel|simulate-failure", -3), ("sentinel|monitor", 6), ("sentinel|config", -3),
+     ("sentinel|is-master-down-by-addr", 6), ("sentinel|myid", 2), ("sentinel|reset", 3),
+     ("sentinel|help", 2), ("sentinel|sentinels", 3), ("sentinel|master", 3),
+     ("sentinel|masters", 2), ("sentinel|failover", 3),
+     ("sentinel|get-master-addr-by-name", 3)]
+}
+
+priv fn sent_describe(name: str, arity: i64, subs: bool, mut r: Reply) {
+    r.array(10)
+    r.text(name)
+    r.int(arity)
+    r.set(1)
+    r.status("admin")
+    r.int(0)
+    r.int(0)
+    r.int(0)
+    r.set(3)
+    r.status("@admin")
+    r.status("@slow")
+    r.status("@dangerous")
+    r.array(0)
+    r.array(0)
+    if subs {
+        let list = sent_sub_names()
+        r.array(list.len())
+        for sub in list { sent_describe(sub.0.clone(), sub.1, false, mut r) }
+    } else {
+        r.array(0)
+    }
+}
+
+priv fn cmd_command_sentinel(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let names = sent_command_names()
+    if a.len() == 1 {
+        r.array(names.len())
+        for name in names {
+            if name == "sentinel" { sent_describe("sentinel", -2, true, mut r) }
+            else if s.commands.find(bytes_of(name)) is .Some(i) { describe(s, i, mut r) }
+        }
+    } else if a.is(1, "count") && a.len() == 2 {
+        r.count(names.len())
+    } else if a.is(1, "info") {
+        let want: Vec<str> = []
+        if a.len() == 2 { for name in names { want.push(name.clone()) } }
+        else { for j in 2..a.len() { want.push(lower_str(a.at(j))) } }
+        r.array(want.len())
+        for name in want {
+            if name == "sentinel" { sent_describe("sentinel", -2, true, mut r) }
+            else if names.contains(name) {
+                match s.commands.find(bytes_of(name)) {
+                    .Some(i) => describe(s, i, mut r),
+                    .None => r.null(),
+                }
+            } else { r.null() }
+        }
+    } else if a.is(1, "list") && (a.len() == 2 || (a.len() == 5 && a.is(2, "filterby"))) {
+        let all: Vec<str> = []
+        for name in names {
+            all.push(name.clone())
+            if name == "sentinel" {
+                for sub in sent_sub_names() { all.push(sub.0.clone()) }
+            }
+        }
+        let hits: Vec<str> = []
+        for name in all {
+            let want = if a.len() == 2 { true }
+                else if a.is(3, "pattern") { glob(a.at(4), bytes_of(name), true) }
+                else { false }
+            if want { hits.push(name.clone()) }
+        }
+        r.array(hits.len())
+        for h in hits { r.text(h) }
+    } else if a.is(1, "docs") {
+        r.map(0)
+    } else {
+        return sub_error(a, "COMMAND", ["count", "list", "info", "docs", "getkeys"])
+    }
+    .Ok(())
+}
+
+// ---------- sentinel.conf (minimal) ----------
+
+/// Applies a `sentinel-*` flag value to the defaults and to every
+/// master already being monitored, so flag order does not matter.
+priv fn sent_flag(mut s: State, name: str, value: str) -> Result<(), str> {
+    match name {
+        "sentinel-down-after-milliseconds" | "sentinel-failover-timeout" | "sentinel-parallel-syncs" => {
+            let .Some(n) = parse_int(bytes_of(value)) else { return .Err("must be a positive integer") }
+            if n <= 0 { return .Err("must be a positive integer") }
+            match name {
+                "sentinel-down-after-milliseconds" => {
+                    s.sent_def_down = n
+                    for mi in 0..s.sent_masters.len() { s.sent_masters[mi].down_after = n }
+                },
+                "sentinel-failover-timeout" => {
+                    s.sent_def_failover = n
+                    for mi in 0..s.sent_masters.len() { s.sent_masters[mi].failover_timeout = n }
+                },
+                _ => {
+                    s.sent_def_parallel = n.to_u64()
+                    for mi in 0..s.sent_masters.len() { s.sent_masters[mi].parallel_syncs = n.to_u64() }
+                },
+            }
+        },
+        "sentinel-auth-pass" => {
+            s.sent_def_auth_pass = value.clone()
+            for mi in 0..s.sent_masters.len() { s.sent_masters[mi].auth_pass = value.clone() }
+        },
+        "sentinel-auth-user" => {
+            s.sent_def_auth_user = value.clone()
+            for mi in 0..s.sent_masters.len() { s.sent_masters[mi].auth_user = value.clone() }
+        },
+        "sentinel-notification-script" => {
+            s.sent_def_notif = value.clone()
+            for mi in 0..s.sent_masters.len() { s.sent_masters[mi].notif_script = value.clone() }
+        },
+        "sentinel-client-reconfig-script" => {
+            s.sent_def_reconfig = value.clone()
+            for mi in 0..s.sent_masters.len() { s.sent_masters[mi].reconfig_script = value.clone() }
+        },
+        "sentinel-deny-scripts-reconfig" => {
+            if value == "yes" { s.sent_deny_scripts = true }
+            else if value == "no" { s.sent_deny_scripts = false }
+            else { return .Err("argument must be 'yes' or 'no'") }
+        },
+        "sentinel-announce-ip" => s.sent_announce_ip = value.clone(),
+        "sentinel-announce-port" => {
+            let .Some(n) = parse_int(bytes_of(value)) else { return .Err("must be a port number") }
+            if n < 0 || n > 65535 { return .Err("must be a port number") }
+            s.sent_announce_port = n.to_u64()
+        },
+        "sentinel-user" => s.sent_user = value.clone(),
+        "sentinel-pass" => s.sent_pass = value.clone(),
+        _ => return .Err("unknown setting"),
+    }
+    .Ok(())
+}
+
+/// Words of a config line, honouring double quotes simply.
+priv fn sent_config_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let quoted = false
+    let started = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '"' {
+            quoted = !quoted
+            started = true
+        } else if !quoted && (c == ' ' || c == '\t' || c == '\r') {
+            if started || cur.len() > 0 { out.push(cur.clone()); cur = ""; started = false }
+        } else {
+            cur.push(line[i..i + 1])
+            started = true
+        }
+    }
+    if started || cur.len() > 0 { out.push(cur) }
+    out
+}
+
+/// Parses a minimal sentinel.conf (also usable as a plain config for
+/// the settings bredis knows). Returns whether `port` was set. The
+/// file is never rewritten.
+priv fn sent_read_config(mut s: State, text: str) -> Result<bool, str> {
+    let port_set = false
+    for raw in text.split("\n") {
+        let line = raw.clone()
+        let words = sent_config_words(line)
+        if words.len() == 0 || words[0].starts_with("#") { continue }
+        let name = std.text.ascii_lower_str(words[0])
+        if name == "sentinel" {
+            if words.len() < 2 { return .Err("config file: bare 'sentinel' line") }
+            s.sentinel_mode = true
+            let sub = std.text.ascii_lower_str(words[1])
+            match sub {
+                "monitor" => {
+                    if words.len() != 6 { return .Err("config file: sentinel monitor needs name host port quorum") }
+                    let port = std.num.parse_u64(words[4]) ?? 0
+                    let quorum = std.num.parse_u64(words[5]) ?? 0
+                    match sent_add_master(mut s, words[2].clone(), words[3].clone(), port, quorum) {
+                        .Ok(_) => {},
+                        .Err(why) => return .Err("config file: $why"),
+                    }
+                },
+                "down-after-milliseconds" | "failover-timeout" | "parallel-syncs" | "auth-pass"
+                | "auth-user" | "notification-script" | "client-reconfig-script"
+                | "config-epoch" | "leader-epoch" => {
+                    if words.len() != 4 { return .Err("config file: sentinel $sub needs a master name and a value") }
+                    let .Some(mi) = sent_master_idx(s, words[2]) else {
+                        return .Err("config file: sentinel $sub for unknown master '${words[2]}'")
+                    }
+                    let value = words[3].clone()
+                    match sub {
+                        "down-after-milliseconds" => s.sent_masters[mi].down_after = parse_int(bytes_of(value)) ?? 30000,
+                        "failover-timeout" => s.sent_masters[mi].failover_timeout = parse_int(bytes_of(value)) ?? 180000,
+                        "parallel-syncs" => s.sent_masters[mi].parallel_syncs = std.num.parse_u64(value) ?? 1,
+                        "auth-pass" => s.sent_masters[mi].auth_pass = value,
+                        "auth-user" => s.sent_masters[mi].auth_user = value,
+                        "notification-script" => s.sent_masters[mi].notif_script = value,
+                        "client-reconfig-script" => s.sent_masters[mi].reconfig_script = value,
+                        "config-epoch" => s.sent_masters[mi].config_epoch = std.num.parse_u64(value) ?? 0,
+                        _ => s.sent_masters[mi].leader_epoch = std.num.parse_u64(value) ?? 0,
+                    }
+                },
+                "deny-scripts-reconfig" => {
+                    if words.len() != 3 { return .Err("config file: sentinel deny-scripts-reconfig needs yes or no") }
+                    s.sent_deny_scripts = words[2] == "yes"
+                },
+                "announce-ip" => { if words.len() == 3 { s.sent_announce_ip = words[2].clone() } },
+                "announce-port" => { if words.len() == 3 { s.sent_announce_port = std.num.parse_u64(words[2]) ?? 0 } },
+                "sentinel-user" => { if words.len() == 3 { s.sent_user = words[2].clone() } },
+                "sentinel-pass" => { if words.len() == 3 { s.sent_pass = words[2].clone() } },
+                "myid" => { if words.len() == 3 { s.run_id = words[2].clone() } },
+                "current-epoch" => { if words.len() == 3 { s.sent_epoch = std.num.parse_u64(words[2]) ?? 0 } },
+                "resolve-hostnames" => { if words.len() == 3 { s.sent_resolve_hostnames = words[2] == "yes" } },
+                "announce-hostnames" => { if words.len() == 3 { s.sent_announce_hostnames = words[2] == "yes" } },
+                _ => return .Err("config file: unknown sentinel directive '$sub'"),
+            }
+            continue
+        }
+        // Plain settings bredis knows, plus a few accepted-and-ignored
+        // Redis directives that do not change behaviour here.
+        match name {
+            "bind" | "protected-mode" | "daemonize" | "supervised" | "pidfile" | "logfile"
+            | "loglevel" | "tcp-keepalive" | "tcp-backlog" | "databases" | "hz" => continue,
+            "user" => {
+                // Only the default user's password is honoured.
+                if words.len() > 2 && words[1] == "default" {
+                    for w in words {
+                        if w.starts_with(">") {
+                            let _ = start_with(mut s, "requirepass", w[1..].clone())
+                        }
+                    }
+                }
+                continue
+            },
+            _ => {},
+        }
+        let value = std.text.join(words[1..].to_vec(), " ")
+        match start_with(mut s, name.clone(), value) {
+            .Ok(_) => { if name == "port" { port_set = true } },
+            .Err(why) => return .Err("config file: $name: $why"),
+        }
+    }
+    .Ok(port_set)
+}
