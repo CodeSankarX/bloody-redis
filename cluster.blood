@@ -938,6 +938,7 @@ priv fn cl_del_keys_in_slot(mut s: State, slot: u64) {
     s.cur = 0
     for k in keys {
         if remove_key(mut s, k) {
+            s.data_bytes_ok = false
             s.dirty += 1
             log_words(mut s, "DEL", [k.view_of()])
         }
