@@ -142,6 +142,28 @@ pub fn Ladder.count(z: Ladder, below: |f64, [u8]| -> bool) -> u64 {
     n
 }
 
+/// How many members score below `bound` (or at it, when `include_equal`).
+/// Score-only: no member-name lookups, unlike the generic [[Ladder.count]] —
+/// this is the hot path for ZCOUNT/ZREMRANGEBYSCORE on a large set.
+pub fn Ladder.count_score(z: Ladder, bound: f64, include_equal: bool) -> u64 {
+    let n: u64 = 0
+    for run in z.runs {
+        let last = run[run.len() - 1]
+        if last.score < bound || (include_equal && last.score == bound) {
+            n += run.len()
+            continue
+        }
+        let a: u64 = 0
+        let b = run.len()
+        while a < b {
+            let mid = (a + b) / 2
+            if run[mid].score < bound || (include_equal && run[mid].score == bound) { a = mid + 1 } else { b = mid }
+        }
+        return n + a
+    }
+    n
+}
+
 /// Visits `n` members from rank `from`, upwards, or downwards when `rev`.
 pub fn Ladder.walk(z: Ladder, from: u64, n: u64, rev: bool, f: |[u8], f64| -> ()) {
     if n == 0 || from >= z.len() { return }
@@ -268,6 +290,14 @@ pub fn ZSet.rank(z: ZSet, score: f64, m: [u8]) -> u64 {
 }
 
 /// How many members `below` holds for; it must hold for a prefix of the order.
+pub fn ZSet.count_score(z: ZSet, bound: f64, include_equal: bool) -> u64 {
+    if z.packed() {
+        prefix(z.pack) { v, _ => v < bound || (include_equal && v == bound) }.0
+    } else {
+        z.full[0].count_score(bound, include_equal)
+    }
+}
+
 pub fn ZSet.count(z: ZSet, below: |f64, [u8]| -> bool) -> u64 {
     if z.packed() { prefix(z.pack, below).0 } else { z.full[0].count(below) }
 }

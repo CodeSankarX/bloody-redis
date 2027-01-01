@@ -41,8 +41,32 @@ pub struct Client {
     monitor: bool = false
     blocked: Option<Blocked> = .None
     no_evict: bool = false
+    /// ACL user this connection authenticated as.
+    user: str = "default"
+    /// Commands held by `CLIENT PAUSE`, in order.
+    paused: Vec<Owned> = []
+    /// `CLIENT TRACKING` state and the keys this client has read.
+    tracking: bool = false
+    track_redirect: i64 = -1
+    track_prefixes: Vec<Vec<u8>> = []
+    track_noloop: bool = false
+    track_optin: bool = false
+    track_optout: bool = false
+    caching: bool = false
+    seen_keys: Vec<(u64, Vec<u8>)> = []
     /// `CLIENT REPLY`: 0 on, 1 off, 2 skip the next, 3 skipping.
     mute: u8 = 0
+    /// Replication: this connection is a replica of us (after PSYNC).
+    is_replica: bool = false
+    repl_ack: u64 = 0
+    repl_listen_port: u64 = 0
+    repl_capa: str = ""
+    repl_since: i64 = 0
+    repl_last_ack_at: i64 = 0
+    /// `WAIT` in progress: replicas needed, offset to reach, deadline (0 = forever).
+    wait_need: u64 = 0
+    wait_offset: u64 = 0
+    wait_until: i64 = 0
 }
 
 /// A command waiting for data. It runs again when one of its keys gets some.
@@ -162,6 +186,52 @@ pub struct State {
     zset_max: Limits
     list_fill: i64 = -2
     need_pass: bool = false
+    /// maxmemory/eviction; see gaps.blood.
+    maxmemory: u64 = 0
+    policy: str = "noeviction"
+    samples: u64 = 5
+    stat_evicted: u64 = 0
+    freq: std.SecureMap<Vec<u8>, u64>
+    users: Vec<User> = []
+    acl_log: Vec<AclLog> = []
+    pause_until: i64 = 0
+    pause_write: bool = false
+    migrate: Option<MigrateJob> = .None
+    /// Replication (see replication.blood). `repl_offset` is the primary stream
+    /// offset: bytes fed to replicas, or bytes applied from our primary.
+    repl_id: str = ""
+    repl_id2: str = "0000000000000000000000000000000000000000"
+    second_offset: i64 = -1
+    repl_offset: u64 = 0
+    backlog: std.bytes.Bytes = std.bytes.Bytes.new()
+    backlog_first: u64 = 0
+    repl_db: i64 = -1
+    repl_defer: bool = false
+    repl_pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    applying_repl: bool = false
+    sync_full: u64 = 0
+    sync_partial_ok: u64 = 0
+    sync_partial_err: u64 = 0
+    last_ping_at: i64 = 0
+    /// Replica side: our primary (empty host = we are a primary).
+    master_host: str = ""
+    master_port: u64 = 0
+    master_replid: str = ""
+    /// 0 none, 1 handshake, 2 receiving RDB, 3 online, 4 waiting to reconnect.
+    repl_state: u64 = 0
+    hs_step: u64 = 0
+    master_slot: i64 = -1
+    master_outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    rdb_left: i64 = -1
+    rdb_eof: str = ""
+    rdb_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    fullresync_offset: u64 = 0
+    repl_want_connect: bool = false
+    repl_close_master: bool = false
+    repl_retry_at: i64 = 0
+    master_last_data_at: i64 = 0
+    last_ack_sent_at: i64 = 0
+    master_link_down_since: i64 = 0
 }
 
 @derive(Copy)
@@ -171,6 +241,8 @@ pub enum Ask {
     Shutdown { save: bool }
     /// `CONFIG SET` may have changed the files in use.
     Configure
+    /// `MIGRATE`: the job is in [[State.migrate]]; only the event loop may dial out.
+    Migrate
 }
 
 pub fn State.new(key: std.crypto.SipKey, seed: u64) -> State {
@@ -184,7 +256,9 @@ pub fn State.new(key: std.crypto.SipKey, seed: u64) -> State {
         zset_max: Limits { n: 0, size: 0, key },
         channels: std.SecureMap.with_key(key),
         shards: std.SecureMap.with_key(key),
+        freq: std.SecureMap.with_key(key),
     }
+    s.users.push(default_user())
     for _ in 0..16 {
         s.dbs.push(Db.new(key))
     }
@@ -204,6 +278,7 @@ pub fn State.husk(key: std.crypto.SipKey) -> State {
         zset_max: Limits { n: 0, size: 0, key },
         channels: std.SecureMap.with_key(key),
         shards: std.SecureMap.with_key(key),
+        freq: std.SecureMap.with_key(key),
     }
 }
 
@@ -315,6 +390,7 @@ priv fn look(mut s: State, k: [u8]) -> Option<u64> {
         return .None
     }
     s.stat_hits += 1
+    if s.policy.contains("lfu") { bump_freq(mut s, k) }
     let now = s.now / 1000
     let m = s.dbs[s.cur].meta(i)
     if m.used != now && !m.lent {
@@ -356,6 +432,7 @@ priv fn changed(mut s: State, k: [u8]) {
 @inline
 priv fn touch(mut s: State, k: [u8]) {
     if s.watched > 0 { touch_watchers(mut s, k) }
+    track_invalidate(mut s, k)
 }
 
 priv fn touch_watchers(mut s: State, k: [u8]) {
@@ -400,7 +477,6 @@ priv fn send_event(mut s: State, class: u8, event: str, k: [u8]) {
 
 /// Logs `words` in place of the running command.
 priv fn rewrite(mut s: State, cmd: str, words: [[u8]]) {
-    if !s.aof_on { return }
     let o = Owned {}
     o.push(cmd)
     for w in words { o.push(w) }
@@ -409,11 +485,13 @@ priv fn rewrite(mut s: State, cmd: str, words: [[u8]]) {
 
 /// Appends a command to the append-only file's buffer on its own, outside the running command.
 priv fn log_words(mut s: State, cmd: str, words: [[u8]]) {
-    if !s.aof_on { return }
     let o = Owned {}
     o.push(cmd)
     for w in words { o.push(w) }
-    log_args(mut s, o.args())
+    if s.aof_on { log_args(mut s, o.args()) }
+    // Expiry/eviction deletions propagate like any write. On a replica the
+    // primary sends the DEL, so local expiry must not invent its own stream.
+    if s.master_host.len() == 0 && !s.applying_repl { propagate_cmd(mut s, o.args()) }
 }
 
 priv fn log_args(mut s: State, a: Args) {

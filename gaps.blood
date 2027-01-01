@@ -1,0 +1,717 @@
+namespace bredis
+
+// Production gaps filled after the first release: maxmemory/eviction, ACL users,
+// CLIENT PAUSE/TRACKING, COMMAND DOCS + key specs, and MIGRATE (the dial-out itself
+// lives in disk.blood's [[perform]], the only place with network services).
+// Honest limits are documented in README "What is missing".
+
+// ---------- maxmemory / eviction ----------
+
+/// Estimated dataset size: key + value + fixed per-entry overhead, all databases.
+/// This is deliberately not RSS: a small --maxmemory must work on a small dataset,
+/// and RSS includes the runtime. It is an estimate, like Redis's used_memory is
+/// allocator accounting; the two will not agree byte for byte.
+priv fn dataset_bytes(s: State) -> u64 {
+    let total: u64 = 0
+    for db in 0..s.dbs.len() {
+        for i in 0..s.dbs[db].map.len() {
+            let m = s.dbs[db].meta(i)
+            let data = s.dbs[db].text(i).len()
+            total += s.dbs[db].map.name(i).len() + 64
+            total += if m.inside() { data } else { weigh(s, m.kind, m.slot, data) }
+        }
+        total += s.dbs[db].expires.len() * 48
+    }
+    total
+}
+
+priv fn freq_key(db: u64, k: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(k.len() + 1)
+    out.push_byte(db.to_u8())
+    out.push_bytes(k)
+    move out
+}
+
+/// LFU counter: Redis's logarithmic counter, simplified — increments with
+/// probability 1/(counter+1), capped at 255, no decay timer (documented).
+priv fn bump_freq(mut s: State, k: [u8]) {
+    let key = freq_key(s.cur, k)
+    let cur = s.freq.get_cloned(key.clone()) ?? 5
+    if cur < 255 && s.rng.below(cur + 1) == 0 {
+        s.freq.insert(move key, cur + 1)
+    } else if cur == 5 {
+        s.freq.insert(move key, 5)
+    }
+}
+
+priv fn freq_of(s: State, db: u64, k: [u8]) -> u64 {
+    s.freq.get_cloned(freq_key(db, k)) ?? 5
+}
+
+/// Whether `policy` may evict from the volatile set only.
+priv fn volatile_only(policy: str) -> bool { policy.starts_with("volatile") }
+
+/// Picks one victim by sampling, Redis-style. Returns (db, key).
+priv fn pick_victim(mut s: State) -> Option<(u64, Vec<u8>)> {
+    let volatile = volatile_only(s.policy)
+    let best: Option<(u64, Vec<u8>)> = .None
+    let best_score: i64 = 0
+    // Sample across the databases that actually hold candidates.
+    let homes: Vec<u64> = []
+    for d in 0..s.dbs.len() {
+        if (if volatile { s.dbs[d].expires.len() } else { s.dbs[d].map.len() }) > 0 { homes.push(d) }
+    }
+    if homes.len() == 0 { return .None }
+    let tries: u64 = 0
+    while tries < 16 {
+        tries += 1
+        let db = homes[s.rng.below(homes.len())]
+        let n = if volatile { s.dbs[db].expires.len() } else { s.dbs[db].map.len() }
+        if n == 0 { continue }
+        for _ in 0..s.samples {
+            let i = s.rng.below(n)
+            let k = if volatile { s.dbs[db].expires.name(i).to_vec() } else { s.dbs[db].map.name(i).to_vec() }
+            if s.policy.contains("random") {
+                return .Some((db, move k))
+            }
+            // Lower score = better victim for lru (oldest), lfu (coldest), ttl (soonest).
+            let score: i64 = if s.policy.contains("lru") {
+                match s.dbs[db].map.find(k) {
+                    .Some(j) => s.dbs[db].meta(j).used,
+                    .None => continue,
+                }
+            } else if s.policy.contains("lfu") {
+                freq_of(s, db, k).to_i64()
+            } else {
+                // volatile-ttl
+                s.dbs[db].expiry(k) ?? (1 << 62)
+            }
+            if best is .None || score < best_score {
+                best = .Some((db, move k))
+                best_score = score
+            }
+        }
+        if best is .Some(_) { return best }
+    }
+    best
+}
+
+/// Evicts until the dataset estimate fits maxmemory. False = caller must OOM.
+/// Called before denyoom commands only, as in Redis.
+priv fn evict_if_needed(mut s: State) -> bool {
+    if s.maxmemory == 0 { return true }
+    if s.clients[s.cid].no_evict { return true }
+    let used = dataset_bytes(s)
+    if used <= s.maxmemory { return true }
+    if s.policy == "noeviction" { return false }
+    let save_cur = s.cur
+    let guard: u64 = 0
+    while dataset_bytes(s) > s.maxmemory {
+        guard += 1
+        if guard > 100000 { break }
+        let .Some(victim) = pick_victim(mut s) else { break }
+        s.cur = victim.0
+        if remove_key(mut s, victim.1) {
+            s.stat_evicted += 1
+            s.dirty += 1
+            log_words(mut s, "DEL", [victim.1.view_of()])
+            notify(mut s, 'e', "evicted", victim.1)
+            let _ = s.freq.remove(freq_key(victim.0, victim.1))
+        }
+    }
+    s.cur = save_cur
+    dataset_bytes(s) <= s.maxmemory
+}
+
+const OOM: str = "OOM command not allowed when used memory > 'maxmemory'."
+
+// ---------- ACL users ----------
+
+pub struct User {
+    name: str = ""
+    on: bool = false
+    nopass: bool = false
+    /// SHA-256 hex of each password.
+    passwords: Vec<str> = []
+    allkeys: bool = false
+    /// Key patterns as written: `~pat`, `%R~pat`, `%W~pat`, `%RW~pat`.
+    keys: Vec<str> = []
+    allchannels: bool = false
+    channels: Vec<str> = []
+    allcommands: bool = false
+    cats: Vec<str> = []
+    deny_cats: Vec<str> = []
+    cmds: Vec<str> = []
+    deny_cmds: Vec<str> = []
+}
+
+pub struct AclLog {
+    count: u64 = 1
+    reason: str = ""
+    context: str = ""
+    object: str = ""
+    username: str = ""
+    at: i64 = 0
+    client: str = ""
+}
+
+priv fn default_user() -> User {
+    User { name: "default", on: true, nopass: true, allkeys: true, allchannels: true, allcommands: true }
+}
+
+/// Keeps the default user in step with requirepass (CONFIG SET / --requirepass).
+priv fn sync_default_user(mut s: State) {
+    if s.users.len() == 0 { s.users.push(default_user()) }
+    let pass = setting(s, "requirepass")
+    if pass.len() > 0 {
+        s.users[0].nopass = false
+        s.users[0].passwords = [std.enc.hex_str(std.crypto.sha256(pass))]
+    }
+}
+
+priv fn user_index(s: State, name: str) -> Option<u64> {
+    for i in 0..s.users.len() {
+        if s.users[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn acl_log_add(mut s: State, reason: str, object: str) {
+    let username = s.clients[s.cid].user.clone()
+    for i in 0..s.acl_log.len() {
+        if s.acl_log[i].reason == reason && s.acl_log[i].object == object && s.acl_log[i].username == username {
+            s.acl_log[i].count += 1
+            s.acl_log[i].at = s.now
+            return
+        }
+    }
+    s.acl_log.push(AclLog { reason: reason.clone(), context: "toplevel", object: object.clone(), username, at: s.now, client: client_line(s, s.cid) })
+    if s.acl_log.len() > 128 { let _ = s.acl_log.remove(0) ?? AclLog {} }
+}
+
+/// Whether user `u` may run command spec `i` with args `a` (command + key + channel checks).
+/// Returns "" when allowed, else the NOPERM message.
+priv fn acl_check(s: State, u: User, i: u64, a: Args) -> str {
+    let spec = s.commands.specs[i]
+    // Connection housekeeping is always allowed, as in Redis.
+    if spec.name == "auth" || spec.name == "hello" || spec.name == "quit" || spec.name == "reset" { return "" }
+    if spec.name == "acl" && a.len() > 1 && a.is(1, "whoami") { return "" }
+    if !u.allcommands {
+        let sub = if a.len() > 1 { "${spec.name}|${lower_str(a.at(1))}" } else { "" }
+        let allowed = u.cmds.contains(spec.name) || (sub.len() > 0 && u.cmds.contains(sub))
+        if !allowed {
+            for c in words_of(spec.cats) {
+                if u.cats.contains(c) { allowed = true }
+            }
+        }
+        if u.deny_cmds.contains(spec.name) || (sub.len() > 0 && u.deny_cmds.contains(sub)) { allowed = false }
+        for c in words_of(spec.cats) {
+            if u.deny_cats.contains(c) { allowed = false }
+        }
+        if !allowed { return "NOPERM this user has no permissions to run the '${spec.name}' command" }
+    }
+    // Key patterns.
+    if !u.allkeys {
+        match keys_of(s, a, 0) {
+            .Ok(at) => {
+                let writing = spec.flags & F_WRITE != 0
+                for k in at {
+                    if !key_allowed(u, a.at(k), writing) {
+                        return "NOPERM this user has no permissions to access one of the keys used as arguments"
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    // Channel patterns for pub/sub commands.
+    if !u.allchannels && (spec.name == "publish" || spec.name == "subscribe" || spec.name == "ssubscribe" || spec.name == "spublish") {
+        for j in 1..a.len() {
+            if spec.name == "publish" && j > 1 { break }
+            let ok = false
+            for p in u.channels {
+                if glob(bytes_of(p), a.at(j), false) { ok = true }
+            }
+            if !ok { return "NOPERM this user has no permissions to access one of the channels used as arguments" }
+        }
+    }
+    ""
+}
+
+priv fn key_allowed(u: User, k: [u8], writing: bool) -> bool {
+    for p in u.keys {
+        let pat = p.clone()
+        let mode = ""
+        if pat.starts_with("%R~") { mode = "r"; pat = pat[3..].clone() }
+        else if pat.starts_with("%W~") { mode = "w"; pat = pat[3..].clone() }
+        else if pat.starts_with("%RW~") { pat = pat[4..].clone() }
+        else if pat.starts_with("~") { pat = pat[1..].clone() }
+        if mode == "r" && writing { continue }
+        if mode == "w" && !writing { continue }
+        if glob(bytes_of(pat), k, false) { return true }
+    }
+    false
+}
+
+/// Applies ACL SETUSER rules to `u`. Error text on a bad rule.
+priv fn acl_rules(mut s: State, mut u: User, rules: Vec<str>) -> Result<(), str> {
+    for rule in rules {
+        let w = rule.clone()
+        let lw = std.text.ascii_lower_str(w)
+        if lw == "on" { u.on = true }
+        else if lw == "off" { u.on = false }
+        else if lw == "reset" {
+            let name = u.name.clone()
+            u = User { name }
+        }
+        else if lw == "nopass" { u.nopass = true; u.passwords = [] }
+        else if lw == "resetpass" { u.nopass = false; u.passwords = [] }
+        else if w.starts_with(">") {
+            u.nopass = false
+            let h = std.enc.hex_str(std.crypto.sha256(w[1..]))
+            if !u.passwords.contains(h) { u.passwords.push(h) }
+        }
+        else if w.starts_with("<") {
+            let h = std.enc.hex_str(std.crypto.sha256(w[1..]))
+            u.passwords.retain { p => p != h }
+        }
+        else if w.starts_with("#") {
+            let h = std.text.ascii_lower_str(w[1..].clone())
+            if h.len() != 64 { return .Err("ERR Error in ACL SETUSER modifier '#${w[1..]}': The password hash must be 64 characters and contain only lowercase hexadecimal digits") }
+            u.nopass = false
+            if !u.passwords.contains(h) { u.passwords.push(h) }
+        }
+        else if w.starts_with("!") {
+            let h = std.text.ascii_lower_str(w[1..].clone())
+            u.passwords.retain { p => p != h }
+        }
+        else if lw == "allkeys" { u.allkeys = true; u.keys = ["~*"] }
+        else if lw == "resetkeys" { u.allkeys = false; u.keys = [] }
+        else if w.starts_with("~") || w.starts_with("%") {
+            u.allkeys = false
+            if !u.keys.contains(w) { u.keys.push(w.clone()) }
+        }
+        else if lw == "allchannels" { u.allchannels = true; u.channels = ["*"] }
+        else if lw == "resetchannels" { u.allchannels = false; u.channels = [] }
+        else if w.starts_with("&") {
+            u.allchannels = false
+            let pat = w[1..].clone()
+            if !u.channels.contains(pat) { u.channels.push(pat) }
+        }
+        else if lw == "allcommands" { u.allcommands = true; u.cats = []; u.deny_cats = []; u.cmds = []; u.deny_cmds = [] }
+        else if lw == "nocommands" { u.allcommands = false; u.cats = []; u.deny_cats = []; u.cmds = []; u.deny_cmds = [] }
+        else if w.starts_with("+@") || w.starts_with("-@") {
+            let cat = std.text.ascii_lower_str(w[2..].clone())
+            if cat == "all" {
+                if w.starts_with("+") { u.allcommands = true } else { u.allcommands = false; u.cats = []; u.cmds = [] }
+                continue
+            }
+            if !words_of(CATEGORIES).contains(cat) {
+                return .Err("ERR Error in ACL SETUSER modifier '$w': Unknown command or category name in ACL")
+            }
+            u.allcommands = false
+            if w.starts_with("+") {
+                if !u.cats.contains(cat) { u.cats.push(cat.clone()) }
+                u.deny_cats.retain { c => c != cat }
+            } else {
+                if !u.deny_cats.contains(cat) { u.deny_cats.push(cat.clone()) }
+                u.cats.retain { c => c != cat }
+            }
+        }
+        else if w.starts_with("+") || w.starts_with("-") {
+            let name = std.text.ascii_lower_str(w[1..].clone())
+            let base = name.split("|")[0].clone()
+            if s.commands.find(bytes_of(base)) is .None {
+                return .Err("ERR Error in ACL SETUSER modifier '$w': Unknown command or category name in ACL")
+            }
+            u.allcommands = false
+            if w.starts_with("+") {
+                if !u.cmds.contains(name) { u.cmds.push(name.clone()) }
+                u.deny_cmds.retain { c => c != name }
+            } else {
+                if !u.deny_cmds.contains(name) { u.deny_cmds.push(name.clone()) }
+                u.cmds.retain { c => c != name }
+            }
+        }
+        else {
+            return .Err("ERR Error in ACL SETUSER modifier '$w': Syntax error")
+        }
+    }
+    .Ok(())
+}
+
+priv fn user_line(u: User) -> str {
+    let out = "user ${u.name} ${if u.on { "on" } else { "off" }}"
+    if u.nopass { out.push(" nopass") }
+    for p in u.passwords { out.push(" #$p") }
+    if u.allkeys { out.push(" ~*") } else {
+        for k in u.keys { out.push(" $k") }
+    }
+    if u.allchannels { out.push(" &*") } else {
+        for c in u.channels { out.push(" &$c") }
+    }
+    if u.allcommands { out.push(" +@all") } else {
+        for c in u.cats { out.push(" +@$c") }
+        for c in u.deny_cats { out.push(" -@$c") }
+        for c in u.cmds { out.push(" +$c") }
+        for c in u.deny_cmds { out.push(" -$c") }
+    }
+    out
+}
+
+priv fn commands_string(u: User) -> str {
+    if u.allcommands { return "+@all" }
+    let out = ""
+    for c in u.cats { out.push("${if out.len() > 0 { " " } else { "" }}+@$c") }
+    for c in u.deny_cats { out.push("${if out.len() > 0 { " " } else { "" }}-@$c") }
+    for c in u.cmds { out.push("${if out.len() > 0 { " " } else { "" }}+$c") }
+    for c in u.deny_cmds { out.push("${if out.len() > 0 { " " } else { "" }}-$c") }
+    out
+}
+
+// ---------- CLIENT PAUSE / TRACKING ----------
+
+/// Whether the running command must wait out a CLIENT PAUSE.
+priv fn pause_holds(s: State, i: u64, a: Args) -> bool {
+    if s.cid.to_i64() == s.master_slot { return false }
+    if s.pause_until <= s.now { return false }
+    let spec = s.commands.specs[i]
+    if spec.name == "client" && a.len() > 1 && (a.is(1, "unpause") || a.is(1, "pause")) { return false }
+    if s.pause_write && spec.flags & F_WRITE == 0 { return false }
+    true
+}
+
+/// Replays commands held by a pause that has ended (or was lifted).
+priv fn replay_paused(mut s: State) needs { lua.Host } {
+    if s.pause_until > s.now { return }
+    s.pause_until = 0
+    for c in 0..s.clients.len() {
+        if !s.clients[c].open || s.clients[c].paused.len() == 0 { continue }
+        let queue = std.mem.take(mut s.clients[c].paused)
+        s.cid = c
+        let r = Reply { buf: std.mem.take(mut s.clients[c].outbox), resp3: s.clients[c].resp3 }
+        for cmd in queue {
+            dispatch(mut s, cmd.args(), mut r)
+            r.resp3 = s.clients[c].resp3
+        }
+        s.clients[c].outbox = move r.buf
+        s.flush.push(c)
+    }
+}
+
+/// Records keys a tracking client read (called after a successful command).
+priv fn track_reads(mut s: State, i: u64, a: Args) {
+    let c = s.cid
+    if !s.clients[c].tracking { return }
+    if s.clients[c].track_optin && !s.clients[c].caching { return }
+    if s.clients[c].track_optout && s.clients[c].caching { return }
+    s.clients[c].caching = false
+    let spec = s.commands.specs[i]
+    if spec.flags & F_WRITE != 0 { return }
+    match keys_of(s, a, 0) {
+        .Ok(at) => {
+            for k in at {
+                let key = a.at(k).to_vec()
+                if s.clients[c].track_prefixes.len() > 0 {
+                    let hit = false
+                    for p in s.clients[c].track_prefixes {
+                        if key.len() >= p.len() && key[0..p.len()].eq(p) { hit = true }
+                    }
+                    if !hit { continue }
+                }
+                let seen = false
+                for e in s.clients[c].seen_keys {
+                    if e.0 == s.cur && e.1.eq(key) { seen = true }
+                }
+                if !seen { s.clients[c].seen_keys.push((s.cur, move key)) }
+            }
+        },
+        .Err(_) => {},
+    }
+}
+
+/// Sends invalidation pushes for a changed key to tracking clients.
+priv fn track_invalidate(mut s: State, k: [u8]) {
+    for c in 0..s.clients.len() {
+        if !s.clients[c].open || !s.clients[c].tracking { continue }
+        if s.clients[c].track_noloop && c == s.cid { continue }
+        let hit = false
+        for e in s.clients[c].seen_keys {
+            if e.0 == s.cur && e.1.view_of().eq(k) { hit = true }
+        }
+        // Prefix (broadcast) mode: any key under a tracked prefix invalidates.
+        if !hit {
+            for p in s.clients[c].track_prefixes {
+                if k.len() >= p.len() && k[0..p.len()].eq(p) { hit = true }
+            }
+        }
+        if !hit { continue }
+        let cur = s.cur
+        s.clients[c].seen_keys.retain { e => !(e.0 == cur && e.1.view_of().eq(k)) }
+        let target = c
+        if s.clients[c].track_redirect >= 0 {
+            match client_by_id(s, s.clients[c].track_redirect) {
+                .Some(t) => target = t,
+                .None => continue,
+            }
+        }
+        let r = Reply { buf: std.mem.take(mut s.clients[target].outbox), resp3: s.clients[target].resp3 }
+        r.push(2)
+        r.text("invalidate")
+        r.array(1)
+        r.bulk(k)
+        s.clients[target].outbox = move r.buf
+        s.flush.push(target)
+    }
+}
+
+// ---------- COMMAND DOCS / key specs ----------
+
+/// A one-line summary for COMMAND DOCS, generated from the spec. Not Redis's
+/// full prose; it states what the command is, its categories and key layout.
+priv fn doc_summary(spec: Spec) -> str {
+    let kind = if spec.flags & F_WRITE != 0 { "write" } else if spec.flags & F_READONLY != 0 { "read-only" } else { "server" }
+    "The ${std.text.ascii_upper_str(spec.name)} command ($kind; categories: ${spec.cats})."
+}
+
+priv fn describe_docs(s: State, i: u64, mut r: Reply) {
+    let spec = s.commands.specs[i]
+    r.text(spec.name)
+    r.map(5)
+    r.text("summary")
+    r.text(doc_summary(spec))
+    r.text("since")
+    r.text("1.0.0")
+    r.text("group")
+    r.text(words_of(spec.cats)[0])
+    r.text("complexity")
+    r.text(if spec.flag_words.contains("fast") { "O(1)" } else { "O(N) where N is the size of the data touched" })
+    r.text("arguments")
+    r.array(0)
+}
+
+/// Key specifications for COMMAND INFO, from first/last/step (Redis 7 shape).
+priv fn describe_keyspecs(spec: Spec, mut r: Reply) {
+    if spec.first <= 0 {
+        r.array(0)
+        return
+    }
+    r.array(1)
+    r.map(3)
+    r.text("flags")
+    r.set(2)
+    r.status(if spec.flags & F_WRITE != 0 { "RW" } else { "RO" })
+    r.status("access")
+    r.text("begin_search")
+    r.map(2)
+    r.text("type")
+    r.text("index")
+    r.text("spec")
+    r.map(1)
+    r.text("index")
+    r.int(spec.first)
+    r.text("find_keys")
+    r.map(2)
+    r.text("type")
+    r.text("range")
+    r.text("spec")
+    r.map(3)
+    r.text("lastkey")
+    r.int(spec.last)
+    r.text("keystep")
+    r.int(spec.step)
+    r.text("limit")
+    r.int(0)
+}
+
+// ---------- MIGRATE ----------
+
+pub struct MigrateJob {
+    host: str = ""
+    port: u64 = 0
+    key: Vec<u8> = []
+    db: u64 = 0
+    timeout_ms: i64 = 0
+    copy: bool = false
+    replace: bool = false
+    auth_user: str = ""
+    auth_pass: str = ""
+    /// DUMP payload and remaining TTL (0 = none).
+    payload: Vec<u8> = []
+    ttl: i64 = 0
+    /// Source database the key lives in.
+    from_db: u64 = 0
+}
+
+priv fn cmd_migrate(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    // MIGRATE host port key|"" destination-db timeout [COPY] [REPLACE] [AUTH pass] [AUTH2 user pass] [KEYS key ...]
+    if a.len() < 6 { return .Err(.Msg(bad_arity("migrate"))) }
+    let port = a.int(2)?
+    let db = a.int(4)?
+    let timeout = a.int(5)?
+    if port < 1 || port > 65535 || db < 0 || timeout < 0 { return .Err(.Syntax) }
+    let job = MigrateJob {
+        host: lossy(a.at(1)),
+        port: port.to_u64(),
+        db: db.to_u64(),
+        timeout_ms: timeout,
+        from_db: s.cur,
+    }
+    let keys: Vec<Vec<u8>> = []
+    if a.at(3).len() > 0 { keys.push(a.at(3).to_vec()) }
+    let i: u64 = 6
+    while i < a.len() {
+        if a.is(i, "copy") { job.copy = true }
+        else if a.is(i, "replace") { job.replace = true }
+        else if a.is(i, "auth") && i + 1 < a.len() { job.auth_pass = lossy(a.at(i + 1)); i += 1 }
+        else if a.is(i, "auth2") && i + 2 < a.len() { job.auth_user = lossy(a.at(i + 1)); job.auth_pass = lossy(a.at(i + 2)); i += 2 }
+        else if a.is(i, "keys") {
+            for j in i + 1..a.len() { keys.push(a.at(j).to_vec()) }
+            break
+        } else { return .Err(.Syntax) }
+        i += 1
+    }
+    if keys.len() == 0 { return .Err(.Syntax) }
+    if keys.len() > 1 {
+        return .Err(.Msg("ERR MIGRATE with multiple keys is not supported by this server yet"))
+    }
+    job.key = keys[0].clone()
+    let .Some(idx) = find(mut s, job.key) else {
+        r.status("NOKEY")
+        return .Ok(())
+    }
+    let m = s.dbs[s.cur].meta(idx)
+    let b = std.bytes.Bytes.new()
+    let slot = slot_at(mut s, idx)
+    b.push_byte(type_byte(s, m.kind, slot))
+    put_value(s, mut b, m.kind, slot, s.dbs[s.cur].text(idx))
+    b.push_u16_le(RDB_VERSION.to_u16())
+    b.push_u64_le(crc64(b.view_of()))
+    job.payload = b.view_of().to_vec()
+    job.ttl = match expiry(s, job.key) {
+        .Some(at) => std.num.max(at - s.now, 1),
+        .None => 0,
+    }
+    s.migrate = .Some(move job)
+    s.ask = .Migrate
+    .Ok(())
+}
+
+test "eviction policies and acl rules parse" {
+    assert volatile_only("volatile-lru")
+    assert !volatile_only("allkeys-lru")
+    let s = State.new(std.crypto.SipKey.from_bytes([7; 16]), 1)
+    s.now = 1000000
+    let u = User { name: "alice" }
+    let _ = acl_rules(mut s, mut u, ["on", ">secret", "~cache:*", "+@read", "-@dangerous", "+set"])
+    assert u.on && u.passwords.len() == 1 && u.keys.len() == 1
+    assert u.cats.contains("read") && u.cmds.contains("set")
+    assert key_allowed(u, b"cache:x", false)
+    assert !key_allowed(u, b"other", false)
+    assert user_line(u).contains("user alice on")
+}
+
+priv fn tracking_count(s: State) -> u64 {
+    let n: u64 = 0
+    for c in s.clients {
+        if c.open && c.tracking { n += 1 }
+    }
+    n
+}
+
+/// Parses an IPv4 literal (or localhost) into SocketAddr bits.
+priv fn ipv4_bits(host: str) -> Option<u64> {
+    if host == "localhost" { return .Some(2130706433) }
+    let parts = host.split(".")
+    if parts.len() != 4 { return .None }
+    let bits: u64 = 0
+    for p in parts {
+        let .Some(n) = parse_u64(p) else { return .None }
+        if n > 255 { return .None }
+        bits = (bits << 8) | n
+    }
+    .Some(bits)
+}
+
+/// Reads one status/error reply line from a MIGRATE target. "" on failure.
+priv fn migrate_reply(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..100 {
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 65536)? } catch { _ => return "" }
+        if n == 0 { return "" }
+        let text = lossy(buf.view_of())
+        if text.contains("\r\n") { return text.split("\r\n")[0].clone() }
+    }
+    ""
+}
+
+priv fn migrate_send(fd: std.os.Fd, words: Vec<Vec<u8>>) -> bool needs { std.sys.Net } {
+    let r = Reply { buf: std.bytes.Bytes.new() }
+    r.array(words.len())
+    for w in words { r.bulk(w) }
+    try {
+        std.sys.Net.send(fd, r.buf.view_of())?
+        true
+    } catch { _ => false }
+}
+
+/// The MIGRATE dial-out, run by the event loop (see [[perform]]). Blocking with
+/// the command's timeout for connect; the target is expected to answer promptly.
+/// Hostnames other than localhost are not resolved (documented).
+priv fn do_migrate(mut s: State) needs { std.sys.Net } {
+    let c = s.cid
+    let .Some(job) = std.mem.replace(mut s.migrate, .None) else { return }
+    let fail = ""
+    let .Some(bits) = ipv4_bits(job.host) else {
+        s.clients[c].outbox.push_str("-IOERR error or timeout connecting to the client\r\n")
+        return
+    }
+    let secs = std.num.max(job.timeout_ms / 1000, 1)
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits.to_u32()), job.port.to_u16())
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: secs, nsec: 0 }))? } catch {
+        _ => {
+            s.clients[c].outbox.push_str("-IOERR error or timeout connecting to the client\r\n")
+            return
+        },
+    }
+    if job.auth_pass.len() > 0 {
+        let words: Vec<Vec<u8>> = if job.auth_user.len() > 0 {
+            [bytes_of("AUTH"), bytes_of(job.auth_user), bytes_of(job.auth_pass)]
+        } else {
+            [bytes_of("AUTH"), bytes_of(job.auth_pass)]
+        }
+        if !migrate_send(fd, words) || !migrate_reply(fd).starts_with("+OK") { fail = "auth" }
+    }
+    if fail.len() == 0 && job.db > 0 {
+        if !migrate_send(fd, [bytes_of("SELECT"), bytes_of("${job.db}")]) || !migrate_reply(fd).starts_with("+OK") { fail = "select" }
+    }
+    if fail.len() == 0 {
+        let words: Vec<Vec<u8>> = [bytes_of("RESTORE"), job.key.clone(), bytes_of("${job.ttl}"), job.payload.clone()]
+        if job.replace { words.push(bytes_of("REPLACE")) }
+        if !migrate_send(fd, words) {
+            fail = "io"
+        } else {
+            let reply = migrate_reply(fd)
+            if reply.starts_with("-BUSYKEY") { fail = "busykey" }
+            else if !reply.starts_with("+OK") { fail = "io" }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    if fail == "busykey" {
+        s.clients[c].outbox.push_str("-BUSYKEY Target key name already exists.\r\n")
+        return
+    }
+    if fail.len() > 0 {
+        s.clients[c].outbox.push_str("-IOERR error or timeout connecting to the client\r\n")
+        return
+    }
+    if !job.copy {
+        s.cur = job.from_db
+        if remove_key(mut s, job.key) {
+            s.dirty += 1
+            log_words(mut s, "DEL", [job.key.view_of()])
+            notify(mut s, 'g', "del", job.key)
+        }
+    }
+    s.clients[c].outbox.push_str("+OK\r\n")
+}

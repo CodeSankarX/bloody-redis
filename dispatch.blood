@@ -107,6 +107,10 @@ priv fn dispatch(mut s: State, a: Args, mut r: Reply) needs { lua.Host } {
         r.err(s.refuse)
         return
     }
+    if pause_holds(s, i, a) {
+        s.clients[cid].paused.push(Owned.of(a))
+        return
+    }
     if s.clients[cid].in_multi && !runs_in_multi(s.commands.specs[i].name) {
         if flags & F_NO_MULTI != 0 {
             s.clients[cid].bad_multi = true
@@ -119,7 +123,7 @@ priv fn dispatch(mut s: State, a: Args, mut r: Reply) needs { lua.Host } {
     }
     note_command(mut s, i)
     call(mut s, i, a, mut r)
-    if s.monitors > 0 && flags & F_ADMIN == 0 { feed_monitors(mut s, a) }
+    if s.monitors > 0 && flags & F_ADMIN == 0 && cid.to_i64() != s.master_slot { feed_monitors(mut s, a) }
 }
 
 /// What `CLIENT LIST` shows as the last command.
@@ -147,6 +151,30 @@ priv fn runs_in_multi(name: str) -> bool {
 priv fn call(mut s: State, i: u64, a: Args, mut r: Reply) needs { lua.Host } {
     s.stat_commands += 1
     s.cur = s.clients[s.cid].db
+    // ACL: the authenticated user must be allowed this command and its keys.
+    if user_index(s, s.clients[s.cid].user) is .Some(ui) {
+        let denied = acl_check(s, s.users[ui], i, a)
+        if denied.len() > 0 {
+            s.stat_errors += 1
+            acl_log_add(mut s, if denied.contains("keys") { "key" } else if denied.contains("channels") { "channel" } else { "command" }, s.commands.specs[i].name)
+            r.err(denied)
+            return
+        }
+    }
+    // A read-only replica refuses writes from ordinary clients; the master
+    // link (and scripts/transactions it drives) is exempt.
+    if s.master_host.len() > 0 && s.cid.to_i64() != s.master_slot && !s.applying_repl
+        && setting(s, "replica-read-only") == "yes" && s.commands.specs[i].flags & F_WRITE != 0 {
+        s.stat_errors += 1
+        r.err("READONLY You can't write against a read only replica.")
+        return
+    }
+    // maxmemory: denyoom commands evict first, or fail OOM.
+    if s.maxmemory > 0 && s.commands.specs[i].flag_words.contains("denyoom") && !evict_if_needed(mut s) {
+        s.stat_errors += 1
+        r.err(OOM)
+        return
+    }
     let before = s.dirty
     let mark = r.buf.len()
     let failed = outcome(run(mut s, i, a, mut r))
@@ -164,13 +192,24 @@ priv fn call(mut s: State, i: u64, a: Args, mut r: Reply) needs { lua.Host } {
             park(mut s, a, f.0)
         }
     }
-    if s.aof_on {
-        if s.alt.len() > 0 {
-            let alt = std.mem.take(mut s.alt)
-            for o in alt { log_args(mut s, o.args()) }
-        } else if s.dirty != before && s.commands.specs[i].flags & F_WRITE != 0 {
-            log_args(mut s, a)
+    if failed is .None { track_reads(mut s, i, a) }
+    // Persistence + replication share the deterministic form of the command:
+    // `alt` rewrites (SPOP->SREM, expiry->PEXPIREAT, ...) when present.
+    let name = s.commands.specs[i].name
+    let replicate = !s.applying_repl && failed is .None
+        && (s.alt.len() > 0 || (s.dirty != before && s.commands.specs[i].flags & F_WRITE != 0)
+            || name == "publish" || name == "spublish")
+    if s.alt.len() > 0 {
+        let alt = std.mem.take(mut s.alt)
+        for o in alt {
+            if s.aof_on { log_args(mut s, o.args()) }
+            if replicate { propagate_cmd(mut s, o.args()) }
         }
+    } else if s.dirty != before && s.commands.specs[i].flags & F_WRITE != 0 {
+        if s.aof_on { log_args(mut s, a) }
+        if replicate { propagate_cmd(mut s, a) }
+    } else if replicate && (name == "publish" || name == "spublish") {
+        propagate_cmd(mut s, a)
     }
 }
 
@@ -275,7 +314,10 @@ priv fn release(mut s: State, c: u64, error: str) {
 
 /// The soonest blocked deadline.
 priv fn next_deadline(s: State) -> Option<i64> {
-    let best: Option<i64> = .None
+    let best: Option<i64> = if s.pause_until > s.now { .Some(s.pause_until) } else { .None }
+    for c in s.clients {
+        if c.wait_need > 0 && c.wait_until > 0 && (best is .None || c.wait_until < (best ?? 0)) { best = .Some(c.wait_until) }
+    }
     if s.blocked == 0 { return best }
     for c in s.clients {
         if c.blocked is .Some(b) {
@@ -478,7 +520,7 @@ priv fn process(mut s: State, cid: u64) needs { lua.Host, std.sys.Clock } {
     let began = std.sys.Clock.now()
     let inbox = std.mem.take(mut s.clients[cid].inbox)
     let r = Reply { buf: std.mem.take(mut s.clients[cid].outbox), resp3: s.clients[cid].resp3 }
-    while s.clients[cid].blocked is .None && !s.clients[cid].closing {
+    while s.clients[cid].blocked is .None && !s.clients[cid].closing && s.clients[cid].wait_need == 0 {
         match parse(mut s.clients[cid], inbox.view_of()) {
             .Ready => {
                 let spans = std.mem.take(mut s.clients[cid].spans)

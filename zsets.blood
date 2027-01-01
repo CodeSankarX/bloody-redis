@@ -238,8 +238,8 @@ priv fn select(z: ZSet, by: By, rev: bool) -> (u64, u64) {
             if rev { (z.len() - y, z.len() - x) } else { (x, y) }
         },
         .Score { min, min_open, max, max_open } => {
-            let x = z.count { v, _ => v < min || (min_open && v == min) }
-            let y = z.count { v, _ => v < max || (!max_open && v == max) }
+            let x = z.count_score(min, min_open)
+            let y = z.count_score(max, !max_open)
             (x, std.num.max(x, y))
         },
         .Lex { min, max } => {

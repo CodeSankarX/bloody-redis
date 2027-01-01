@@ -234,6 +234,10 @@ pub fn specs() -> Vec<Spec> {
         Spec { name: "zscore", arity: 3, flags: F_READONLY | F_FAST, flag_words: "readonly fast", cats: "read sortedset fast", first: 1, last: 1, step: 1 },
         Spec { name: "zunion", arity: -3, flags: F_READONLY, flag_words: "readonly movablekeys", cats: "read sortedset slow", first: 0, last: 0, step: 0 },
         Spec { name: "zunionstore", arity: -4, flags: F_WRITE, flag_words: "write denyoom movablekeys", cats: "write sortedset slow", first: 1, last: 1, step: 1 },
+        Spec { name: "migrate", arity: -6, flags: F_WRITE, flag_words: "write denyoom movablekeys", cats: "keyspace write slow dangerous", first: 0, last: 0, step: 0 },
+        Spec { name: "psync", arity: 3, flags: F_ADMIN | F_NOSCRIPT, flag_words: "admin noscript loading stale", cats: "admin slow dangerous", first: 0, last: 0, step: 0 },
+        Spec { name: "replconf", arity: -1, flags: F_ADMIN | F_NOSCRIPT, flag_words: "admin noscript loading stale", cats: "admin slow dangerous", first: 0, last: 0, step: 0 },
+        Spec { name: "sync", arity: 1, flags: F_ADMIN | F_NOSCRIPT, flag_words: "admin noscript loading stale", cats: "admin slow dangerous", first: 0, last: 0, step: 0 },
     ]
 }
 
@@ -470,6 +474,10 @@ priv fn run(mut s: State, i: u64, a: Args, mut r: Reply) -> Result<(), Fail> nee
         227 => cmd_zscore(mut s, a, mut r),
         228 => cmd_zunion(mut s, a, mut r),
         229 => cmd_zunionstore(mut s, a, mut r),
+        230 => cmd_migrate(mut s, a, mut r),
+        231 => cmd_psync(mut s, a, mut r),
+        232 => cmd_replconf(mut s, a, mut r),
+        233 => cmd_sync(mut s, a, mut r),
         _ => .Err(.Msg("ERR no such command")),
     }
 }

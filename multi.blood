@@ -64,6 +64,10 @@ priv fn cmd_exec(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> needs
         return .Ok(())
     }
     let logged = std.mem.take(mut s.aof)
+    // Propagation is buffered and wrapped in MULTI/EXEC like the AOF, so a
+    // replica never applies half a transaction.
+    let outer_defer = s.repl_defer
+    s.repl_defer = true
     s.in_exec = true
     r.array(queue.len())
     for cmd in queue {
@@ -74,6 +78,15 @@ priv fn cmd_exec(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> needs
         r.resp3 = s.clients[c].resp3
     }
     s.in_exec = false
+    s.repl_defer = outer_defer
+    if !outer_defer && s.repl_pending.len() > 0 {
+        let body = std.mem.take(mut s.repl_pending)
+        let wrapped = std.bytes.Bytes.new()
+        wrapped.push_str("*1\r\n$$5\r\nMULTI\r\n")
+        wrapped.push_bytes(body.view_of())
+        wrapped.push_str("*1\r\n$$4\r\nEXEC\r\n")
+        propagate_raw(mut s, wrapped.view_of(), true)
+    }
     wrap_log(mut s, move logged)
     .Ok(())
 }

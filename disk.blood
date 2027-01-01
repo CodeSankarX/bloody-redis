@@ -221,13 +221,14 @@ priv fn save(mut s: State) -> bool needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 /// Does what the last command asked of the event loop, and answers it. False to stop serving.
-priv fn perform(mut s: State, mut d: Disk) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+priv fn perform(mut s: State, mut d: Disk) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Net } {
     let ask = std.mem.replace(mut s.ask, .Nothing)
     let c = s.cid
     match ask {
         .Nothing => {},
         .Save => s.clients[c].outbox.push_str(if save(mut s) { "+OK\r\n" } else { "-ERR\r\n" }),
         .Configure => {
+            repl_config_sync(mut s)
             let on = setting(s, "appendonly") == "yes"
             if on != s.aof_on {
                 s.aof_on = on
@@ -237,6 +238,7 @@ priv fn perform(mut s: State, mut d: Disk) -> bool needs { std.sys.Fs, std.sys.S
                 }
             }
         },
+        .Migrate => do_migrate(mut s),
         .Shutdown { save: wanted } => {
             if wanted && !save(mut s) {
                 if c < s.clients.len() { s.clients[c].outbox.push_str("-ERR Errors trying to SHUTDOWN. Check logs.\r\n") }
@@ -272,8 +274,11 @@ priv fn later(mut s: State, mut d: Disk) needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 /// Ten times a second: expiry, idle clients, save points and the log's upkeep.
-priv fn cron(mut s: State, mut d: Disk) needs { std.sys.Fs } {
-    sweep(mut s)
+priv fn cron(mut s: State, mut d: Disk) needs { std.sys.Fs, lua.Host } {
+    replay_paused(mut s)
+    repl_cron(mut s)
+    // A replica does not expire keys itself; the primary sends DEL.
+    if s.master_host.len() == 0 { sweep(mut s) }
     s.pid = std.os.current_pid().to_u64()
     s.rss = std.perf.rss_bytes() ?? 0
     s.peak = std.num.max(std.perf.peak_rss_bytes() ?? 0, s.rss)

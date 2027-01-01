@@ -120,7 +120,7 @@ priv fn cmd_spop(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         changed(mut s, a.at(1))
         notify(mut s, 's', "spop", a.at(1))
         drop_if(mut s, a.at(1), s.sets[slot].len() == 0)
-        if s.aof_on { s.alt.push(move log) }
+        s.alt.push(move log)
     }
     .Ok(())
 }

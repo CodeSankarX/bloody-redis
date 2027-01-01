@@ -194,16 +194,59 @@ reading/writing in far larger chunks than Redis under flood (261 recv + 252 send
 not just the language. Honest loss: updating the forming candle in compact form is 0.91x —
 Redis wins that path. Schema choice mattered as much as server choice.
 
-## What is missing
+## Production gaps: filled and remaining
 
-- Replication, cluster mode, Sentinel, `FUNCTION`/`FCALL`, modules, `MIGRATE`, TLS, Unix sockets.
-- `maxmemory` and eviction: memory is not limited.
-- ACL users: there is one user, `default`, with an optional password.
-- `CLIENT PAUSE`, `CLIENT TRACKING`, `COMMAND DOCS`, key specifications in `COMMAND INFO`.
+Filled (1 Jan 2027, tested in `tests/gaps.py` and `tests/replication.py` against real Redis 7.0.15):
+
+- `maxmemory` + eviction: `--maxmemory`, `--maxmemory-policy`, `--maxmemory-samples`,
+  `CONFIG GET/SET`, all eight policies (`noeviction`, `allkeys-lru`, `volatile-lru`,
+  `allkeys-random`, `volatile-random`, `volatile-ttl`, `allkeys-lfu`, `volatile-lfu`),
+  sampled victims like Redis, `evicted_keys` and maxmemory fields in `INFO`.
+  Accounting is an estimated dataset size (key + value + overhead), not RSS, so a small
+  limit works on a small dataset; it will not match Redis's allocator accounting byte for
+  byte. LFU counters increment probabilistically and do not decay.
+- ACL users: `--user name rules...` at startup, `ACL SETUSER/GETUSER/DELUSER/USERS/LIST/
+  WHOAMI/CAT/LOG/GENPASS/DRYRUN`, `AUTH user pass`, command/category/subcommand rules,
+  key patterns (`~`, `%R~`, `%W~`), channel patterns, `NOPERM` errors, `ACL LOG`.
+  No selectors, no ACL file (`ACL LOAD/SAVE` answer with an error).
+- Unix sockets: `--unixsocket path --unixsocketperm 770`, alongside TCP (or `--port 0`
+  for socket-only); the socket file is removed on shutdown.
+- `CLIENT PAUSE timeout [WRITE|ALL]` / `CLIENT UNPAUSE`: held commands queue per client
+  and replay in order when the pause ends.
+- `CLIENT TRACKING ON [REDIRECT id] [PREFIX p] [BCAST] [OPTIN|OPTOUT] [NOLOOP]`,
+  `CLIENT CACHING`, `CLIENT TRACKINGINFO`: invalidation pushes for keys the client read
+  (or under a tracked prefix). `OPTIN/OPTOUT` are honoured via `CLIENT CACHING`.
+- `COMMAND DOCS` returns a generated summary/since/group/complexity per command (not
+  Redis's full prose or argument trees), and `COMMAND INFO` carries real key
+  specifications (begin_search/find_keys) derived from each command's key layout.
+- `MIGRATE host port key db timeout [COPY] [REPLACE] [AUTH pass] [AUTH2 user pass]`:
+  single key, via DUMP/RESTORE to the target, `NOKEY`/`BUSYKEY` handled. Host must be
+  an IPv4 literal or `localhost` (no DNS), and multi-key `KEYS ...` is refused.
+
+- Replication: `REPLICAOF host port` / `REPLICAOF NO ONE`, `--replicaof`, `--masterauth`
+  (and `--masteruser`), `CONFIG SET replicaof`, read-only replicas
+  (`--replica-read-only`, `READONLY` errors), `PSYNC` full sync (snapshot transfer) and
+  partial resync from a replication backlog (`--repl-backlog-size`), automatic reconnect
+  with partial resync first, `REPLCONF ACK`/`GETACK`, `WAIT`, `ROLE`, and a full
+  `INFO replication` section. Write propagation uses the same deterministic form as the
+  AOF (SPOP becomes SREM, expiry becomes PEXPIREAT/DEL, transactions are wrapped in
+  MULTI/EXEC, script effects propagate command by command); expiry and eviction
+  deletions propagate too. Replica chaining works (applied bytes are forwarded raw).
+  Interoperates with real Redis 7.0.15 in both directions, including partial resync
+  both ways. Honest limits: no diskless replication, no Sentinel/cluster failover,
+  snapshot generation and RDB loading block the serving thread (as SAVE/startup do),
+  the primary dial is blocking with a five-second connect timeout, hostnames other
+  than `localhost` are not resolved, `min-replicas-to-write` is not implemented, and
+  the replication offset counts from process start (Redis starts counting when the
+  first replica creates the backlog).
+
+Still missing:
+
+- Cluster mode, Sentinel, `FUNCTION`/`FCALL`, modules, TLS.
 - Snapshots and log rewrites run on the serving thread, so clients wait meanwhile: about
   0.1 s for a million small keys.
 - Scripts: no `cmsgpack`, `struct`, `loadstring` or RESP3. One that runs about five seconds is ended,
   keeping what it wrote so far; Redis would let it go on.
 - RDB files from Redis versions before 7.0 that hold ziplists are refused.
 
-Unsupported commands and settings answer with an error, except `COMMAND DOCS`, which answers empty.
+Unsupported commands and settings answer with an error.

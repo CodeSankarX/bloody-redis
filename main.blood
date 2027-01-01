@@ -1,14 +1,20 @@
 namespace bredis
 
 priv const LISTENER: u64 = 0
+priv const UNIX_LISTENER: u64 = 4294967294
 priv const SIGNALS: u64 = 4294967295
+priv const MASTER: u64 = 4294967293
 priv const CRON_MS: i64 = 100
 priv const READ_SIZE: u64 = 16384
 priv const SUB_BACKLOG: u64 = 33554432
 
 /// The sockets of [[State]]'s clients, by the same index, and the queue that watches them.
 pub linear struct Sockets {
-    listener: std.os.Fd
+    listener: Option<std.os.Fd>
+    unix: Option<std.os.Fd>
+    /// Outbound replication link to our primary, when we are a replica.
+    master: Option<std.os.Fd>
+    unix_path: str
     fds: Vec<Option<std.os.Fd>>
     poll: std.sys.Poller
     free: Vec<u64>
@@ -17,9 +23,19 @@ pub linear struct Sockets {
 }
 
 /// Accepts every waiting connection.
-priv fn accept_all(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+priv fn accept_all(mut s: State, mut io: Sockets, unix: bool) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     loop {
-        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(io.listener)?) } catch { std.sys.IoError { .. } => .None }
+        let next: Option<std.os.Fd> = if unix {
+            match io.unix {
+                .Some(fd) => try { .Some(std.sys.Net.accept_nonblocking(fd)?) } catch { std.sys.IoError { .. } => .None },
+                .None => return,
+            }
+        } else {
+            match io.listener {
+                .Some(fd) => try { .Some(std.sys.Net.accept_nonblocking(fd)?) } catch { std.sys.IoError { .. } => .None },
+                .None => return,
+            }
+        }
         match move next {
             .None => return,
             .Some(fd) => {
@@ -29,7 +45,7 @@ priv fn accept_all(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.
                     std.sys.Net.close_quiet(move fd)
                     continue
                 }
-                let c = Client { id: s.next_id, open: true, created: s.now, last_at: s.now, addr: peer(fd), authed: !s.need_pass }
+                let c = Client { id: s.next_id, open: true, created: s.now, last_at: s.now, addr: if unix { "${io.unix_path}:0" } else { peer(fd) }, authed: !s.need_pass }
                 s.next_id += 1
                 s.stat_connections += 1
                 let slot = match io.free.try_pop() {
@@ -134,9 +150,11 @@ priv fn tick(mut s: State) needs { std.sys.Clock } {
 
 /// Serves until told to stop.
 priv fn serve(mut s: State, mut io: Sockets, mut d: Disk, signals: std.sys.SignalWatcher) needs { lua.Host, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { std.sys.IoError } {
+    // CLIENT PAUSE expiry is handled by cron/next_deadline.
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let next_cron = s.now + CRON_MS
     loop {
+        master_housekeep(mut s, mut io)
         let until = match next_deadline(s) {
             .Some(t) => std.num.min(t, next_cron),
             .None => next_cron,
@@ -147,7 +165,15 @@ priv fn serve(mut s: State, mut io: Sockets, mut d: Disk, signals: std.sys.Signa
         let lost: Vec<u64> = []
         for e in ready {
             if e.token.raw == LISTENER {
-                accept_all(mut s, mut io)
+                accept_all(mut s, mut io, false)
+                continue
+            }
+            if e.token.raw == UNIX_LISTENER {
+                accept_all(mut s, mut io, true)
+                continue
+            }
+            if e.token.raw == MASTER {
+                master_readable(mut s, mut io)
                 continue
             }
             if e.token.raw == SIGNALS {
@@ -193,20 +219,54 @@ priv fn serve(mut s: State, mut io: Sockets, mut d: Disk, signals: std.sys.Signa
     }
 }
 
-priv fn listen(port: u64) -> Sockets needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
-    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port.to_u16())
-    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 511 })?
-    errdefer std.sys.Net.close_quiet(move listener)
-    std.sys.Net.set_nonblocking(listener, true)?
-    let poll = std.sys.Poll.open()?
-    std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-    Sockets { listener: move listener, fds: Vec.new_linear(), poll: move poll, free: [], closed: [] }
+priv fn octal(v: str) -> u32 {
+    let n: u32 = 0
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c < '0' || c > '7' { return 448 }
+        n = n * 8 + (c - '0').to_u32()
+    }
+    if n == 0 { 448 } else { n }
 }
 
-priv fn shut(move io: Sockets) needs { std.sys.Poll, std.sys.Net } {
-    let Sockets { listener, fds, poll, .. } = move io
+priv fn tcp_listener(port: u64, mut poll: std.sys.Poller) -> std.os.Fd needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port.to_u16())
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 511 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    move fd
+}
+
+priv fn unix_listener(path: str, perm: str, mut poll: std.sys.Poller) -> std.os.Fd needs { std.sys.Poll, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.listen_with_mode(path, 511, octal(perm))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: UNIX_LISTENER }, std.sys.Interest.of(.Readable))?
+    move fd
+}
+
+priv fn listen(port: u64, unix_path: str, unix_perm: str) -> Sockets needs { std.sys.Poll, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    Sockets {
+        listener: if port > 0 { .Some(tcp_listener(port, mut poll)?) } else { .None },
+        unix: if unix_path.len() > 0 { .Some(unix_listener(unix_path, unix_perm, mut poll)?) } else { .None },
+        master: .None,
+        unix_path: unix_path.clone(),
+        fds: Vec.new_linear(),
+        poll: move poll,
+        free: [],
+        closed: [],
+    }
+}
+
+priv fn shut(move io: Sockets) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let Sockets { listener, unix, master, unix_path, fds, poll, .. } = move io
     std.sys.Poll.close(mut poll) ?? ()
-    std.sys.Net.close_quiet(move listener)
+    close_slot(move listener)
+    close_slot(move unix)
+    close_slot(move master)
+    if unix_path.len() > 0 { std.sys.Fs.remove(unix_path) ?? () }
     Vec.drain_with(move fds) { move fd => close_slot(move fd) }
 }
 
@@ -222,23 +282,44 @@ priv fn read_flags(mut s: State, args: Vec<str>) -> Result<(), str> {
             words.push(args[i].clone())
             i += 1
         }
+        if name == "user" {
+            // --user <username> <rules...>: same rules as ACL SETUSER.
+            if words.len() == 0 { return .Err("--user: needs a username and rules") }
+            let uname = words[0].clone()
+            let rules: Vec<str> = []
+            for j in 1..words.len() { rules.push(words[j].clone()) }
+            let ui = match user_index(s, uname) {
+                .Some(x) => x,
+                .None => {
+                    s.users.push(User { name: uname.clone() })
+                    s.users.len() - 1
+                },
+            }
+            let u = s.users[ui].clone()
+            match acl_rules(mut s, mut u, rules) {
+                .Err(why) => return .Err("--user: $why"),
+                .Ok(_) => s.users[ui] = move u,
+            }
+            continue
+        }
         match start_with(mut s, name, std.text.join(words, " ")) {
             .Ok(_) => {},
             .Err(why) => return .Err("--$name: $why"),
         }
     }
     s.port = std.num.parse_u64(setting(s, "port")) ?? 0
-    if s.port < 1 || s.port > 65535 { return .Err("--port: must be between 1 and 65535") }
+    if s.port > 65535 || (s.port == 0 && setting(s, "unixsocket").len() == 0) { return .Err("--port: must be between 1 and 65535 (0 only with --unixsocket)") }
     apply_config(mut s)
     .Ok(())
 }
 
-pub fn main() -> u8 needs { lua.Host, std.sys.Env, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } {
+pub fn main() -> u8 needs { lua.Host, std.sys.Env, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } {
     try {
         let key = std.crypto.SipKey.random()?
         let seed = std.sys.Random.bytes(28)?
         let s = State.new(key, std.bytes.load_u64_le(seed, 0))
         s.run_id = std.enc.hex_str(seed[8..])
+        s.repl_id = s.run_id.clone()
         tick(mut s)
         s.started = s.now
         s.last_save = s.now / 1000
@@ -248,17 +329,18 @@ pub fn main() -> u8 needs { lua.Host, std.sys.Env, std.sys.Random, std.sys.Poll,
             return 1
         }
         // Take the port first: a second server must not touch the first one's files.
-        let io = listen(s.port)?
+        let io = listen(s.port, setting(s, "unixsocket"), setting(s, "unixsocketperm"))?
         defer shut(move io)
         let d = Disk { log: .None }
         defer close_log(move d)
         if !open_data(mut s, mut d) { return 1 }
+        repl_config_sync(mut s)
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer std.sys.Signals.close(move signals) ?? ()
         if std.sys.Signals.poll_fd(signals) is .Some(fd) {
             std.sys.Poll.register(mut io.poll, fd.raw_fd(), std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
         }
-        std.sys.Stdio.eprintln("bredis $VERSION ready on 127.0.0.1:${s.port}")
+        std.sys.Stdio.eprintln("bredis $VERSION ready on 127.0.0.1:${s.port}${if setting(s, "unixsocket").len() > 0 { " and unix:${setting(s, "unixsocket")}" } else { "" }}")
         serve(mut s, mut io, mut d, signals)?
         0
     } catch {
@@ -270,5 +352,112 @@ pub fn main() -> u8 needs { lua.Host, std.sys.Env, std.sys.Random, std.sys.Poll,
             std.sys.Stdio.eprintln("bredis: no random bytes from the system: $e")
             1
         },
+    }
+}
+
+/// Closes the master link and frees its hidden client slot for reuse.
+priv fn master_close(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net } {
+    let fd = std.mem.replace(mut io.master, .None)
+    if fd is .Some(f) { std.sys.Poll.deregister(mut io.poll, f.borrow().raw_fd()) ?? () }
+    close_slot(move fd)
+    if s.master_slot >= 0 {
+        let i = s.master_slot.to_u64()
+        if i < s.clients.len() {
+            forget_client(mut s, i)
+            s.clients[i] = Client {}
+            io.closed.push(i)
+        }
+        s.master_slot = -1
+    }
+    s.master_outbox.clear()
+}
+
+/// Dials the primary and starts the handshake. Connect is blocking with a
+/// five-second timeout (localhost in practice); a failure retries in cron
+/// time via `repl_retry_at`.
+priv fn master_dial(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+    let .Some(bits) = ipv4_bits(s.master_host) else {
+        s.repl_retry_at = s.now + 5000
+        return
+    }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits.to_u32()), s.master_port.to_u16())
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch {
+        _ => {
+            s.repl_state = 4
+            s.repl_retry_at = s.now + 1000
+            if s.master_link_down_since == 0 { s.master_link_down_since = s.now }
+            return
+        },
+    }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    std.sys.Poll.register(mut io.poll, fd.borrow().raw_fd(), std.sys.Token { raw: MASTER }, std.sys.Interest.of(.Readable)) ?? ()
+    let was = std.mem.replace(mut io.master, .Some(move fd))
+    close_slot(move was)
+    // Hidden client slot the stream is applied through; no fd of its own in
+    // io.fds (the master fd lives in io.master), kept parallel for indexing.
+    let slot = match io.free.try_pop() {
+        .Some(i) => i,
+        .None => {
+            s.clients.push(Client {})
+            io.fds.push_linear(.None)
+            s.clients.len() - 1
+        },
+    }
+    s.clients[slot] = Client { id: s.next_id, open: true, created: s.now, last_at: s.now, addr: "${s.master_host}:${s.master_port}", authed: true, name: bytes_of("master") }
+    s.next_id += 1
+    s.master_slot = slot.to_i64()
+    s.repl_state = 1
+    s.hs_step = 0
+    s.master_last_data_at = s.now
+    hs_send(mut s)
+}
+
+/// Writes queued handshake/ACK bytes to the primary, keeping any remainder.
+priv fn master_flush(mut s: State, io: Sockets) needs { std.sys.Net } {
+    if s.master_outbox.len() == 0 { return }
+    let .Some(fd) = io.master else { return }
+    let total = s.master_outbox.len()
+    let at: u64 = 0
+    while at < total {
+        let n: u64 = try { std.sys.Net.send_from(fd, s.master_outbox, at)? } catch { _ => 0 }
+        if n == 0 { break }
+        at += n
+    }
+    if at == total { s.master_outbox.clear() } else if at > 0 { s.master_outbox.consume(at) }
+}
+
+/// Per-loop replication housekeeping: honour close/connect requests and
+/// flush ACKs. Runs before poll, so cron-queued ACKs go out within 100 ms.
+priv fn master_housekeep(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+    if s.repl_close_master {
+        s.repl_close_master = false
+        master_close(mut s, mut io)
+    }
+    if s.repl_want_connect && io.master is .None && s.master_host.len() > 0 && s.now >= s.repl_retry_at {
+        master_dial(mut s, mut io)
+    }
+    master_flush(mut s, io)
+}
+
+/// Bytes arrived from the primary (or the link died).
+priv fn master_readable(mut s: State, mut io: Sockets) needs { lua.Host, std.sys.Poll, std.sys.Net, std.os.Libc } {
+    let .Some(fd) = io.master else { return }
+    if s.master_slot < 0 { return }
+    let i = s.master_slot.to_u64()
+    let n = try { std.sys.Net.recv_upto(fd, mut s.clients[i].inbox, READ_SIZE * 16)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !again(kind) { master_lost(mut s) }
+            return
+        },
+    }
+    if n == 0 {
+        master_lost(mut s)
+        return
+    }
+    master_data(mut s)
+    master_flush(mut s, io)
+    if s.repl_close_master {
+        s.repl_close_master = false
+        master_close(mut s, mut io)
     }
 }

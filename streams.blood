@@ -146,7 +146,7 @@ priv fn cmd_xadd(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     changed(mut s, k)
     signal(mut s, k)
     notify(mut s, 't', "xadd", k)
-    if s.aof_on {
+    {
         let o = Owned {}
         o.push("XADD")
         for j in 1..a.len() { o.push(if j == i { bytes_of(id.show()) } else { a.at(j).to_vec() }) }

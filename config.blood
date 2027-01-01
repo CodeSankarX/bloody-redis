@@ -32,8 +32,11 @@ priv fn settings() -> Vec<(str, str, str)> {
         ("bind", "127.0.0.1", "f"),
         ("port", "6379", "f"),
         ("databases", "16", "f"),
-        ("maxmemory", "0", "f"),
-        ("maxmemory-policy", "noeviction", "f"),
+        ("maxmemory", "0", "m"),
+        ("maxmemory-policy", "noeviction", "e:noeviction,allkeys-lru,volatile-lru,allkeys-random,volatile-random,volatile-ttl,allkeys-lfu,volatile-lfu"),
+        ("maxmemory-samples", "5", "i"),
+        ("unixsocket", "", "f"),
+        ("unixsocketperm", "700", "f"),
         ("cluster-enabled", "no", "f"),
         ("io-threads", "1", "f"),
         ("hz", "10", "f"),
@@ -44,7 +47,15 @@ priv fn settings() -> Vec<(str, str, str)> {
         ("daemonize", "no", "f"),
         ("protected-mode", "yes", "f"),
         ("enable-debug-command", "no", "f"),
-        ("replicaof", "", "f"),
+        ("replicaof", "", "v"),
+        ("masterauth", "", "v"),
+        ("masteruser", "", "v"),
+        ("replica-read-only", "yes", "b"),
+        ("repl-backlog-size", "1048576", "m"),
+        ("repl-ping-replica-period", "10", "i"),
+        ("repl-timeout", "60", "i"),
+        ("replica-announce-ip", "", "v"),
+        ("replica-announce-port", "0", "i"),
         ("tcp-backlog", "511", "f"),
     ]
 }
@@ -63,7 +74,11 @@ priv fn apply_config(mut s: State) {
     s.set_max = Limits { n: limit_of(s, "set-max-intset-entries"), size: 0, key: s.key }
     s.zset_max = Limits { n: limit_of(s, "zset-max-listpack-entries"), size: limit_of(s, "zset-max-listpack-value"), key: s.key }
     s.list_fill = std.num.parse_i64(setting(s, "list-max-listpack-size")) ?? -2
-    s.need_pass = setting(s, "requirepass").len() > 0
+    s.maxmemory = memory(setting(s, "maxmemory")) ?? 0
+    s.policy = setting(s, "maxmemory-policy")
+    s.samples = std.num.max(limit_of(s, "maxmemory-samples"), 1)
+    sync_default_user(mut s)
+    s.need_pass = !(s.users.len() > 0 && s.users[0].on && s.users[0].nopass)
 }
 
 priv fn setting(s: State, name: str) -> str {
@@ -173,7 +188,7 @@ priv fn kind_of_setting(name: str) -> Option<str> {
 /// Sets `name` at startup, where fixed settings may still change.
 priv fn start_with(mut s: State, name: str, v: str) -> Result<(), str> {
     let .Some(kind) = kind_of_setting(name) else { return .Err("unknown setting") }
-    let can = name == "port" || name == "appendfilename" || name == "appenddirname"
+    let can = name == "port" || name == "appendfilename" || name == "appenddirname" || name == "unixsocket" || name == "unixsocketperm"
     let got = accept_setting(name, if can { "v" } else { kind }, v)
     match move got {
         .Ok(x) => {
@@ -229,6 +244,7 @@ priv fn cmd_config(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         s.stat_hits = 0
         s.stat_misses = 0
         s.stat_errors = 0
+        s.stat_evicted = 0
         r.ok()
         return .Ok(())
     }
