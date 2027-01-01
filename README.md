@@ -1,6 +1,7 @@
-# bredis
+# bloody-redis 🩸
 
-A Redis 7.0.0 server written in Blood. It speaks the same protocol, runs 230 of Redis's 240
+A Redis 7.0.0 server written in Blood — formerly **bredis**, renamed after a LinkedIn commenter
+pointed out the better name. The binary is still built as `bredis`. It speaks the same protocol, runs 230 of Redis's 240
 commands, and reads and writes the same snapshot (RDB) and append-only (AOF) files.
 
 ## Run
@@ -124,6 +125,74 @@ One large data set, a single run: 5M strings, a hash, sorted set, set and list o
 
 On x86, `INCRBYFLOAT` and `HINCRBYFLOAT` can differ from Redis in the last digits, as Redis counts in
 80-bit numbers there: 0.1 added to a new key reads `0.10000000000000001`, not `0.1`.
+
+## Controlled re-benchmark (Linux VM, 1 Jan 2027)
+
+Re-run with the controls stated explicitly, after a fair challenge on whether the comparison
+above was controlled: persistence off for both (`--save "" --appendonly no`), `maxmemory 0` /
+no eviction for both (verified via `CONFIG GET`), same dataset (`redis-benchmark`, 50 clients,
+100,000 random keys), alternating rounds, medians. Machine: a shared 4-vCPU Linux VM, not the
+M5 Pro above, against Redis 7.0.15 — absolute numbers differ, ratios and controls are the point.
+Both servers are single-threaded event loops here (Redis `io-threads 1`, the default).
+
+Pipelined 16 (two independent passes):
+
+| | SET req/s | GET req/s | SET CPU µs/req | GET CPU µs/req |
+|---|---:|---:|---:|---:|
+| bredis | 824k / 806k | 768k / 800k | 0.90 | 0.91 / 0.89 |
+| Redis (io-threads 1) | 651k / 679k | 671k / 715k | 1.32 / 1.25 | 1.20 / 1.14 |
+| **ratio** | **1.26x / 1.19x** | **1.15x / 1.12x** | **~30% less CPU** | **~23% less CPU** |
+
+One request at a time the two are nearly level (SET 1.04x, GET 1.08x), as above. Smaller than
+the M5 numbers — the 1.84x SET above still needs a re-run on the M5 with these controls stated
+before leaning on it.
+
+Profiling (user/kernel CPU split + `strace -c`; no `perf` in that VM): kernel/network cost per
+request is identical for both (~0.35 µs, ~1 read + 1 write per 16-request batch). The whole gap
+is user-space command handling (~0.57 µs vs ~0.96 µs per SET). This is not a better Redis
+design — the design is deliberately copied; the gain is runtime / memory-layout / per-command
+overhead. Redis `io-threads 2/3/4` got progressively *slower* on that 4-vCPU box (4 threads:
+~143k SET req/s, ~4.5x slower than io-threads 1) — that does not settle io-threads on a
+many-core machine, but it is not free on CPU-limited infra.
+
+## OHLC market-data workload (1 Jan 2027)
+
+600,000 synthetic seeded one-minute candles (80 symbols × 20 days × 375 candles, NSE session;
+real data source was unreachable from that VM, so this is labelled synthetic), identical
+pre-encoded command streams replayed to both servers, medians of 3, same VM and controls as
+above. Two schemas: **hash** (sorted set of timestamps + per-candle hash) and **compact**
+(OHLCV encoded in the sorted-set member).
+
+Hash schema:
+
+| phase | bredis ops/s | Redis ops/s | ratio | bredis CPU µs/op | Redis CPU µs/op |
+|---|---:|---:|---:|---:|---:|
+| ingest (candles/s) | 418,585 | 185,609 | **2.26x** | 2.22 | 5.20 |
+| latest candle | 772,947 | 329,727 | **2.34x** | 1.25 | 2.97 |
+| range 375 (day chart) | 2,904 | 1,221 | **2.38x** | 333 | 788 |
+| range 1,875 (5-day) | 591 | 249 | **2.37x** | 1,667 | 3,896 |
+| update forming candle | 926,462 | 572,246 | **1.62x** | 1.00 | 1.62 |
+
+Compact schema:
+
+| phase | bredis ops/s | Redis ops/s | ratio | bredis CPU µs/op | Redis CPU µs/op |
+|---|---:|---:|---:|---:|---:|
+| ingest (candles/s) | 1,057,828 | 596,303 | **1.77x** | 0.90 | 1.63 |
+| latest candle | 1,588,089 | 677,966 | **2.34x** | 0.47 | 1.41 |
+| range 375 (day chart) | 18,377 | 4,727 | **3.89x** | 50 | 208 |
+| range 1,875 (5-day) | 3,558 | 1,076 | **3.31x** | 250 | 896 |
+| update forming candle | 264,901 | 291,651 | **0.91x** | 3.69 | 3.37 |
+
+Memory for 600k candles: hash schema 217 vs 257 B/candle (bredis less); compact 125 vs
+121 B/candle (bredis slightly more). Plain one-at-a-time latest-candle latency is a tie
+(~0.020 vs ~0.023 ms p50); range latency is ~2x (hash) to ~3–4x (compact) better.
+
+The OHLC gap is wider than SET/GET because ingestion is many small commands and chart queries
+are big replies: per-command overhead and IO batching dominate. `strace` shows bredis
+reading/writing in far larger chunks than Redis under flood (261 recv + 252 send vs 2,993 read
++ 2,967 write for the same compact ingest + 300 range queries), so part of the win is batching,
+not just the language. Honest loss: updating the forming candle in compact form is 0.91x —
+Redis wins that path. Schema choice mattered as much as server choice.
 
 ## What is missing
 
