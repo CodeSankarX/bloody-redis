@@ -150,7 +150,7 @@ priv fn client_line(s: State, i: u64) -> str {
     let age = (s.now - c.created) / 1000
     let idle = (s.now - c.last_at) / 1000
     let resp: u64 = if c.resp3 { 3 } else { 2 }
-    "id=${c.id} addr=${c.addr} laddr=127.0.0.1:${if c.lport > 0 { c.lport } else { s.port }} fd=${i + 8} name=${lossy(c.name)} age=$age idle=$idle flags=$flags db=${c.db} sub=${c.channels.len()} psub=${c.patterns.len()} ssub=${c.shards.len()} multi=$multi qbuf=${c.inbox.len()} qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=${c.outbox.len()} tot-mem=0 events=r cmd=${s.commands.specs[c.last_cmd].name} user=${c.user} redir=${c.track_redirect} resp=$resp"
+    "id=${c.id} addr=${c.addr} laddr=127.0.0.1:${if c.lport > 0 { c.lport } else { s.port }} fd=${i + 8} name=${lossy(c.name)} age=$age idle=$idle flags=$flags db=${c.db} sub=${c.channels.len()} psub=${c.patterns.len()} ssub=${c.shards.len()} multi=$multi qbuf=${c.inbox.len()} qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=${client_out_bytes(c)} tot-mem=0 events=r cmd=${s.commands.specs[c.last_cmd].name} user=${c.user} redir=${c.track_redirect} resp=$resp"
 }
 
 /// The client type `CLIENT LIST` and `CLIENT KILL` filter on.
@@ -384,7 +384,7 @@ priv fn info_section(mut s: State, name: str) -> str  {
             for c in s.clients {
                 if c.open { n += 1 }
             }
-            "# Clients\r\nconnected_clients:$n\r\ncluster_connections:0\r\nmaxclients:${setting(s, "maxclients")}\r\nblocked_clients:${s.blocked}\r\ntracking_clients:${tracking_count(s)}\r\nclients_in_timeout_table:0\r\n"
+            "# Clients\r\nconnected_clients:$n\r\ncluster_connections:0\r\nmaxclients:${setting(s, "maxclients")}\r\nclient_recent_max_input_buffer:${s.recent_max_in}\r\nclient_recent_max_output_buffer:${s.recent_max_out}\r\nblocked_clients:${s.blocked}\r\ntracking_clients:${tracking_count(s)}\r\nclients_in_timeout_table:0\r\n"
         },
         "memory" => {
             // The allocator keeps no total, so both figures are the resident size.
