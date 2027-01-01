@@ -390,7 +390,7 @@ priv fn info_section(mut s: State, name: str) -> str  {
             // The allocator keeps no total, so both figures are the resident size.
             let rss = s.rss
             let peak = s.peak
-            "# Memory\r\nused_memory:$rss\r\nused_memory_human:${human_bytes(rss)}\r\nused_memory_rss:$rss\r\nused_memory_rss_human:${human_bytes(rss)}\r\nused_memory_peak:$peak\r\nused_memory_peak_human:${human_bytes(peak)}\r\nnumber_of_cached_scripts:${s.scripts.len()}\r\nmaxmemory:${s.maxmemory}\r\nmaxmemory_human:${human_bytes(s.maxmemory)}\r\nmaxmemory_policy:${s.policy}\r\nused_memory_dataset:${dataset_bytes(s)}\r\nmem_fragmentation_ratio:1.00\r\n"
+            "# Memory\r\nused_memory:$rss\r\nused_memory_human:${human_bytes(rss)}\r\nused_memory_rss:$rss\r\nused_memory_rss_human:${human_bytes(rss)}\r\nused_memory_peak:$peak\r\nused_memory_peak_human:${human_bytes(peak)}\r\nnumber_of_cached_scripts:${s.scripts.len()}\r\nmaxmemory:${s.maxmemory}\r\nmaxmemory_human:${human_bytes(s.maxmemory)}\r\nmaxmemory_policy:${s.policy}\r\nused_memory_dataset:${dataset_bytes(mut s)}\r\nmem_fragmentation_ratio:1.00\r\n"
         },
         "persistence" => {
             let saving: u64 = if s.child_pid > 0 && s.child_kind != 2 { 1 } else { 0 }
