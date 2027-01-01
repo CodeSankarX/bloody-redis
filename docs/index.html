@@ -151,11 +151,15 @@ footer a{color:var(--muted)}
 
 <section id="run"><div class="wrap">
   <h2>run it</h2>
-  <p>needs the <a href="https://blood-lang.org">Blood</a> compiler.</p>
+  <p>with homebrew (macos arm64, linux x86_64/arm64):</p>
+  <pre><code>brew install CodeSankarX/tap/bloody-redis
+bloody-redis --port 6400</code></pre>
+  <p>or build from source with the <a href="https://blood-lang.org">Blood</a> compiler.</p>
   <pre><code>git clone https://github.com/CodeSankarX/bloody-redis
 cd bloody-redis
 blood build -o bredis
 ./bredis --port 6400</code></pre>
+  <p class="note">MIT licence.</p>
   <p class="note">listens on 127.0.0.1 only. settings are flags, as for redis-server: --appendonly yes, --save "", --requirepass ..., --replicaof host port.</p>
 </div></section>
 
