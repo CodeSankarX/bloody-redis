@@ -250,9 +250,13 @@ priv fn call(mut s: State, i: u64, a: Args, mut r: Reply) needs { lua.Host } {
         }
     }
     let before = s.dirty
+    // Dataset-size accounting for maxmemory (see gaps.blood): snapshot
+    // touched keys, apply the delta after. No-op without maxmemory.
+    let snap = account_snapshot(mut s, i, a)
     let mark = r.buf.len()
     let failed = outcome(run(mut s, i, a, mut r))
     end_loans(mut s)
+    account_apply(mut s, i, snap, before)
     if failed is .Some(f) {
         r.buf.truncate(mark)
         if f.1.len() > 0 {

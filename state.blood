@@ -258,6 +258,11 @@ pub struct State {
     need_pass: bool = false
     /// maxmemory/eviction; see gaps.blood.
     maxmemory: u64 = 0
+    /// Running estimate of dataset size (see dataset_bytes in gaps.blood),
+    /// maintained incrementally while maxmemory is set so eviction never
+    /// rescans the keyspace. `data_bytes_ok` false = needs one full measure.
+    data_bytes: u64 = 0
+    data_bytes_ok: bool = false
     policy: str = "noeviction"
     samples: u64 = 5
     stat_evicted: u64 = 0

@@ -11,18 +11,66 @@ namespace bredis
 /// This is deliberately not RSS: a small --maxmemory must work on a small dataset,
 /// and RSS includes the runtime. It is an estimate, like Redis's used_memory is
 /// allocator accounting; the two will not agree byte for byte.
-priv fn dataset_bytes(s: State) -> u64 {
+/// Estimated bytes of entry `i` in `db`, expiry included.
+priv fn entry_bytes(s: State, db: u64, i: u64) -> u64 {
+    let m = s.dbs[db].meta(i)
+    let data = s.dbs[db].text(i).len()
+    let n = s.dbs[db].map.name(i).len() + 64
+        + (if m.inside() { data } else { weigh(s, m.kind, m.slot, data) })
+    if s.dbs[db].expires.len() > 0 && s.dbs[db].expires.find(s.dbs[db].map.name(i)) is .Some(_) { n + 48 } else { n }
+}
+
+/// Estimated bytes of key `k` in `db` (0 when absent). Does not drop it
+/// if expired: the full measure counts it too, so deltas stay consistent.
+priv fn key_bytes(s: State, db: u64, k: [u8]) -> u64 {
+    match s.dbs[db].map.find(k) {
+        .Some(i) => entry_bytes(s, db, i),
+        .None => 0,
+    }
+}
+
+/// One full O(n) measure of the dataset. Only for (re)seeding the running
+/// counter and for INFO when it is not being maintained.
+priv fn measure_dataset(s: State) -> u64 {
     let total: u64 = 0
     for db in 0..s.dbs.len() {
         for i in 0..s.dbs[db].map.len() {
-            let m = s.dbs[db].meta(i)
-            let data = s.dbs[db].text(i).len()
-            total += s.dbs[db].map.name(i).len() + 64
-            total += if m.inside() { data } else { weigh(s, m.kind, m.slot, data) }
+            total += entry_bytes(s, db, i)
         }
-        total += s.dbs[db].expires.len() * 48
     }
     total
+}
+
+/// The dataset estimate, from the running counter when it is valid.
+/// The counter is maintained by per-command touched-key deltas in
+/// dispatch's `call` (only while maxmemory is set, so the hot path pays
+/// nothing otherwise) and invalidated by paths that bypass that accounting
+/// (flush, RDB load, MOVE/SORT STORE/MIGRATE). Eviction itself subtracts
+/// each victim. Before this, eviction rescanned every key per victim:
+/// O(n^2), a >60s hang at 3M keys.
+priv fn dataset_bytes(mut s: State) -> u64 {
+    if s.data_bytes_ok { return s.data_bytes }
+    let measured = measure_dataset(s)
+    // Only cache while maxmemory is set: that is when dispatch maintains
+    // the counter. Otherwise INFO would seed a total that then goes stale.
+    if s.maxmemory > 0 {
+        s.data_bytes = measured
+        s.data_bytes_ok = true
+    }
+    measured
+}
+
+/// Adjusts the running counter by a signed delta; underflow means drift
+/// beyond accounting, so reseed on next use instead of trusting it.
+priv fn data_bytes_add(mut s: State, delta: i64) {
+    if !s.data_bytes_ok || delta == 0 { return }
+    if delta > 0 {
+        s.data_bytes += delta.to_u64()
+    } else if (-delta).to_u64() <= s.data_bytes {
+        s.data_bytes -= (-delta).to_u64()
+    } else {
+        s.data_bytes_ok = false
+    }
 }
 
 priv fn freq_key(db: u64, k: [u8]) -> Vec<u8> {
@@ -96,34 +144,120 @@ priv fn pick_victim(mut s: State) -> Option<(u64, Vec<u8>)> {
     best
 }
 
-/// Evicts until the dataset estimate fits maxmemory. False = caller must OOM.
+/// Victims per eviction pass. Redis time-limits performEvictions and
+/// continues in cron; a count budget bounds the same way here (~5us per
+/// victim, so ~20ms worst case) instead of evicting 1.2M keys inside one
+/// command when a cap is first imposed on a 3M-key dataset.
+priv const EVICT_BUDGET: u64 = 4096
+
+/// Evicts towards maxmemory, bounded per pass. False = caller must OOM:
+/// noeviction, or nothing evictable. Still over cap after a full budget
+/// is not OOM (Redis is lazy here too); cron and later writes continue.
 /// Called before denyoom commands only, as in Redis.
 priv fn evict_if_needed(mut s: State) -> bool {
     if s.maxmemory == 0 { return true }
     if s.clients[s.cid].no_evict { return true }
-    let used = dataset_bytes(s)
+    let used = dataset_bytes(mut s)
     if used <= s.maxmemory { return true }
     if s.policy == "noeviction" { return false }
+    evict_pass(mut s)
+}
+
+/// One bounded eviction pass; also driven from cron so an idle server
+/// converges on the cap. True when under cap or progress was made.
+priv fn evict_pass(mut s: State) -> bool {
+    if s.maxmemory == 0 || s.policy == "noeviction" { return s.maxmemory == 0 }
+    let _ = dataset_bytes(mut s)
+    if s.data_bytes <= s.maxmemory { return true }
     let save_cur = s.cur
-    let guard: u64 = 0
-    while dataset_bytes(s) > s.maxmemory {
-        guard += 1
-        if guard > 100000 { break }
+    let evicted: u64 = 0
+    // Subtract each victim from the running counter: O(victims), never a
+    // rescan of the keyspace.
+    while s.data_bytes > s.maxmemory && evicted < EVICT_BUDGET {
         let .Some(victim) = pick_victim(mut s) else { break }
         s.cur = victim.0
+        let weight = key_bytes(s, victim.0, victim.1)
         if remove_key(mut s, victim.1) {
+            data_bytes_add(mut s, -(weight.to_i64()))
+            evicted += 1
             s.stat_evicted += 1
             s.dirty += 1
             log_words(mut s, "DEL", [victim.1.view_of()])
             notify(mut s, 'e', "evicted", victim.1)
             let _ = s.freq.remove(freq_key(victim.0, victim.1))
+        } else {
+            // Victim vanished (expired under us): its weight is still in
+            // the counter, so reseed rather than loop on a stale total.
+            s.data_bytes_ok = false
+            let _ = dataset_bytes(mut s)
         }
     }
     s.cur = save_cur
-    dataset_bytes(s) <= s.maxmemory
+    // OOM only when nothing could be evicted; a full budget that made
+    // progress lets the write through and convergence continues later.
+    s.data_bytes <= s.maxmemory || evicted > 0
 }
 
 const OOM: str = "OOM command not allowed when used memory > 'maxmemory'."
+
+/// Commands whose writes the touched-key delta cannot see (other DBs,
+/// STORE destinations, whole-DB effects): the counter reseeds after them.
+/// Scripts/functions/EXEC need no entry: their inner commands each pass
+/// through dispatch accounting themselves. SWAPDB changes no total.
+priv fn account_blind(name: str) -> bool {
+    match name {
+        "flushall" | "flushdb" | "move" | "sort" | "migrate" | "xgroup" => true,
+        _ => false,
+    }
+}
+
+/// Weights of the keys command `i` may touch, before it runs. Empty when
+/// accounting is off (no maxmemory) or the command cannot change the
+/// dataset: writes always count; reads only when a touched key has an
+/// expiry it might drop. Weighing a touched arena collection is O(its
+/// size) — still far cheaper than the old whole-keyspace scan per write.
+priv fn account_snapshot(mut s: State, i: u64, a: Args) -> Vec<(Vec<u8>, u64)> {
+    let snap: Vec<(Vec<u8>, u64)> = []
+    if s.maxmemory == 0 { return move snap }
+    let spec = s.commands.specs[i]
+    if account_blind(spec.name) { return move snap }
+    if spec.name == "copy" {
+        for j in 3..a.len() { if a.is(j, "db") { return move snap } }
+    }
+    let at = match keys_of(s, a, 0) {
+        .Ok(v) => v,
+        .Err(_) => return move snap,
+    }
+    let write = spec.flags & F_WRITE != 0
+    if !write && s.dbs[s.cur].expires.len() == 0 { return move snap }
+    let _ = dataset_bytes(mut s)
+    for j in at {
+        let k = a.at(j)
+        let seen = false
+        for e in snap { if e.0.view_of().eq(k) { seen = true } }
+        if seen { continue }
+        if !write && s.dbs[s.cur].expiry(k) is .None { continue }
+        snap.push((k.to_vec(), key_bytes(s, s.cur, k)))
+    }
+    move snap
+}
+
+/// Applies the touched-key delta after a command. `blind` commands that
+/// changed anything invalidate the counter instead (one reseed, rare).
+priv fn account_apply(mut s: State, i: u64, snap: Vec<(Vec<u8>, u64)>, dirty_before: u64) {
+    if s.maxmemory == 0 { return }
+    let spec = s.commands.specs[i]
+    if account_blind(spec.name) || (spec.name == "copy" && snap.len() == 0) {
+        if s.dirty != dirty_before { s.data_bytes_ok = false }
+        return
+    }
+    if snap.len() == 0 || !s.data_bytes_ok { return }
+    s.cur = s.clients[s.cid].db
+    for e in snap {
+        let now = key_bytes(s, s.cur, e.0)
+        data_bytes_add(mut s, now.to_i64() - e.1.to_i64())
+    }
+}
 
 // ---------- ACL users ----------
 
@@ -764,6 +898,7 @@ priv fn do_migrate(mut s: State) needs { std.sys.Net } {
     if !job.copy {
         s.cur = job.from_db
         if remove_key(mut s, job.key) {
+            s.data_bytes_ok = false
             s.dirty += 1
             log_words(mut s, "DEL", [job.key.view_of()])
             notify(mut s, 'g', "del", job.key)
