@@ -235,9 +235,15 @@ pub fn specs() -> Vec<Spec> {
         Spec { name: "zunion", arity: -3, flags: F_READONLY, flag_words: "readonly movablekeys", cats: "read sortedset slow", first: 0, last: 0, step: 0 },
         Spec { name: "zunionstore", arity: -4, flags: F_WRITE, flag_words: "write denyoom movablekeys", cats: "write sortedset slow", first: 1, last: 1, step: 1 },
         Spec { name: "migrate", arity: -6, flags: F_WRITE, flag_words: "write denyoom movablekeys", cats: "keyspace write slow dangerous", first: 0, last: 0, step: 0 },
-        Spec { name: "psync", arity: 3, flags: F_ADMIN | F_NOSCRIPT, flag_words: "admin noscript loading stale", cats: "admin slow dangerous", first: 0, last: 0, step: 0 },
+        Spec { name: "psync", arity: -3, flags: F_ADMIN | F_NOSCRIPT, flag_words: "admin noscript loading stale", cats: "admin slow dangerous", first: 0, last: 0, step: 0 },
         Spec { name: "replconf", arity: -1, flags: F_ADMIN | F_NOSCRIPT, flag_words: "admin noscript loading stale", cats: "admin slow dangerous", first: 0, last: 0, step: 0 },
         Spec { name: "sync", arity: 1, flags: F_ADMIN | F_NOSCRIPT, flag_words: "admin noscript loading stale", cats: "admin slow dangerous", first: 0, last: 0, step: 0 },
+        Spec { name: "failover", arity: -1, flags: F_ADMIN | F_NOSCRIPT, flag_words: "admin noscript stale", cats: "admin slow dangerous", first: 0, last: 0, step: 0 },
+        Spec { name: "fcall", arity: -3, flags: F_NOSCRIPT | F_ADMIN, flag_words: "noscript stale skip_monitor no_mandatory_keys movablekeys", cats: "slow scripting", first: 0, last: 0, step: 0 },
+        Spec { name: "fcall_ro", arity: -3, flags: F_READONLY | F_NOSCRIPT | F_ADMIN, flag_words: "readonly noscript stale skip_monitor no_mandatory_keys movablekeys", cats: "slow scripting", first: 0, last: 0, step: 0 },
+        Spec { name: "function", arity: -2, flags: F_NOSCRIPT, flag_words: "", cats: "slow", first: 0, last: 0, step: 0 },
+        Spec { name: "pfdebug", arity: 3, flags: F_WRITE | F_ADMIN, flag_words: "write denyoom admin", cats: "write hyperloglog admin slow dangerous", first: 2, last: 2, step: 1 },
+        Spec { name: "pfselftest", arity: 1, flags: F_ADMIN, flag_words: "admin", cats: "hyperloglog admin slow dangerous", first: 0, last: 0, step: 0 },
     ]
 }
 
@@ -478,6 +484,12 @@ priv fn run(mut s: State, i: u64, a: Args, mut r: Reply) -> Result<(), Fail> nee
         231 => cmd_psync(mut s, a, mut r),
         232 => cmd_replconf(mut s, a, mut r),
         233 => cmd_sync(mut s, a, mut r),
+        234 => cmd_failover(mut s, a, mut r),
+        235 => cmd_fcall_rw(mut s, a, mut r),
+        236 => cmd_fcall_ro(mut s, a, mut r),
+        237 => cmd_function(mut s, a, mut r),
+        238 => cmd_pfdebug(mut s, a, mut r),
+        239 => cmd_pfselftest(mut s, a, mut r),
         _ => .Err(.Msg("ERR no such command")),
     }
 }
