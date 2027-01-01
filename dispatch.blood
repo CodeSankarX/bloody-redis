@@ -418,8 +418,9 @@ priv fn feed_monitors(mut s: State, a: Args) {
     }
     line.push_str("\r\n")
     for c in 0..s.clients.len() {
-        if s.clients[c].monitor {
+        if s.clients[c].monitor && !s.clients[c].drop {
             s.clients[c].outbox.push_bytes(line.view_of())
+            let _ = ob_check(mut s, c)
             s.flush.push(c)
         }
     }
@@ -598,7 +599,7 @@ priv fn process(mut s: State, cid: u64) needs { lua.Host, std.sys.Clock } {
     let began = std.sys.Clock.now()
     let inbox = std.mem.take(mut s.clients[cid].inbox)
     let r = Reply { buf: std.mem.take(mut s.clients[cid].outbox), resp3: s.clients[cid].resp3 }
-    while s.clients[cid].blocked is .None && !s.clients[cid].closing && s.clients[cid].wait_need == 0 {
+    while s.clients[cid].blocked is .None && !s.clients[cid].closing && !s.clients[cid].drop && s.clients[cid].wait_need == 0 {
         match parse(mut s.clients[cid], inbox.view_of()) {
             .Ready => {
                 let spans = std.mem.take(mut s.clients[cid].spans)
@@ -621,9 +622,18 @@ priv fn process(mut s: State, cid: u64) needs { lua.Host, std.sys.Clock } {
                 }
                 if muted != 0 || s.clients[cid].mute != 0 { mute(mut s.clients[cid], muted, mark, mut r) }
                 if s.ready.len() > 0 { serve_blocked_from(mut s, cid, mut r) }
+                // Bound this client's buffered replies within the batch,
+                // not just at flush: a pipelined slow reader must not
+                // accumulate unbounded output before the socket drains.
+                let held = if r.buf.len() > s.clients[cid].ob_exempt { r.buf.len() - s.clients[cid].ob_exempt } else { 0 }
+                let _ = ob_check_n(mut s, cid, held + s.clients[cid].sync_buf.len())
                 if !(s.ask is .Nothing) { break }
             },
-            .Typed(o) => dispatch(mut s, o.args(), mut r),
+            .Typed(o) => {
+                dispatch(mut s, o.args(), mut r)
+                let held = if r.buf.len() > s.clients[cid].ob_exempt { r.buf.len() - s.clients[cid].ob_exempt } else { 0 }
+                let _ = ob_check_n(mut s, cid, held + s.clients[cid].sync_buf.len())
+            },
             .Blank => {},
             .More => break,
             .Bad(why) => {

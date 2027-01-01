@@ -4,10 +4,12 @@ priv fn subscribed(c: Client) -> u64 { c.channels.len() + c.patterns.len() + c.s
 
 /// Writes a push message of `words` to client `c`.
 priv fn push_to(mut s: State, c: u64, words: [[u8]]) {
+    if s.clients[c].drop { return }
     let r = Reply { buf: std.mem.take(mut s.clients[c].outbox), resp3: s.clients[c].resp3 }
     r.push(words.len())
     for w in words { r.bulk(w) }
     s.clients[c].outbox = move r.buf
+    let _ = ob_check(mut s, c)
     s.flush.push(c)
 }
 

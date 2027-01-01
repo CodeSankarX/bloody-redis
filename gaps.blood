@@ -543,6 +543,8 @@ priv fn replay_paused(mut s: State) needs { lua.Host } {
         for cmd in queue {
             dispatch(mut s, cmd.args(), mut r)
             r.resp3 = s.clients[c].resp3
+            let held = if r.buf.len() > s.clients[c].ob_exempt { r.buf.len() - s.clients[c].ob_exempt } else { 0 }
+            if ob_check_n(mut s, c, held + s.clients[c].sync_buf.len()) { break }
         }
         s.clients[c].outbox = move r.buf
         s.flush.push(c)
@@ -606,12 +608,14 @@ priv fn track_invalidate(mut s: State, k: [u8]) {
                 .None => continue,
             }
         }
+        if s.clients[target].drop { continue }
         let r = Reply { buf: std.mem.take(mut s.clients[target].outbox), resp3: s.clients[target].resp3 }
         r.push(2)
         r.text("invalidate")
         r.array(1)
         r.bulk(k)
         s.clients[target].outbox = move r.buf
+        let _ = ob_check(mut s, target)
         s.flush.push(target)
     }
 }
