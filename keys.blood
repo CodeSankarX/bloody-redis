@@ -182,6 +182,7 @@ priv fn db_index(s: State, a: Args, i: u64) -> Result<u64, Fail> {
 }
 
 priv fn cmd_move(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if s.cl_enabled { return .Err(.Msg("ERR MOVE is not allowed in cluster mode")) }
     let to = db_index(s, a, 2)?
     let from = s.cur
     let k = a.at(1)
@@ -350,6 +351,7 @@ priv fn cmd_flushall(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
 }
 
 priv fn cmd_swapdb(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if s.cl_enabled { return .Err(.Msg("ERR SWAPDB is not allowed in cluster mode")) }
     let x = parse_int(a.at(1))
     let y = parse_int(a.at(2))
     if x is .None { return .Err(.Msg("ERR invalid first DB index")) }
@@ -375,6 +377,17 @@ priv fn cmd_swapdb(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
 }
 
 priv fn cmd_select(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if s.cl_enabled {
+        // Only db 0 exists in cluster mode; SELECT 0 is allowed.
+        let i = db_index(s, a, 1)?
+        if i != 0 {
+            return .Err(.Msg("ERR SELECT is not allowed in cluster mode"))
+        }
+        s.clients[s.cid].db = 0
+        s.cur = 0
+        r.ok()
+        return .Ok(())
+    }
     let i = db_index(s, a, 1)?
     s.clients[s.cid].db = i
     s.cur = i

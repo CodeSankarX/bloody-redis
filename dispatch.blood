@@ -75,6 +75,44 @@ priv fn unknown_command(a: Args) -> str {
 /// Runs the client's command, or queues it inside `MULTI`, writing its reply to `r`.
 priv fn dispatch(mut s: State, a: Args, mut r: Reply) needs { lua.Host } {
     let cid = s.cid
+    // Sentinel mode has its own small command set (Redis's 15 top-level
+    // commands); everything else is an unknown command there, and
+    // SENTINEL itself is unknown outside sentinel mode.
+    if s.sentinel_mode || a.is(0, "sentinel") {
+        let allowed = a.is(0, "command") || a.is(0, "shutdown") || a.is(0, "ping")
+            || a.is(0, "role") || a.is(0, "hello") || a.is(0, "psubscribe")
+            || a.is(0, "subscribe") || a.is(0, "sentinel") || a.is(0, "unsubscribe")
+            || a.is(0, "auth") || a.is(0, "publish") || a.is(0, "client")
+            || a.is(0, "info") || a.is(0, "punsubscribe") || a.is(0, "acl")
+        if !s.sentinel_mode || !allowed {
+            s.clients[cid].bad_multi = true
+            r.err(unknown_command(a))
+            return
+        }
+        if a.is(0, "sentinel") {
+            if !s.clients[cid].authed {
+                s.clients[cid].bad_multi = true
+                r.err("NOAUTH Authentication required.")
+                return
+            }
+            if !s.clients[cid].resp3 && subscribed(s.clients[cid]) > 0 {
+                r.err("ERR Can't execute 'sentinel': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context")
+                return
+            }
+            s.stat_commands += 1
+            s.cur = s.clients[cid].db
+            let mark = r.buf.len()
+            match cmd_sentinel(mut s, a, mut r) {
+                .Ok(_) => {},
+                .Err(f) => {
+                    r.buf.truncate(mark)
+                    s.stat_errors += 1
+                    r.err(f.text())
+                },
+            }
+            return
+        }
+    }
     let .Some(i) = s.commands.find(a.at(0)) else {
         // A web page making a browser talk to this port: stop before its request body runs.
         if a.is(0, "host:") || a.is(0, "post") {
@@ -121,8 +159,22 @@ priv fn dispatch(mut s: State, a: Args, mut r: Reply) needs { lua.Host } {
         r.status("QUEUED")
         return
     }
+    // Cluster routing (MOVED/ASK/CLUSTERDOWN/CROSSSLOT). Queued MULTI
+    // commands are routed as a whole at EXEC, as Redis does.
+    if s.cl_enabled && !s.in_script {
+        let route_err = cl_route(mut s, i, a)
+        if route_err.len() > 0 {
+            if s.commands.specs[i].name == "exec" { let _ = end_multi(mut s) }
+            s.clients[cid].bad_multi = true
+            s.stat_errors += 1
+            r.err(route_err)
+            if s.commands.specs[i].name != "asking" { s.clients[cid].asking = false }
+            return
+        }
+    }
     note_command(mut s, i)
     call(mut s, i, a, mut r)
+    if s.commands.specs[i].name != "asking" { s.clients[cid].asking = false }
     if s.monitors > 0 && flags & F_ADMIN == 0 && cid.to_i64() != s.master_slot { feed_monitors(mut s, a) }
 }
 
@@ -178,6 +230,25 @@ priv fn call(mut s: State, i: u64, a: Args, mut r: Reply) needs { lua.Host } {
         r.err(OOM)
         return
     }
+    // Keymiss notifications: a read command naming a missing key, as
+    // Redis's lookupKeyRead reports (the notify-keyspace-events 'm'
+    // class sees it).
+    if s.notify.contains("m") && s.commands.specs[i].first >= 1
+        && a.len() > s.commands.specs[i].first.to_u64() {
+        let nm = s.commands.specs[i].name
+        let reads = nm == "get" || nm == "getrange" || nm == "strlen" || nm == "getbit"
+            || nm == "bitcount" || nm == "hget" || nm == "hgetall" || nm == "hlen"
+            || nm == "hexists" || nm == "hkeys" || nm == "hvals" || nm == "hstrlen"
+            || nm == "smembers" || nm == "scard" || nm == "sismember" || nm == "srandmember"
+            || nm == "lrange" || nm == "llen" || nm == "lindex" || nm == "lpos"
+            || nm == "zscore" || nm == "zcard" || nm == "zrange" || nm == "zrank"
+            || nm == "zrevrank" || nm == "zcount" || nm == "zlexcount" || nm == "zmscore"
+            || nm == "xlen" || nm == "xrange" || nm == "xrevrange" || nm == "type"
+            || nm == "pfcount" || nm == "geopos" || nm == "geodist" || nm == "geohash"
+        if reads && find(mut s, a.at(s.commands.specs[i].first.to_u64())) is .None {
+            notify(mut s, 'm', "keymiss", a.at(s.commands.specs[i].first.to_u64()))
+        }
+    }
     let before = s.dirty
     let mark = r.buf.len()
     let failed = outcome(run(mut s, i, a, mut r))
@@ -201,7 +272,7 @@ priv fn call(mut s: State, i: u64, a: Args, mut r: Reply) needs { lua.Host } {
     let name = s.commands.specs[i].name
     let replicate = !s.applying_repl && failed is .None
         && (s.alt.len() > 0 || (s.dirty != before && s.commands.specs[i].flags & F_WRITE != 0)
-            || name == "publish" || name == "spublish")
+            || (!s.cl_enabled && (name == "publish" || name == "spublish")))
     if s.alt.len() > 0 {
         let alt = std.mem.take(mut s.alt)
         for o in alt {
