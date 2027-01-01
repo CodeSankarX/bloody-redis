@@ -82,11 +82,7 @@ priv fn put_value(s: State, mut b: std.bytes.Bytes, kind: Kind, slot: u64, data:
             }
         },
         .Set => if s.sets[slot].packed() {
-            let v: Vec<u8> = []
-            v.push_u32_le(s.sets[slot].ints.width.to_u32())
-            v.push_u32_le(s.sets[slot].len().to_u32())
-            v.push_bytes(s.sets[slot].ints.body)
-            put_str(mut b, v)
+            put_str(mut b, s.sets[slot].ints.blob())
         } else {
             put_len(mut b, s.sets[slot].len())
             s.sets[slot].each { m => put_str(mut b, m) }
@@ -215,6 +211,10 @@ priv fn snapshot(s: State) -> std.bytes.Bytes {
             if s.dbs[i].expiry(k) is .Some(t) {
                 b.push_byte(252)
                 b.push_u64_le(t.to_u64())
+            }
+            if m.raw && m.kind != .Str {
+                put_inside(mut b, m.kind, k, s.dbs[i].text(j))
+                continue
             }
             b.push_byte(type_byte(s, m.kind, m.slot))
             put_str(mut b, k)
@@ -557,7 +557,8 @@ priv fn load_snapshot(mut s: State, d: [u8]) -> u64 fails { Corrupt } {
                     free_slot(mut s, e.kind, e.slot)
                 } else {
                     if until is .Some(t) { let _ = s.dbs[db].expires.put(k, le_bytes(t.to_u64()), []) }
-                    s.dbs[db].insert(k, e)
+                    put_entry(mut s, db, k, e)
+                    end_loans(mut s)
                 }
                 until = .None
             },
@@ -572,8 +573,9 @@ priv fn cmd_dump(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     }
     let m = s.dbs[s.cur].meta(i)
     let b = std.bytes.Bytes.new()
-    b.push_byte(type_byte(s, m.kind, m.slot))
-    put_value(s, mut b, m.kind, m.slot, s.dbs[s.cur].text(i))
+    let slot = slot_at(mut s, i)
+    b.push_byte(type_byte(s, m.kind, slot))
+    put_value(s, mut b, m.kind, slot, s.dbs[s.cur].text(i))
     b.push_u16_le(RDB_VERSION.to_u16())
     b.push_u64_le(crc64(b.view_of()))
     r.bulk(b.view_of())
@@ -634,7 +636,7 @@ priv fn cmd_restore(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         r.ok()
         return .Ok(())
     }
-    s.dbs[s.cur].insert(k, e)
+    put_entry(mut s, s.cur, k, e)
     if ttl > 0 { set_expiry(mut s, k, at) }
     changed(mut s, k)
     signal(mut s, k)

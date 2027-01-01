@@ -35,40 +35,41 @@ medians of 3 to 5 alternating rounds on a machine with other apps open. Single r
 
 | requests/s | Redis | bredis | |
 |---|---:|---:|---:|
-| SET, 16 pipelined | 1,264k | 2,174k | 1.72x |
-| GET, 16 pipelined | 1,338k | 2,036k | 1.52x |
-| INCR, 16 pipelined | 1,301k | 1,806k | 1.39x |
-| LPUSH, 16 pipelined | 1,465k | 2,005k | 1.37x |
-| RPUSH, 16 pipelined | 1,544k | 2,073k | 1.34x |
-| LPOP, 16 pipelined | 1,363k | 2,041k | 1.50x |
-| RPOP, 16 pipelined | 1,408k | 1,848k | 1.31x |
-| SADD, 16 pipelined | 1,282k | 1,923k | 1.50x |
-| HSET, 16 pipelined | 1,026k | 1,914k | 1.87x |
-| SPOP, 16 pipelined | 1,501k | 1,923k | 1.28x |
-| ZADD, 16 pipelined | 491k | 959k | 1.95x |
-| ZPOPMIN, 16 pipelined | 1,590k | 1,932k | 1.21x |
-| MSET, 16 pipelined | 225k | 660k | 2.93x |
-| LRANGE_100, 16 pipelined | 115k | 123k | 1.07x |
-| LRANGE_300, 16 pipelined | 36k | 41k | 1.14x |
+| SET, 16 pipelined | 749k | 1,379k | 1.84x |
+| GET, 16 pipelined | 1,019k | 1,325k | 1.30x |
+| INCR, 16 pipelined | 1,111k | 1,320k | 1.19x |
+| LPUSH, 16 pipelined | 1,236k | 1,556k | 1.26x |
+| RPUSH, 16 pipelined | 1,384k | 1,831k | 1.32x |
+| LPOP, 16 pipelined | 1,309k | 1,843k | 1.41x |
+| RPOP, 16 pipelined | 1,340k | 1,751k | 1.31x |
+| SADD, 16 pipelined | 1,083k | 1,501k | 1.39x |
+| HSET, 16 pipelined | 860k | 1,354k | 1.57x |
+| SPOP, 16 pipelined | 1,358k | 1,843k | 1.36x |
+| ZADD, 16 pipelined | 380k | 784k | 2.06x |
+| ZPOPMIN, 16 pipelined | 1,244k | 1,702k | 1.37x |
+| MSET, 16 pipelined | 160k | 376k | 2.35x |
+| LRANGE_100, 16 pipelined | 92k | 94k | 1.03x |
+| LRANGE_300, 16 pipelined | 29k | 34k | 1.18x |
 
-One request at a time, the two are level (0.93x to 1.17x, `MSET` 1.33x): nearly all the time goes to
+One request at a time, the two are level (0.93x to 1.08x, `MSET` 1.27x): nearly all the time goes to
 the operating system's network calls. Small collections are searched from end to end, as in Redis. At
-their largest, `HGET` and `ZADD` ran at 1.2x to 2x Redis's speed and `ZRANK` at 0.85x.
+their largest, `HGET` and `ZADD` ran at 1.3x to 2x Redis's speed and `ZRANK` at about 0.8x.
 
 Memory for the same data, the whole process:
 
 | | Redis | bredis | |
 |---|---:|---:|---:|
-| 1M strings | 109 MB | 78 MB | 0.7x |
-| 1M hash fields | 76 MB | 78 MB | 1.0x |
-| 1M set members | 60 MB | 58 MB | 1.0x |
-| 1M sorted members | 113 MB | 107 MB | 0.9x |
-| 1M list items | 14 MB | 15 MB | 1.0x |
-| 100k small hashes | 33 MB | 50 MB | 1.5x |
+| 1M strings | 108 MB | 66 MB | 0.6x |
+| 1M hash fields | 76 MB | 66 MB | 0.9x |
+| 1M set members | 60 MB | 50 MB | 0.8x |
+| 1M sorted members | 113 MB | 97 MB | 0.9x |
+| 1M list items | 15 MB | 15 MB | 1.0x |
+| 100k small hashes | 33 MB | 30 MB | 0.9x |
 
 Small collections are packed in Redis's own listpack and intset layouts, up to the same limits
-(`hash-max-listpack-entries` and the like). In larger ones, and for keys, each name and value share one
-record on a page of records of that size.
+(`hash-max-listpack-entries` and the like). Keys, and the entries of larger collections, keep name and
+value together in one record, on a page of records of that size; a collection of up to about 1 kB is in
+its key's record too. Memory freed by deleting is used again but hardly returned to the system.
 
 ## What is missing
 

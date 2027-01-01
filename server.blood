@@ -609,7 +609,8 @@ priv fn cmd_memory(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
             return .Ok(())
         }
         let m = s.dbs[s.cur].meta(i)
-        r.count(weigh(s, m.kind, m.slot, s.dbs[s.cur].text(i).len()) + a.at(2).len() + 32)
+        let data = s.dbs[s.cur].text(i).len()
+        r.count((if m.inside() { data } else { weigh(s, m.kind, m.slot, data) }) + a.at(2).len() + 32)
     } else if a.is(1, "doctor") && a.len() == 2 {
         r.text("Hi Sam, I can't find any memory issue in your instance. I can only account for what occurs on this base.\n")
     } else if a.is(1, "purge") && a.len() == 2 {

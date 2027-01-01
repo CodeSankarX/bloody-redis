@@ -61,6 +61,15 @@ pub fn Ints.remove(mut s: Ints, x: i64) -> bool {
     true
 }
 
+/// The whole intset, as snapshots hold it.
+pub fn Ints.blob(s: Ints) -> Vec<u8> {
+    let v = Vec.with_capacity_u8(s.body.len() + 8)
+    v.push_u32_le(s.width.to_u32())
+    v.push_u32_le(s.len().to_u32())
+    v.push_bytes(s.body)
+    v
+}
+
 /// A set: integers packed until it has too many or something else joins, then a hash table for
 /// good.
 pub struct Members {

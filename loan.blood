@@ -1,0 +1,182 @@
+namespace bredis
+
+// A small packed collection is kept in its key's record, as strings are. Commands work on slots, so
+// one that uses it takes it out on loan, to a slot of its own, and [[end_loans]] puts it back when the
+// command is done. Larger ones stay in their slot.
+
+/// A collection out of its key's record.
+pub struct Loan {
+    db: u64
+    /// Its key's number there.
+    i: u64
+    kind: Kind
+    slot: u64
+    used: i64
+    /// The key was removed meanwhile.
+    gone: bool = false
+}
+
+/// The largest record kept on a shared page, and so the most a collection and its key may take.
+priv const RECORD_MAX: u64 = 1024
+
+/// Entry `i`'s slot in the current database, until the command ends.
+priv fn slot_at(mut s: State, i: u64) -> u64 {
+    let m = s.dbs[s.cur].meta(i)
+    if m.lent { return s.loans[m.used.to_u64()].slot }
+    if !m.inside() || m.kind == .Str { return m.slot }
+    let slot = new_slot(mut s, m.kind)
+    let v = s.dbs[s.cur].text(i)
+    match m.kind {
+        .Hash => s.hashes[slot].pack = pack_in(v),
+        .ZSet => s.zsets[slot].pack = pack_in(v),
+        .Set => s.sets[slot].ints = Ints { width: v[0].to_u64(), body: v[1..].to_vec() },
+        _ => {
+            let p = pack_in(v)
+            s.lists[slot].n = p.n
+            s.lists[slot].nodes = [move p]
+        },
+    }
+    lend(mut s, Loan { db: s.cur, i, kind: m.kind, slot, used: m.used })
+    slot
+}
+
+/// Marks a record as out: its time of last access gives way to the loan's number.
+priv fn lend(mut s: State, move l: Loan) {
+    let h = head(l.kind, true, s.loans.len().to_i64())
+    h[0] |= LENT
+    s.dbs[l.db].map.write(l.i, 0, h)
+    s.loans.push(move l)
+}
+
+/// Gives the new key `k` the `kind` value in `slot`.
+priv fn hold(mut s: State, db: u64, k: [u8], kind: Kind, slot: u64, used: i64) {
+    let new = s.dbs[db].map.put(k, head(kind, true, used), [])
+    let i = if new { s.dbs[db].map.len() - 1 } else { s.dbs[db].map.find(k) ?? 0 }
+    lend(mut s, Loan { db, i, kind, slot, used })
+}
+
+/// Gives the new key `k` the value `e`.
+priv fn put_entry(mut s: State, db: u64, k: [u8], e: Entry) {
+    if e.kind == .Str || e.raw {
+        let _ = s.dbs[db].map.put(k, head(e.kind, e.raw, e.used), e.data)
+    } else {
+        hold(mut s, db, k, e.kind, e.slot, e.used)
+    }
+}
+
+/// Removes entry `i` of the current database, leaving any slot it has alive.
+priv fn drop_entry(mut s: State, i: u64) {
+    s.dbs[s.cur].map.drop(i)
+    if i == s.dbs[s.cur].map.len() { return }
+    // The last entry has this number now.
+    let m = s.dbs[s.cur].meta(i)
+    if m.lent { s.loans[m.used.to_u64()].i = i }
+}
+
+/// Frees whatever slot a removed or overwritten value had.
+priv fn let_go(mut s: State, m: Meta) {
+    if m.lent {
+        let n = m.used.to_u64()
+        s.loans[n].gone = true
+        free_slot(mut s, m.kind, s.loans[n].slot)
+    } else if !m.inside() {
+        free_slot(mut s, m.kind, m.slot)
+    }
+}
+
+/// Ends every loan: what is still small goes back into its record, the rest keeps its slot.
+@inline
+priv fn end_loans(mut s: State) { if s.loans.len() > 0 { return_all(mut s) } }
+
+priv fn return_all(mut s: State) {
+    let loans = std.mem.take(mut s.loans)
+    let v = std.mem.take(mut s.tray)
+    for l in loans {
+        if l.gone { continue }
+        v.clear()
+        let most = RECORD_MAX - std.num.min(RECORD_MAX, TOP + HEAD + s.dbs[l.db].map.name(l.i).len())
+        if !pack_up(s, l.kind, l.slot, mut v, most) {
+            s.dbs[l.db].map.set(l.i, head(l.kind, false, l.used), le_bytes(l.slot))
+            continue
+        }
+        if s.dbs[l.db].text(l.i).eq(v) { s.dbs[l.db].map.write(l.i, 0, head(l.kind, true, l.used)) } else { s.dbs[l.db].map.set(l.i, head(l.kind, true, l.used), v) }
+        free_slot(mut s, l.kind, l.slot)
+    }
+    loans.clear()
+    s.loans = move loans
+    s.tray = move v
+}
+
+/// Writes the collection in `slot` as its record holds it, if it is packed and takes at most `most`
+/// bytes: a set as the width of its integers and their bytes, others as [[pack_out]] has it.
+priv fn pack_up(s: State, kind: Kind, slot: u64, mut v: Vec<u8>, most: u64) -> bool {
+    match kind {
+        .Hash => s.hashes[slot].packed() && pack_out(s.hashes[slot].pack, mut v, most),
+        .ZSet => s.zsets[slot].packed() && pack_out(s.zsets[slot].pack, mut v, most),
+        .List => s.lists[slot].nodes.len() == 1 && pack_out(s.lists[slot].nodes[0], mut v, most),
+        .Set => {
+            if !s.sets[slot].packed() || s.sets[slot].ints.body.len() + 1 > most { return false }
+            v.push(s.sets[slot].ints.width.to_u8())
+            v.push_bytes(s.sets[slot].ints.body)
+            true
+        },
+        _ => false,
+    }
+}
+
+/// A pack as its number of elements and its bytes.
+priv fn pack_out(p: Pack, mut v: Vec<u8>, most: u64) -> bool {
+    if p.body.len() + 2 > most { return false }
+    v.push_u16_le(p.n.to_u16())
+    v.push_bytes(p.body)
+    true
+}
+
+priv fn pack_in(v: [u8]) -> Pack { Pack { body: v[2..].to_vec(), n: std.bytes.load_u16_le(v, 0).to_u64() } }
+
+/// Key `k` and the collection `v` in its record as snapshots hold them: type, key and value.
+priv fn put_inside(mut b: std.bytes.Bytes, kind: Kind, k: [u8], v: [u8]) {
+    if kind == .Set {
+        b.push_byte(11)
+        put_str(mut b, k)
+        put_str(mut b, Ints { width: v[0].to_u64(), body: v[1..].to_vec() }.blob())
+        return
+    }
+    b.push_byte(match kind {
+        .Hash => 16,
+        .ZSet => 17,
+        _ => 18,
+    })
+    put_str(mut b, k)
+    if kind == .List {
+        put_len(mut b, 1)
+        put_len(mut b, 2)
+    }
+    put_str(mut b, pack_in(v).blob())
+}
+
+test "small collections live in their key's record and large ones in a slot" {
+    let s = State.new(std.crypto.SipKey.from_bytes([7; 16]), 3)
+    let big: Vec<u8> = Vec.filled(1100, 'x')
+    for k in ["a", "b", "c"] {
+        let slot = slot_for(mut s, k, .Hash) catch { _ => 99 }
+        let _ = s.hashes[slot].set("f", k, s.hash_max)
+    }
+    // Removing one on loan moves another, also on loan, to its number.
+    assert s.loans.len() == 3 && remove_key(mut s, "a")
+    end_loans(mut s)
+    assert s.loans.len() == 0 && s.spare[2].len() == 3 && s.dbs[0].map.len() == 2
+    for k in ["b", "c"] {
+        let i = find(mut s, k) ?? 9
+        assert s.dbs[0].meta(i).inside()
+        let slot = slot_at(mut s, i)
+        assert slot_at(mut s, i) == slot && s.hashes[slot].get("f") == .Some(bytes_of(k))
+        let _ = s.hashes[slot].set("g", big, s.hash_max)
+    }
+    end_loans(mut s)
+    for k in ["b", "c"] {
+        let i = find(mut s, k) ?? 9
+        assert !s.dbs[0].meta(i).inside() && s.hashes[slot_at(mut s, i)].get("g") == .Some(big.clone())
+    }
+    assert s.loans.len() == 0 && s.spare[2].len() == 1
+}

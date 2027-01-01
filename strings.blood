@@ -20,7 +20,7 @@ priv fn set_string(mut s: State, k: [u8], v: [u8], keep: bool) {
     if s.dbs[cur].map.find(k) is .Some(i) {
         let m = s.dbs[cur].meta(i)
         s.dbs[cur].set_text(i, v, used)
-        free_slot(mut s, m.kind, m.slot)
+        let_go(mut s, m)
     } else {
         let _ = s.dbs[cur].map.put(k, head(.Str, false, used), v)
         notify(mut s, 'n', "new", k)
@@ -35,7 +35,7 @@ priv fn string_for(mut s: State, k: [u8]) -> Result<u64, Fail> {
         s.dbs[s.cur].map.write(i, 0, [128])
         return .Ok(i)
     }
-    s.dbs[s.cur].insert(k, Entry { kind: .Str, used: s.now / 1000 })
+    put_entry(mut s, s.cur, k, Entry { kind: .Str, used: s.now / 1000 })
     .Ok(s.dbs[s.cur].map.len() - 1)
 }
 

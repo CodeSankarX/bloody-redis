@@ -517,7 +517,7 @@ priv fn inputs(mut s: State, a: Args, from: u64, to: u64) -> Result<Vec<Option<(
         }
         let m = s.dbs[s.cur].meta(at)
         if m.kind != .ZSet && m.kind != .Set { return .Err(.WrongType) }
-        out.push(.Some((m.kind, m.slot)))
+        out.push(.Some((m.kind, slot_at(mut s, at))))
     }
     .Ok(move out)
 }

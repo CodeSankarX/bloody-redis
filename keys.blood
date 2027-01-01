@@ -160,7 +160,7 @@ priv fn rename(mut s: State, a: Args, nx: bool, mut r: Reply) -> Result<(), Fail
         let _ = remove_key(mut s, to)
     }
     let at = expiry(s, from)
-    if detach(mut s, from) is .Some(e) { s.dbs[s.cur].insert(to, e) }
+    if detach(mut s, from) is .Some(e) { put_entry(mut s, s.cur, to, e) }
     if at is .Some(t) { set_expiry(mut s, to, t) }
     changed(mut s, from)
     touch(mut s, to)
@@ -195,7 +195,7 @@ priv fn cmd_move(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     }
     let at = expiry(s, k)
     if detach(mut s, k) is .Some(e) {
-        s.dbs[to].insert(k, e)
+        put_entry(mut s, to, k, e)
         if at is .Some(t) { let _ = s.dbs[to].expires.put(k, le_bytes(t.to_u64()), []) }
     }
     changed(mut s, k)
@@ -245,7 +245,7 @@ priv fn cmd_copy(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         return .Ok(())
     }
     let m = s.dbs[from].meta(at)
-    let data = if m.kind == .Str { s.dbs[from].text(at).to_vec() } else { [] }
+    let data = if m.inside() { s.dbs[from].text(at).to_vec() } else { [] }
     let ttl = expiry(s, a.at(1))
     s.cur = to
     if find(mut s, a.at(2)) is .Some(_) {
@@ -256,8 +256,8 @@ priv fn cmd_copy(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         }
         let _ = remove_key(mut s, a.at(2))
     }
-    let slot = clone_slot(mut s, m.kind, m.slot)
-    s.dbs[to].insert(a.at(2), Entry { kind: m.kind, slot, used: s.now / 1000, data: move data })
+    let slot = if m.inside() { 0 } else { clone_slot(mut s, m.kind, m.slot) }
+    put_entry(mut s, to, a.at(2), Entry { kind: m.kind, raw: m.raw, slot, used: s.now / 1000, data: move data })
     if ttl is .Some(t) { set_expiry(mut s, a.at(2), t) }
     changed(mut s, a.at(2))
     signal(mut s, a.at(2))
@@ -323,7 +323,7 @@ priv fn flush_db(mut s: State, i: u64) {
     let db = std.mem.replace(mut s.dbs[i], Db.new(s.key))
     for j in 0..n {
         let m = db.meta(j)
-        free_slot(mut s, m.kind, m.slot)
+        let_go(mut s, m)
     }
     s.dirty += n
     s.cur = cur
@@ -481,9 +481,10 @@ priv fn cmd_object(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         return .Ok(())
     }
     let m = s.dbs[s.cur].meta(i)
+    let slot = slot_at(mut s, i)
     let data = s.dbs[s.cur].text(i)
     if a.is(1, "encoding") {
-        r.text(if m.raw { "raw" } else { encoding(s, m.kind, m.slot, data) })
+        r.text(if m.raw && m.kind == .Str { "raw" } else { encoding(s, m.kind, slot, data) })
     } else if a.is(1, "refcount") {
         // Redis shares small integers, and says so with this count.
         let n = if m.kind == .Str { parse_int(data) ?? -1 } else { -1 }
@@ -548,7 +549,7 @@ priv fn cmd_sort(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let items: Vec<Vec<u8>> = []
     if look(mut s, a.at(1)) is .Some(at) {
         let m = s.dbs[s.cur].meta(at)
-        let slot = m.slot
+        let slot = slot_at(mut s, at)
         match m.kind {
             .List => s.lists[slot].walk(0, s.lists[slot].len()) { x => items.push(x.to_vec()) },
             .Set => s.sets[slot].each { m => items.push(m.to_vec()) },

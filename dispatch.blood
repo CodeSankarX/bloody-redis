@@ -150,6 +150,7 @@ priv fn call(mut s: State, i: u64, a: Args, mut r: Reply) needs { lua.Host } {
     let before = s.dirty
     let mark = r.buf.len()
     let failed = outcome(run(mut s, i, a, mut r))
+    end_loans(mut s)
     if failed is .Some(f) {
         r.buf.truncate(mark)
         if f.1.len() > 0 {

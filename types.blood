@@ -26,7 +26,7 @@ pub fn Kind.name(k: Kind) -> str {
 /// in that kind's arena in [[State]], so it can be edited in place.
 pub struct Entry {
     kind: Kind
-    /// A string edited in place, which Redis then reports as `raw` whatever its size.
+    /// As in [[Meta]]; a collection in its record is in `data` too.
     raw: bool = false
     slot: u64 = 0
     /// Last access, in seconds.
@@ -38,14 +38,22 @@ pub struct Entry {
 @derive(Copy)
 pub struct Meta {
     kind: Kind
+    /// For strings: edited in place, which Redis then reports as `raw` whatever the size. For others:
+    /// kept in the record.
     raw: bool
+    /// Out of its record for the running command; `used` is the number of its [[Loan]].
+    lent: bool
     slot: u64
     used: i64
 }
 
+/// Whether the record holds the value itself, not its slot.
+@inline
+pub fn Meta.inside(m: Meta) -> bool { m.raw || m.kind == .Str }
+
 pub struct Db {
-    /// Key to value: a byte for the kind, with 128 added when `raw`, four for the last access, then
-    /// the string, or eight for the slot.
+    /// Key to value: a byte for the kind, with 128 added when `raw` and 64 when `lent`, four for the
+    /// last access, then the string or small collection, or eight for the slot.
     map: Store
     /// Key to expiry time, in Unix milliseconds.
     expires: Store
@@ -53,6 +61,8 @@ pub struct Db {
 
 /// How many bytes of a value in [[Db]] come before the string.
 priv const HEAD: u64 = 5
+
+priv const LENT: u8 = 64
 
 priv const KINDS: [Kind; 6] = [.Str, .List, .Hash, .Set, .ZSet, .Stream]
 
@@ -66,23 +76,18 @@ priv fn head(kind: Kind, raw: bool, used: i64) -> [u8; 5] {
 @inline
 pub fn Db.meta(d: Db, i: u64) -> Meta {
     let v = d.map.value(i)
-    let kind = KINDS[(v[0] & 127).to_u64()]
-    Meta { kind, raw: v[0] >= 128, slot: if kind == .Str { 0 } else { std.bytes.load_u64_le(v, HEAD) }, used: std.bytes.load_u32_le(v, 1).to_i64() }
+    let kind = KINDS[(v[0] & 63).to_u64()]
+    let raw = v[0] >= 128
+    Meta { kind, raw, lent: v[0] & LENT != 0, slot: if raw || kind == .Str { 0 } else { std.bytes.load_u64_le(v, HEAD) }, used: std.bytes.load_u32_le(v, 1).to_i64() }
 }
 
-/// The string at entry `i`; for other kinds, nothing useful.
+/// The string or small collection in entry `i`'s record.
 @inline
 pub fn Db.text(d: Db, i: u64) -> [u8] from { d } { d.map.value(i)[HEAD..] }
 
 /// Makes entry `i` the string `v`.
 @inline
 pub fn Db.set_text(mut d: Db, i: u64, v: [u8], used: i64) { d.map.set(i, head(.Str, false, used), v) }
-
-/// Sets `k`, whatever it held; the caller sees to the slot that may leave unused.
-pub fn Db.insert(mut d: Db, k: [u8], e: Entry) {
-    let h = head(e.kind, e.raw, e.used)
-    if e.kind == .Str { let _ = d.map.put(k, h, e.data) } else { let _ = d.map.put(k, h, le_bytes(e.slot)) }
-}
 
 @inline
 pub fn Db.expiry(d: Db, k: [u8]) -> Option<i64> {

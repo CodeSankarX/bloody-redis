@@ -71,6 +71,10 @@ pub struct State {
     sets: Vec<Members> = []
     zsets: Vec<ZSet> = []
     streams: Vec<Stream> = []
+    /// Small collections the running command has out of their records.
+    loans: Vec<Loan> = []
+    /// Where they are put together again.
+    tray: Vec<u8> = []
     /// Free arena slots, by [[Kind]].
     spare: [Vec<u64>; 6]
     key: std.crypto.SipKey
@@ -203,8 +207,8 @@ priv fn remove_key(mut s: State, k: [u8]) -> bool {
     let .Some(i) = s.dbs[s.cur].map.find(k) else { return false }
     let m = s.dbs[s.cur].meta(i)
     let _ = persist(mut s, k)
-    s.dbs[s.cur].map.drop(i)
-    free_slot(mut s, m.kind, m.slot)
+    drop_entry(mut s, i)
+    let_go(mut s, m)
     touch(mut s, k)
     true
 }
@@ -213,11 +217,12 @@ priv fn remove_key(mut s: State, k: [u8]) -> bool {
 // shortcut: copies a string, so renaming or moving one of 100 MB takes milliseconds; hand over its
 // block if that matters.
 priv fn detach(mut s: State, k: [u8]) -> Option<Entry> {
+    end_loans(mut s)
     let .Some(i) = s.dbs[s.cur].map.find(k) else { return .None }
     let m = s.dbs[s.cur].meta(i)
-    let data = if m.kind == .Str { s.dbs[s.cur].text(i).to_vec() } else { [] }
+    let data = if m.inside() { s.dbs[s.cur].text(i).to_vec() } else { [] }
     let _ = persist(mut s, k)
-    s.dbs[s.cur].map.drop(i)
+    drop_entry(mut s, i)
     .Some(Entry { kind: m.kind, raw: m.raw, slot: m.slot, used: m.used, data: move data })
 }
 
@@ -306,7 +311,8 @@ priv fn look(mut s: State, k: [u8]) -> Option<u64> {
     }
     s.stat_hits += 1
     let now = s.now / 1000
-    if s.dbs[s.cur].meta(i).used != now {
+    let m = s.dbs[s.cur].meta(i)
+    if m.used != now && !m.lent {
         let t = le_bytes(now.to_u64())
         s.dbs[s.cur].map.write(i, 1, t[0..4])
     }
@@ -316,16 +322,15 @@ priv fn look(mut s: State, k: [u8]) -> Option<u64> {
 /// The arena slot of the `kind` at `k`.
 priv fn slot_of(mut s: State, k: [u8], kind: Kind) -> Result<Option<u64>, Fail> {
     let .Some(i) = look(mut s, k) else { return .Ok(.None) }
-    let m = s.dbs[s.cur].meta(i)
-    if m.kind != kind { return .Err(.WrongType) }
-    .Ok(.Some(m.slot))
+    if s.dbs[s.cur].meta(i).kind != kind { return .Err(.WrongType) }
+    .Ok(.Some(slot_at(mut s, i)))
 }
 
 /// The arena slot of the `kind` at `k`, made empty when the key is missing.
 priv fn slot_for(mut s: State, k: [u8], kind: Kind) -> Result<u64, Fail> {
     if slot_of(mut s, k, kind)? is .Some(slot) { return .Ok(slot) }
     let slot = new_slot(mut s, kind)
-    s.dbs[s.cur].insert(k, Entry { kind, slot, used: s.now / 1000 })
+    hold(mut s, s.cur, k, kind, slot, s.now / 1000)
     notify(mut s, 'n', "new", k)
     .Ok(slot)
 }
@@ -333,7 +338,7 @@ priv fn slot_for(mut s: State, k: [u8], kind: Kind) -> Result<u64, Fail> {
 /// Replaces whatever `k` held with the `kind` value in `slot`, dropping its expiry.
 priv fn store_slot(mut s: State, k: [u8], kind: Kind, slot: u64) {
     let _ = remove_key(mut s, k)
-    s.dbs[s.cur].insert(k, Entry { kind, slot, used: s.now / 1000 })
+    hold(mut s, s.cur, k, kind, slot, s.now / 1000)
 }
 
 /// Records a change to `k`: counts it for persistence and fails other clients' watches.
