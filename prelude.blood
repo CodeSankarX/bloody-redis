@@ -1,8 +1,8 @@
 namespace bredis
 
 /// What every script finds in its globals beyond Lua's own: `redis` and `cjson`.
-const PRELUDE: str = r##"local call, sha1hex = __call, __sha1hex
-__call, __sha1hex = nil, nil
+const PRELUDE: str = r##"local call, sha1hex, fngate, fncallgate = __call, __sha1hex, __fn_gate, __fn_gate_call
+__call, __sha1hex, __fn_gate, __fn_gate_call = nil, nil, nil, nil
 local pairs, type, tostring, tonumber, error, pcall, setmetatable, next = pairs, type, tostring, tonumber, error, pcall, setmetatable, next
 local floor, huge, format, concat = math.floor, math.huge, string.format, table.concat
 local unpack = unpack
@@ -27,6 +27,108 @@ function redis.set_repl() end
 function redis.acl_check_cmd() return true end
 function redis.setresp(n)
   if n ~= 2 then error({err = "ERR only RESP2 is supported in scripts by this server"}) end
+end
+
+-- Function libraries: callbacks registered by FUNCTION LOAD, kept in closure locals so scripts
+-- can't reach them. The __fn_* helpers are for the server only and check the gate host call,
+-- which answers true only while the server is registering or calling a function.
+local fn_libs, fn_index, fn_pending = {}, {}, nil
+local fn_flag_ok = {["no-writes"]=true, ["allow-oom"]=true, ["allow-stale"]=true,
+  ["no-cluster"]=true, ["allow-cross-slot-keys"]=true}
+local function fn_name_ok(n) return type(n) == "string" and find(n, "^[%w_]+$") ~= nil end
+function redis.register_function(...)
+  if not fn_pending then
+    error("attempt to call field 'register_function' (a nil value)")
+  end
+  local n = select("#", ...)
+  local name, cb, flags, desc
+  if n == 1 then
+    local t = ...
+    if type(t) ~= "table" then
+      error({err = "ERR calling redis.register_function with a single argument is only applicable to Lua table (representing named arguments)."})
+    end
+    for k in pairs(t) do
+      if k ~= "function_name" and k ~= "callback" and k ~= "flags" and k ~= "description" then
+        error({err = "ERR unknown argument given to redis.register_function"})
+      end
+    end
+    name, cb, flags, desc = t.function_name, t.callback, t.flags, t.description
+    if name == nil then error({err = "ERR redis.register_function must get a function name argument"}) end
+    if cb == nil then error({err = "ERR redis.register_function must get a callback argument"}) end
+  elseif n == 2 then
+    name, cb = ...
+  else
+    error({err = "ERR wrong number of arguments to redis.register_function"})
+  end
+  name = tostring(name)
+  if not fn_name_ok(name) then
+    error({err = "ERR Library names can only contain letters, numbers, or underscores(_) and must be at least one character long"})
+  end
+  if type(cb) ~= "function" then
+    error({err = "ERR second argument to redis.register_function must be a function"})
+  end
+  local fl = {}
+  if flags ~= nil then
+    if type(flags) ~= "table" then
+      error({err = "ERR flags argument to redis.register_function must be a table representing function flags"})
+    end
+    local seen = {}
+    for _, f in ipairs(flags) do
+      if not fn_flag_ok[f] then error({err = "ERR unknown flag given"}) end
+      if not seen[f] then seen[f] = true fl[#fl + 1] = f end
+    end
+  end
+  if fn_pending.funcs[name] then error({err = "ERR Function already exists in the library"}) end
+  fn_pending.funcs[name] = {cb = cb, flags = fl, desc = desc ~= nil and tostring(desc) or nil}
+  fn_pending.order[#fn_pending.order + 1] = name
+  return true
+end
+local function fn_check() if not fngate() then error("ERR function registry is not available from scripts") end end
+function __fn_begin(name)
+  fn_check()
+  fn_pending = {name = name, funcs = {}, order = {}}
+end
+function __fn_abort()
+  fn_check()
+  fn_pending = nil
+end
+function __fn_commit()
+  fn_check()
+  local p = fn_pending
+  fn_pending = nil
+  if not p or #p.order == 0 then error({err = "ERR No functions registered"}) end
+  for _, name in ipairs(p.order) do
+    local owner = fn_index[name]
+    if owner and owner ~= p.name then error({err = "ERR Function " .. name .. " already exists"}) end
+  end
+  local old = fn_libs[p.name]
+  if old then for _, name in ipairs(old.order) do fn_index[name] = nil end end
+  fn_libs[p.name] = p
+  for _, name in ipairs(p.order) do fn_index[name] = p.name end
+  local out = {}
+  for i, name in ipairs(p.order) do
+    local f = p.funcs[name]
+    out[i] = {name, f.desc or false, f.flags}
+  end
+  return out
+end
+function __fn_drop(name)
+  fn_check()
+  local lib = fn_libs[name]
+  if not lib then return false end
+  for _, fname in ipairs(lib.order) do fn_index[fname] = nil end
+  fn_libs[name] = nil
+  return true
+end
+function __fn_flush()
+  fn_check()
+  fn_libs, fn_index, fn_pending = {}, {}, nil
+end
+function __fn_call(name, keys, argv)
+  if not fncallgate() then error("ERR function registry is not available from scripts") end
+  local owner = fn_index[name]
+  if not owner then error({err = "ERR Function not found"}) end
+  return fn_libs[owner].funcs[name].cb(keys, argv)
 end
 
 local null = setmetatable({}, {__tostring = function() return "null" end})

@@ -158,10 +158,19 @@ priv fn full_sync(mut s: State, mut r: Reply) {
 }
 
 priv fn cmd_psync(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
-    if s.master_host.len() > 0 && s.repl_state == 3 {
-        // We are ourselves a replica; chaining is allowed, so fall through.
-    }
     let want_id = lossy(a.at(1))
+    if a.len() >= 4 && a.is(3, "failover") {
+        // The old primary is handing over to us: promote, then sync it as our replica.
+        if s.master_host.len() == 0 {
+            return .Err(.Msg("ERR PSYNC FAILOVER can't be sent to a master."))
+        }
+        if want_id != s.repl_id && want_id != s.master_replid {
+            return .Err(.Msg("ERR PSYNC FAILOVER replid must match my replid."))
+        }
+        set_replicaof(mut s, "", 0)
+    } else if s.fo_state > 0 {
+        return .Err(.Msg("NOMASTERLINK Can't SYNC while failing over"))
+    }
     let want = a.int(2)?
     // Redis replicas ask for offset+1 (the next byte they expect).
     if want > 0 && (want_id == s.repl_id || want_id == s.repl_id2) {
@@ -275,6 +284,9 @@ priv fn set_replicaof(mut s: State, host: str, port: u64) {
 }
 
 priv fn cmd_replicaof_repl(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if s.fo_state > 0 {
+        return .Err(.Msg("ERR REPLICAOF not allowed while failing over."))
+    }
     if a.is(1, "no") && a.is(2, "one") {
         set_replicaof(mut s, "", 0)
         r.ok()
@@ -332,7 +344,9 @@ priv fn hs_psync_step(s: State) -> u64 {
 priv fn hs_send(mut s: State) {
     let auth = setting(s, "masterauth").len() > 0
     if s.hs_step == hs_psync_step(s) {
-        if s.master_replid.len() > 0 {
+        if s.master_replid.len() > 0 && s.psync_failover {
+            queue_master(mut s, [bytes_of("PSYNC"), bytes_of(s.master_replid), bytes_of("${s.repl_offset + 1}"), bytes_of("FAILOVER")])
+        } else if s.master_replid.len() > 0 {
             queue_master(mut s, [bytes_of("PSYNC"), bytes_of(s.master_replid), bytes_of("${s.repl_offset + 1}")])
         } else {
             queue_master(mut s, [bytes_of("PSYNC"), bytes_of("?"), bytes_of("-1")])
@@ -373,7 +387,13 @@ priv fn master_lost(mut s: State) {
 
 /// One line from the primary during handshake. False when the link is bad.
 priv fn hs_line(mut s: State, line: str) -> bool {
-    if line.starts_with("-") { return false }
+    if line.starts_with("-") {
+        if s.fo_state == 2 && s.hs_step == hs_psync_step(s) {
+            // The target refused the handover: take the primary role back.
+            abort_failover(mut s)
+        }
+        return false
+    }
     if s.hs_step < hs_psync_step(s) {
         if !line.starts_with("+") { return false }
         s.hs_step += 1
@@ -382,6 +402,9 @@ priv fn hs_line(mut s: State, line: str) -> bool {
     }
     // PSYNC reply.
     let words = words_of(line)
+    if s.fo_state == 2 && words.len() >= 1 && (words[0] == "+FULLRESYNC" || words[0] == "+CONTINUE") {
+        clear_failover(mut s)
+    }
     if words.len() >= 3 && words[0] == "+FULLRESYNC" {
         s.master_replid = words[1].clone()
         s.fullresync_offset = std.num.parse_u64(words[2]) ?? 0
@@ -460,7 +483,7 @@ priv fn master_data(mut s: State) needs { lua.Host } {
 
 /// RDB transfer framing: `$<len>\r\n<bytes>` or `$EOF:<marker>\r\n<bytes><marker>`.
 /// Returns false when more bytes are needed (or the link was dropped).
-priv fn rdb_data(mut s: State, i: u64) -> bool {
+priv fn rdb_data(mut s: State, i: u64) -> bool needs { lua.Host } {
     if s.rdb_left < 0 && s.rdb_eof.len() == 0 {
         let buf = s.clients[i].inbox.view_of()
         let eol = std.bytes.find_byte(buf, 0, buf.len(), '\n')
@@ -510,8 +533,9 @@ priv fn rdb_data(mut s: State, i: u64) -> bool {
 
 /// The snapshot arrived whole: replace the dataset with it and go online.
 /// Loading blocks the serving thread, as startup loading does.
-priv fn finish_rdb(mut s: State, body: Vec<u8>) -> bool {
+priv fn finish_rdb(mut s: State, body: Vec<u8>) -> bool needs { lua.Host } {
     for db in 0..s.dbs.len() { flush_db(mut s, db) }
+    flush_libraries(mut s)
     let ok = try {
         let _ = load_snapshot(mut s, body)?
         true
@@ -571,6 +595,7 @@ priv fn stream_data(mut s: State, i: u64) -> bool needs { lua.Host } {
 /// Ten times a second from cron: primary PINGs, replica ACKs, WAIT timeouts,
 /// and a dead master link past repl-timeout.
 priv fn repl_cron(mut s: State) {
+    update_failover(mut s)
     check_waiters(mut s)
     let period = std.num.max(limit_of(s, "repl-ping-replica-period").to_i64(), 1) * 1000
     if replica_count(s) > 0 && s.now - s.last_ping_at >= period {
@@ -613,7 +638,7 @@ priv fn repl_info(s: State) -> str {
             n += 1
         }
     }
-    out.push("master_failover_state:no-failover\r\nmaster_replid:${s.repl_id}\r\nmaster_replid2:${s.repl_id2}\r\nmaster_repl_offset:${s.repl_offset}\r\nsecond_repl_offset:${s.second_offset}\r\nrepl_backlog_active:${if s.backlog.len() > 0 || replica_count(s) > 0 { 1u64 } else { 0u64 }}\r\nrepl_backlog_size:${backlog_size(s)}\r\nrepl_backlog_first_byte_offset:${s.backlog_first}\r\nrepl_backlog_histlen:${s.backlog.len()}\r\n")
+    out.push("master_failover_state:${match s.fo_state { 1 => "waiting-for-sync", 2 => "failover-in-progress", _ => "no-failover" }}\r\nmaster_replid:${s.repl_id}\r\nmaster_replid2:${s.repl_id2}\r\nmaster_repl_offset:${s.repl_offset}\r\nsecond_repl_offset:${s.second_offset}\r\nrepl_backlog_active:${if s.backlog.len() > 0 || replica_count(s) > 0 { 1u64 } else { 0u64 }}\r\nrepl_backlog_size:${backlog_size(s)}\r\nrepl_backlog_first_byte_offset:${s.backlog_first}\r\nrepl_backlog_histlen:${s.backlog.len()}\r\n")
     out
 }
 
@@ -650,4 +675,158 @@ test "backlog trims and offsets" {
     propagate_raw(mut s, b"abcde", true)
     assert s.repl_offset == 15 && s.backlog_first == 5 && s.backlog.len() == 10
     assert s.backlog.view_of().eq(b"56789abcde")
+}
+
+// ---------- coordinated failover ----------
+
+/// Ends a failover, successful or aborted: writes flow again.
+priv fn clear_failover(mut s: State) {
+    s.fo_state = 0
+    s.fo_host = ""
+    s.fo_port = 0
+    s.fo_deadline = 0
+    s.fo_force = false
+    s.psync_failover = false
+    s.pause_until = if s.fo_prev_pause_until > s.now { s.fo_prev_pause_until } else { 0 }
+    s.pause_write = s.fo_prev_pause_write
+    s.fo_prev_pause_until = 0
+    s.fo_prev_pause_write = false
+}
+
+/// Aborts a failover; one already handed over takes the primary role back.
+priv fn abort_failover(mut s: State) {
+    if s.fo_state == 0 { return }
+    let handed_over = s.fo_state == 2
+    clear_failover(mut s)
+    if handed_over { set_replicaof(mut s, "", 0) }
+}
+
+/// The connected replica at `host`:`port`, if there is one. `localhost` and `127.0.0.1` are
+/// the same replica.
+priv fn replica_at(s: State, host: str, port: u64) -> Option<u64> {
+    let want = if host == "localhost" { "127.0.0.1" } else { host }
+    for i in 0..s.clients.len() {
+        let c = s.clients[i]
+        if c.open && c.is_replica && c.repl_listen_port == port {
+            let ip = c.addr.split(":")[0]
+            if ip == want || (want == "127.0.0.1" && ip == "localhost") { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Hands over to the replica at `host`:`port`: we become its replica and ask it to promote
+/// itself with `PSYNC ... FAILOVER`, keeping our replid and offset for a partial resync.
+priv fn begin_failover(mut s: State, host: str, port: u64) {
+    s.fo_state = 2
+    s.fo_host = host.clone()
+    s.fo_port = port
+    s.psync_failover = true
+    s.master_replid = s.repl_id.clone()
+    s.master_host = host.clone()
+    s.master_port = port
+    s.config.insert("replicaof", "$host $port")
+    s.repl_state = 4
+    s.repl_retry_at = 0
+    s.repl_want_connect = true
+    s.repl_close_master = true
+}
+
+/// Ten times a second while a failover waits: hand over once the target (or any replica) has
+/// acked the whole stream, or settle the timeout.
+priv fn update_failover(mut s: State) {
+    if s.fo_state != 1 { return }
+    if s.fo_deadline > 0 && s.now >= s.fo_deadline {
+        if s.fo_force {
+            begin_failover(mut s, s.fo_host.clone(), s.fo_port)
+        } else {
+            abort_failover(mut s)
+        }
+        return
+    }
+    if s.fo_host.len() > 0 {
+        match replica_at(s, s.fo_host, s.fo_port) {
+            .Some(i) => {
+                if s.clients[i].repl_ack >= s.repl_offset {
+                    begin_failover(mut s, s.fo_host.clone(), s.fo_port)
+                }
+            },
+            .None => {},
+        }
+        return
+    }
+    for c in s.clients {
+        if c.open && c.is_replica && c.repl_ack >= s.repl_offset && c.repl_listen_port > 0 {
+            begin_failover(mut s, c.addr.split(":")[0].clone(), c.repl_listen_port)
+            return
+        }
+    }
+}
+
+/// `FAILOVER [TO host port [FORCE]] [ABORT] [TIMEOUT milliseconds]`.
+priv fn cmd_failover(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.len() == 2 && a.is(1, "abort") {
+        if s.fo_state == 0 { return .Err(.Msg("ERR No failover in progress.")) }
+        abort_failover(mut s)
+        r.ok()
+        return .Ok(())
+    }
+    let timeout: i64 = 0
+    let force = false
+    let host = ""
+    let port: i64 = 0
+    let i: u64 = 1
+    while i < a.len() {
+        if a.is(i, "timeout") && i + 1 < a.len() && timeout == 0 {
+            let .Some(ms) = parse_int(a.at(i + 1)) else {
+                return .Err(.Msg("ERR value is not an integer or out of range"))
+            }
+            if ms <= 0 { return .Err(.Msg("ERR FAILOVER timeout must be greater than 0")) }
+            timeout = ms
+            i += 2
+        } else if a.is(i, "to") && i + 2 < a.len() && host.len() == 0 {
+            let .Some(p) = parse_int(a.at(i + 2)) else {
+                return .Err(.Msg("ERR value is not an integer or out of range"))
+            }
+            host = lossy(a.at(i + 1))
+            port = p
+            i += 3
+        } else if a.is(i, "force") && !force {
+            force = true
+            i += 1
+        } else {
+            return .Err(.Syntax)
+        }
+    }
+    if s.fo_state > 0 { return .Err(.Msg("ERR FAILOVER already in progress.")) }
+    if s.master_host.len() > 0 {
+        return .Err(.Msg("ERR FAILOVER is not valid when server is a replica."))
+    }
+    if replica_count(s) == 0 {
+        return .Err(.Msg("ERR FAILOVER requires connected replicas."))
+    }
+    if force && (timeout == 0 || host.len() == 0) {
+        return .Err(.Msg("ERR FAILOVER with force option requires both a timeout and target HOST and IP."))
+    }
+    if host.len() > 0 && replica_at(s, host, port.to_u64()) is .None {
+        return .Err(.Msg("ERR FAILOVER target HOST and PORT is not a replica."))
+    }
+    s.fo_state = 1
+    s.fo_host = host.clone()
+    s.fo_port = port.to_u64()
+    s.fo_force = force
+    s.fo_deadline = if timeout > 0 { s.now + timeout } else { 0 }
+    s.fo_prev_pause_until = if s.pause_until > s.now { s.pause_until } else { 0 }
+    s.fo_prev_pause_write = s.pause_write
+    s.pause_until = s.now + 86400000
+    s.pause_write = true
+    // Ask where every replica is, so a caught-up one is seen at once.
+    for j in 0..s.clients.len() {
+        if s.clients[j].open && s.clients[j].is_replica {
+            s.clients[j].outbox.push_str("*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n")
+            s.flush.push(j)
+        }
+    }
+    r.ok()
+    .Ok(())
 }

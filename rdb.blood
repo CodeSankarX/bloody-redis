@@ -197,6 +197,10 @@ priv fn snapshot(s: State) -> std.bytes.Bytes {
         put_str(mut b, aux.0)
         put_str(mut b, aux.1)
     }
+    for lib in s.libraries {
+        b.push_byte(245)
+        put_str(mut b, lib.code)
+    }
     for i in 0..s.dbs.len() {
         let n = s.dbs[i].map.len()
         if n == 0 { continue }
@@ -510,7 +514,7 @@ priv fn take_stream(mut c: Cursor, v2: bool) -> Stream fails { Corrupt } {
 }
 
 /// Adds everything in snapshot `d` to the databases, leaving out keys that have expired.
-priv fn load_snapshot(mut s: State, d: [u8]) -> u64 fails { Corrupt } {
+priv fn load_snapshot(mut s: State, d: [u8]) -> u64 needs { lua.Host } fails { Corrupt } {
     let c = Cursor { b: d }
     if d.len() < 10 || !d[0..5].eq(b"REDIS") { fail Corrupt { why: "it isn't a Redis snapshot" } }
     let version = parse_u64(d[5..9]) ?? 0
@@ -545,7 +549,26 @@ priv fn load_snapshot(mut s: State, d: [u8]) -> u64 fails { Corrupt } {
             },
             249 => { let _ = take_byte(mut c)? },
             248 => { let _ = take_len(mut c)? },
-            245 => { let _ = take_str(mut c)? },
+            245 => {
+                let code = take_str(mut c)?
+                match load_library(mut s, code, true) {
+                    .Ok(_) => {},
+                    .Err(why) => fail Corrupt { why: "it has a function library that won't load: $why" },
+                }
+            },
+            246 => {
+                let name = take_str(mut c)?
+                let engine = take_str(mut c)?
+                let has_desc = take_len(mut c)?
+                if has_desc > 0 { let _ = take_str(mut c)? }
+                let blob = take_str(mut c)?
+                let code = bytes_of("#!${lossy(engine)} name=${lossy(name)}\n")
+                code.push_bytes(blob)
+                match load_library(mut s, code, true) {
+                    .Ok(_) => {},
+                    .Err(why) => fail Corrupt { why: "it has a function library that won't load: $why" },
+                }
+            },
             kind => {
                 let k = take_str(mut c)?
                 let e = take_value(mut s, mut c, kind)?
@@ -661,7 +684,7 @@ test "snapshot round trip" {
     let b = snapshot(s)
     let t = State.new(std.crypto.SipKey.from_bytes([7; 16]), 3)
     t.now = 1000
-    assert load_snapshot(mut t, b.view_of())? == b.len()
+    assert provide { lua.Host.Null } { load_snapshot(mut t, b.view_of())? } == b.len()
     // The same data gives the same bytes.
     assert snapshot(t).view_of().eq(b.view_of())
 }
