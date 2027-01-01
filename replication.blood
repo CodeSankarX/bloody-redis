@@ -49,19 +49,23 @@ priv fn feed_backlog(mut s: State, bytes: [u8], end: u64) {
     }
 }
 
-/// Sends stream bytes to every connected replica. A replica whose outbox
-/// grows past 256 MB is cut off, as Redis's default output-buffer limit does.
+/// Sends stream bytes to every connected replica. A replica whose
+/// buffered stream grows past its output-buffer limit is cut off
+/// (Redis's default replica limit is 256mb hard / 64mb soft 60s); it
+/// reconnects and partial-resyncs from the backlog.
 priv fn feed_replicas(mut s: State, bytes: [u8]) {
     for i in 0..s.clients.len() {
-        if s.clients[i].open && s.clients[i].is_replica {
+        if !s.clients[i].open || s.clients[i].drop { continue }
+        if s.clients[i].is_replica {
             s.clients[i].outbox.push_bytes(bytes)
-            if s.clients[i].outbox.len() > 268435456 { s.clients[i].closing = true }
+            let _ = ob_check(mut s, i)
             s.flush.push(i)
-        } else if s.clients[i].open && s.clients[i].sync_pending {
+        } else if s.clients[i].sync_pending {
             // Its snapshot is being written by a child; these bytes
-            // follow the snapshot when it lands.
+            // follow the snapshot when it lands. The snapshot itself is
+            // exempt from the limit (as in Redis); held stream bytes are not.
             s.clients[i].sync_buf.push_bytes(bytes)
-            if s.clients[i].sync_buf.len() > 268435456 { s.clients[i].closing = true }
+            let _ = ob_check(mut s, i)
         }
     }
 }
@@ -213,9 +217,12 @@ priv fn full_sync(mut s: State, mut r: Reply) {
         return
     }
     let snap = snapshot(s)
+    let before = r.buf.len()
     r.buf.push_str("+FULLRESYNC ${s.repl_id} ${s.repl_offset}\r\n")
     r.buf.push_str("$$${snap.len()}\r\n")
     r.buf.push_bytes(snap.view_of())
+    // The snapshot does not count against the replica output limit.
+    s.clients[s.cid].ob_exempt += r.buf.len() - before
     mark_replica(mut s, s.repl_offset)
     s.sync_full += 1
     s.repl_db = -1
@@ -273,8 +280,10 @@ priv fn cmd_sync(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
         return .Ok(())
     }
     let snap = snapshot(s)
+    let before = r.buf.len()
     r.buf.push_str("$$${snap.len()}\r\n")
     r.buf.push_bytes(snap.view_of())
+    s.clients[s.cid].ob_exempt += r.buf.len() - before
     mark_replica(mut s, s.repl_offset)
     s.sync_full += 1
     if backlog_len(s) == 0 { s.backlog_first = s.repl_offset }

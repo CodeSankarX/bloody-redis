@@ -551,11 +551,16 @@ priv fn sync_done(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
         return
     }
     let i = c.to_u64()
+    let before = s.clients[i].outbox.len()
     if !s.sync_old { s.clients[i].outbox.push_str("+FULLRESYNC ${s.repl_id} ${s.sync_offset}\r\n") }
     s.clients[i].outbox.push_str("$$${bytes.len()}\r\n")
     s.clients[i].outbox.push_bytes(bytes)
+    // The snapshot does not count against the replica output limit;
+    // the stream bytes held behind it do.
+    s.clients[i].ob_exempt += s.clients[i].outbox.len() - before
     s.clients[i].outbox.push_bytes(s.clients[i].sync_buf.view_of())
-    s.clients[i].sync_buf.clear()
+    // Don't retain the held stream buffer's capacity.
+    s.clients[i].sync_buf = std.bytes.Bytes.new()
     s.clients[i].sync_pending = false
     s.clients[i].is_replica = true
     s.clients[i].repl_ack = s.repl_offset
@@ -796,6 +801,26 @@ priv fn cron(mut s: State, io: Sockets, mut d: Disk) needs { std.sys.Fs, std.sys
     // maxmemory even when no writes are arriving to trigger it.
     if s.maxmemory > 0 && s.data_bytes_ok && s.data_bytes > s.maxmemory {
         let _ = evict_pass(mut s)
+    }
+    // Output-buffer limits: the soft timer and any hard excess that
+    // queued outside a checked path; also INFO's recent buffer maxima
+    // (reset to the current maxima every ten seconds, as Redis decays).
+    let max_in: u64 = 0
+    let max_out: u64 = 0
+    for i in 0..s.clients.len() {
+        if !s.clients[i].open { continue }
+        let _ = ob_check(mut s, i)
+        if s.clients[i].inbox.len() > max_in { max_in = s.clients[i].inbox.len() }
+        let out = client_out_bytes(s.clients[i])
+        if out > max_out { max_out = out }
+    }
+    if s.now - s.recent_at >= 10000 {
+        s.recent_at = s.now
+        s.recent_max_in = max_in
+        s.recent_max_out = max_out
+    } else {
+        if max_in > s.recent_max_in { s.recent_max_in = max_in }
+        if max_out > s.recent_max_out { s.recent_max_out = max_out }
     }
     s.pid = std.os.current_pid().to_u64()
     s.rss = std.perf.rss_bytes() ?? 0
