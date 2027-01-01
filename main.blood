@@ -4,6 +4,15 @@ priv const LISTENER: u64 = 0
 priv const UNIX_LISTENER: u64 = 4294967294
 priv const SIGNALS: u64 = 4294967295
 priv const MASTER: u64 = 4294967293
+priv const TLS_LISTENER: u64 = 4294967292
+/// Poll tokens for Sentinel outbound links: command links from here,
+/// pub/sub links from SENT_PC, each plus the link index.
+priv const SENT_CC: u64 = 2000000
+priv const SENT_PC: u64 = 3000000
+/// Poll tokens for cluster bus links, plus the link index; the bus
+/// listener has its own token.
+priv const CL_BUS: u64 = 4000000
+priv const BUS_LISTENER: u64 = 4294967291
 priv const CRON_MS: i64 = 100
 priv const READ_SIZE: u64 = 16384
 priv const SUB_BACKLOG: u64 = 33554432
@@ -11,41 +20,122 @@ priv const SUB_BACKLOG: u64 = 33554432
 /// The sockets of [[State]]'s clients, by the same index, and the queue that watches them.
 pub linear struct Sockets {
     listener: Option<std.os.Fd>
+    tls_listener: Option<std.os.Fd>
     unix: Option<std.os.Fd>
     /// Outbound replication link to our primary, when we are a replica.
     master: Option<std.os.Fd>
     unix_path: str
     fds: Vec<Option<std.os.Fd>>
+    /// TLS state by client slot, parallel to `fds` (see tls.blood).
+    ssls: Vec<Option<Ssl>>
+    /// Contexts new connections are made from; swapped on CONFIG SET.
+    tls_ctx: Option<SslCtx>
+    tls_client_ctx: Option<SslCtx>
+    /// The master link's SSL object and handshake state, when TLS.
+    master_ssl: Option<Ssl>
+    master_tls: bool
+    master_tls_hs: bool
+    master_want: u8
+    master_poll_want: u8
+    master_hs_deadline: i64
+    /// Sentinel outbound link sockets/SSL by link index (sentinel.blood).
+    sent_fds: Vec<Option<std.os.Fd>>
+    sent_ssls: Vec<Option<Ssl>>
+    /// Cluster bus listener and link sockets/SSL by link index.
+    bus_listener: Option<std.os.Fd>
+    bus_fds: Vec<Option<std.os.Fd>>
+    bus_ssls: Vec<Option<Ssl>>
     poll: std.sys.Poller
     free: Vec<u64>
     /// Slots closed during this round; reused only after it, so a stale event finds nobody.
     closed: Vec<u64>
 }
 
-/// Accepts every waiting connection.
-priv fn accept_all(mut s: State, mut io: Sockets, unix: bool) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+/// Registers the poll interest client `i` currently needs: readable
+/// normally, writable while its outbox is stuck, and whichever
+/// direction an SSL operation or handshake is waiting on. This is what
+/// keeps a TLS write that wants a read (or the reverse) from wedging.
+priv fn interest(mut s: State, mut io: Sockets, i: u64) needs { std.sys.Poll } {
+    if !s.clients[i].open { return }
+    let .Some(fd) = io.fds[i] else { return }
+    let bits: u8 = if s.clients[i].tls_hs {
+        if s.clients[i].tls_want == 2 { 2 } else { 1 }
+    } else {
+        let b: u8 = 0
+        if !s.clients[i].stuck || s.clients[i].tls_want == 1 { b |= 1 }
+        if s.clients[i].stuck || s.clients[i].tls_want == 2 { b |= 2 }
+        b
+    }
+    if bits == s.clients[i].poll_want || bits == 0 { return }
+    s.clients[i].poll_want = bits
+    let want = std.sys.Interest.empty()
+    if bits & 1 != 0 { want = want.with(.Readable) }
+    if bits & 2 != 0 { want = want.with(.Writable) }
+    std.sys.Poll.modify(mut io.poll, fd.borrow().raw_fd(), std.sys.Token { raw: i + 1 }, want) ?? ()
+}
+
+/// The same for the master link: always readable, writable while an
+/// SSL operation waits to write.
+priv fn master_interest(mut io: Sockets) needs { std.sys.Poll } {
+    let .Some(fd) = io.master else { return }
+    let bits: u8 = if io.master_want == 2 { 3 } else { 1 }
+    if bits == io.master_poll_want { return }
+    io.master_poll_want = bits
+    let want = std.sys.Interest.of(.Readable)
+    if bits & 2 != 0 { want = want.with(.Writable) }
+    std.sys.Poll.modify(mut io.poll, fd.borrow().raw_fd(), std.sys.Token { raw: MASTER }, want) ?? ()
+}
+
+/// Accepts every waiting connection. `kind`: 0 plain, 1 unix, 2 TLS.
+/// A TLS connection starts its handshake here but does not wait for it:
+/// it completes (or fails, or times out) through the poll loop, so a
+/// slow or garbage peer never stalls the others.
+priv fn accept_all(mut s: State, mut io: Sockets, kind: u64) needs { std.sys.Poll, std.sys.Net, std.os.Libc, SslSys } {
     loop {
-        let next: Option<std.os.Fd> = if unix {
-            match io.unix {
+        let next: Option<std.os.Fd> = match kind {
+            1 => match io.unix {
                 .Some(fd) => try { .Some(std.sys.Net.accept_nonblocking(fd)?) } catch { std.sys.IoError { .. } => .None },
                 .None => return,
-            }
-        } else {
-            match io.listener {
+            },
+            2 => match io.tls_listener {
                 .Some(fd) => try { .Some(std.sys.Net.accept_nonblocking(fd)?) } catch { std.sys.IoError { .. } => .None },
                 .None => return,
-            }
+            },
+            _ => match io.listener {
+                .Some(fd) => try { .Some(std.sys.Net.accept_nonblocking(fd)?) } catch { std.sys.IoError { .. } => .None },
+                .None => return,
+            },
         }
         match move next {
             .None => return,
             .Some(fd) => {
                 if s.clients.len() - io.free.len() >= limit_of(s, "maxclients") {
                     s.stat_rejected += 1
-                    std.sys.Net.send(fd, "-ERR max number of clients reached\r\n") ?? ()
+                    if kind != 2 { std.sys.Net.send(fd, "-ERR max number of clients reached\r\n") ?? () }
                     std.sys.Net.close_quiet(move fd)
                     continue
                 }
-                let c = Client { id: s.next_id, open: true, created: s.now, last_at: s.now, addr: if unix { "${io.unix_path}:0" } else { peer(fd) }, authed: !s.need_pass }
+                let ssl: Option<Ssl> = .None
+                if kind == 2 {
+                    let .Some(ctx) = io.tls_ctx else {
+                        std.sys.Net.close_quiet(move fd)
+                        continue
+                    }
+                    ssl = tls_accept_ssl(ctx, fd.borrow().raw_fd(), setting(s, "tls-auth-clients"))
+                    if ssl is .None {
+                        std.sys.Net.close_quiet(move fd)
+                        continue
+                    }
+                }
+                let c = Client {
+                    id: s.next_id, open: true, created: s.now, last_at: s.now,
+                    addr: if kind == 1 { "${io.unix_path}:0" } else { peer(fd) },
+                    authed: !s.need_pass,
+                    tls: kind == 2, tls_hs: kind == 2,
+                    hs_deadline: if kind == 2 { s.now + TLS_HS_TIMEOUT_MS } else { 0 },
+                    lport: if kind == 2 { s.tls_listen_port } else { s.port },
+                    poll_want: 1,
+                }
                 s.next_id += 1
                 s.stat_connections += 1
                 let slot = match io.free.try_pop() {
@@ -53,6 +143,7 @@ priv fn accept_all(mut s: State, mut io: Sockets, unix: bool) needs { std.sys.Po
                     .None => {
                         s.clients.push(Client {})
                         io.fds.push_linear(.None)
+                        io.ssls.push(.None)
                         s.clients.len() - 1
                     },
                 }
@@ -60,6 +151,8 @@ priv fn accept_all(mut s: State, mut io: Sockets, unix: bool) needs { std.sys.Po
                 std.sys.Poll.register(mut io.poll, fd.borrow().raw_fd(), std.sys.Token { raw: slot + 1 }, std.sys.Interest.of(.Readable)) ?? ()
                 let was = std.mem.replace(mut io.fds[slot], .Some(move fd))
                 close_slot(move was)
+                let old_ssl = std.mem.replace(mut io.ssls[slot], ssl)
+                tls_free_ssl(old_ssl, false)
             },
         }
     }
@@ -91,19 +184,66 @@ priv fn close_slot(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
     }
 }
 
-priv fn hang_up(mut s: State, mut io: Sockets, i: u64) needs { std.sys.Poll, std.sys.Net } {
+priv fn hang_up(mut s: State, mut io: Sockets, i: u64) needs { std.sys.Poll, std.sys.Net, SslSys } {
     if !s.clients[i].open { return }
     forget_client(mut s, i)
     let fd = std.mem.replace(mut io.fds[i], .None)
     if fd is .Some(f) { std.sys.Poll.deregister(mut io.poll, f.borrow().raw_fd()) ?? () }
+    // close_notify, best effort, before the socket goes away. A
+    // connection whose handshake never finished just gets dropped.
+    let ssl = std.mem.replace(mut io.ssls[i], .None)
+    tls_free_ssl(ssl, s.clients[i].tls && !s.clients[i].tls_hs)
     close_slot(move fd)
     s.clients[i] = Client {}
     io.closed.push(i)
 }
 
-/// Reads what client `i` sent and runs it. Whether the connection is still good.
-priv fn receive(mut s: State, io: Sockets, i: u64) -> bool needs { std.sys.Net } {
+/// Reads what client `i` sent. Whether the connection is still good.
+/// For TLS this first drives an unfinished handshake, then decrypts
+/// whatever OpenSSL has (looping while it holds more, bounded per round
+/// so one fast client cannot starve the rest; the serve loop revisits
+/// slots with decrypted bytes still pending).
+priv fn receive(mut s: State, mut io: Sockets, i: u64) -> bool needs { std.sys.Poll, std.sys.Net, SslSys } {
     let .Some(fd) = io.fds[i] else { return true }
+    if s.clients[i].tls {
+        let .Some(ssl) = io.ssls[i] else { return false }
+        if s.clients[i].tls_hs {
+            let want: u8 = 1
+            let step = tls_handshake(ssl, true, mut want)
+            s.clients[i].tls_want = want
+            if step < 0 { return false }
+            if step == 0 {
+                interest(mut s, mut io, i)
+                return true
+            }
+            s.clients[i].tls_hs = false
+            s.clients[i].hs_deadline = 0
+            s.clients[i].tls_want = 0
+            interest(mut s, mut io, i)
+        }
+        let buf: Vec<u8> = Vec.filled(READ_SIZE, 0)
+        let total: u64 = 0
+        loop {
+            SslSys.err_clear()
+            let ret = SslSys.read(ssl, mut buf, READ_SIZE.to_i32())
+            if ret > 0 {
+                s.clients[i].inbox.push_bytes(buf[0..ret.to_u64()])
+                total += ret.to_u64()
+                s.clients[i].tls_want = 0
+                if s.clients[i].inbox.len() > limit_of(s, "client-query-buffer-limit") { return false }
+                if total >= READ_SIZE * 256 { break }
+                if SslSys.pending(ssl) <= 0 && ret.to_u64() < READ_SIZE { break }
+                continue
+            }
+            match SslSys.get_error(ssl, ret) {
+                SSL_WANT_READ => { s.clients[i].tls_want = 0; break },
+                SSL_WANT_WRITE => { s.clients[i].tls_want = 2; break },
+                _ => return false,
+            }
+        }
+        interest(mut s, mut io, i)
+        return true
+    }
     // A big value still arriving is read in big pieces.
     let size = if s.clients[i].want > 0 { READ_SIZE * 16 } else { READ_SIZE }
     let n = try { std.sys.Net.recv_upto(fd, mut s.clients[i].inbox, size)? } catch {
@@ -114,32 +254,52 @@ priv fn receive(mut s: State, io: Sockets, i: u64) -> bool needs { std.sys.Net }
 }
 
 /// Writes client `i`'s pending output. Whether the connection is still good.
-priv fn send(mut s: State, mut io: Sockets, i: u64) -> bool needs { std.sys.Poll, std.sys.Net } {
+priv fn send(mut s: State, mut io: Sockets, i: u64) -> bool needs { std.sys.Poll, std.sys.Net, SslSys } {
     let .Some(fd) = io.fds[i] else { return true }
-    let raw = fd.borrow().raw_fd()
     let total = s.clients[i].outbox.len()
     let at: u64 = 0
     let good = true
-    while at < total {
-        let n: u64 = try { std.sys.Net.send_from(fd, s.clients[i].outbox, at)? } catch {
-            std.sys.IoError { kind, .. } => {
-                good = again(kind)
-                0
-            },
+    if s.clients[i].tls {
+        // Nothing goes out before the handshake finishes; the outbox
+        // (a replica's sync stream, say) waits in place.
+        if s.clients[i].tls_hs { return true }
+        let .Some(ssl) = io.ssls[i] else { return false }
+        while at < total {
+            let chunk = std.num.min(total - at, READ_SIZE)
+            SslSys.err_clear()
+            let ret = SslSys.write(ssl, s.clients[i].outbox.view_of()[at..at + chunk], chunk.to_i32())
+            if ret > 0 {
+                at += ret.to_u64()
+                continue
+            }
+            match SslSys.get_error(ssl, ret) {
+                // A write that must read first (renegotiation, key
+                // update): stay readable so the retry is driven.
+                SSL_WANT_READ => s.clients[i].tls_want = 1,
+                SSL_WANT_WRITE => s.clients[i].tls_want = 0,
+                _ => good = false,
+            }
+            break
         }
-        if n == 0 { break }
-        at += n
+        if at == total { s.clients[i].tls_want = 0 }
+    } else {
+        while at < total {
+            let n: u64 = try { std.sys.Net.send_from(fd, s.clients[i].outbox, at)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    good = again(kind)
+                    0
+                },
+            }
+            if n == 0 { break }
+            at += n
+        }
     }
     if at == total { s.clients[i].outbox.clear() } else { s.clients[i].outbox.consume(at) }
-    let stuck = at < total
-    if stuck != s.clients[i].stuck {
-        s.clients[i].stuck = stuck
-        let want = if stuck { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-        std.sys.Poll.modify(mut io.poll, raw, std.sys.Token { raw: i + 1 }, want) ?? ()
-    }
+    s.clients[i].stuck = at < total
+    interest(mut s, mut io, i)
     // A subscriber too slow for its messages is cut off at Redis's default limit.
     if subscribed(s.clients[i]) > 0 && s.clients[i].outbox.len() > SUB_BACKLOG { return false }
-    good && !(s.clients[i].closing && !stuck)
+    good && !(s.clients[i].closing && at == total)
 }
 
 priv fn tick(mut s: State) needs { std.sys.Clock } {
@@ -149,56 +309,111 @@ priv fn tick(mut s: State) needs { std.sys.Clock } {
 }
 
 /// Serves until told to stop.
-priv fn serve(mut s: State, mut io: Sockets, mut d: Disk, signals: std.sys.SignalWatcher) needs { lua.Host, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { std.sys.IoError } {
+priv fn serve(mut s: State, mut io: Sockets, mut d: Disk, signals: std.sys.SignalWatcher) needs { lua.Host, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, ForkSys, SslSys, std.sys.Process } fails { std.sys.IoError } {
     // CLIENT PAUSE expiry is handled by cron/next_deadline.
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let next_cron = s.now + CRON_MS
     loop {
         master_housekeep(mut s, mut io)
+        sentinel_housekeep(mut s, mut io)
+        cluster_housekeep(mut s, mut io)
+        // Handshakes that never finished are dropped, freeing the slot.
+        for i in 0..s.clients.len() {
+            if s.clients[i].open && s.clients[i].tls_hs && s.clients[i].hs_deadline > 0 && s.now >= s.clients[i].hs_deadline {
+                hang_up(mut s, mut io, i)
+            }
+        }
+        if io.master_tls_hs && io.master_hs_deadline > 0 && s.now >= io.master_hs_deadline {
+            master_lost(mut s)
+            master_housekeep(mut s, mut io)
+        }
+        // Decrypted bytes OpenSSL is holding do not make the fd
+        // readable; revisit those slots before waiting.
+        let spun = false
+        for i in 0..s.clients.len() {
+            if s.clients[i].open && s.clients[i].tls && !s.clients[i].tls_hs && io.ssls[i] is .Some(ssl) && SslSys.pending(ssl) > 0 {
+                spun = true
+                if !receive(mut s, mut io, i) {
+                    hang_up(mut s, mut io, i)
+                    continue
+                }
+                loop {
+                    process(mut s, i)
+                    if s.ask is .Nothing { break }
+                    if !perform(mut s, mut io, mut d) { return }
+                }
+                s.flush.push(i)
+            }
+        }
+        if io.master_tls && !io.master_tls_hs && io.master_ssl is .Some(mssl) && SslSys.pending(mssl) > 0 {
+            spun = true
+            master_readable(mut s, mut io)
+        }
         let until = match next_deadline(s) {
             .Some(t) => std.num.min(t, next_cron),
             .None => next_cron,
         }
-        let wait = std.num.max(until - s.now, 0).to_u64() * 1000000
+        let wait = if spun || s.flush.len() > 0 { 0 } else { std.num.max(until - s.now, 0).to_u64() * 1000000 }
         let _ = std.sys.Poll.wait(mut io.poll, mut ready, .Some(wait))?
         tick(mut s)
         let lost: Vec<u64> = []
         for e in ready {
             if e.token.raw == LISTENER {
-                accept_all(mut s, mut io, false)
+                accept_all(mut s, mut io, 0)
+                continue
+            }
+            if e.token.raw == TLS_LISTENER {
+                accept_all(mut s, mut io, 2)
                 continue
             }
             if e.token.raw == UNIX_LISTENER {
-                accept_all(mut s, mut io, true)
+                accept_all(mut s, mut io, 1)
                 continue
             }
             if e.token.raw == MASTER {
                 master_readable(mut s, mut io)
                 continue
             }
+            if e.token.raw == BUS_LISTENER {
+                bus_accept_all(mut s, mut io)
+                continue
+            }
+            if e.token.raw >= CL_BUS && e.token.raw < CL_BUS + 1000000 {
+                bus_readable(mut s, mut io, e.token.raw - CL_BUS)
+                continue
+            }
+            if e.token.raw >= SENT_CC && e.token.raw < SENT_PC + 1000000 {
+                let li = if e.token.raw >= SENT_PC { e.token.raw - SENT_PC } else { e.token.raw - SENT_CC }
+                sent_readable(mut s, mut io, li)
+                continue
+            }
             if e.token.raw == SIGNALS {
                 if std.sys.Signals.try_recv(signals)? is .Some(_) { s.ask = .Shutdown { save: setting(s, "save").len() > 0 } }
-                if !perform(mut s, mut d) { return }
+                if !perform(mut s, mut io, mut d) { return }
                 continue
             }
             let i = e.token.raw - 1
-            if !s.clients[i].open { continue }
-            if e.readable || !e.writable {
-                if !receive(mut s, io, i) { lost.push(i) }
-                loop {
-                    process(mut s, i)
-                    if s.ask is .Nothing { break }
-                    if !perform(mut s, mut d) { return }
+            if i >= s.clients.len() || !s.clients[i].open { continue }
+            // A writable event also drives a handshake or an SSL read
+            // that was waiting to write.
+            if e.readable || (s.clients[i].tls && (s.clients[i].tls_hs || s.clients[i].tls_want == 2)) {
+                if !receive(mut s, mut io, i) { lost.push(i) }
+                if !s.clients[i].tls_hs {
+                    loop {
+                        process(mut s, i)
+                        if s.ask is .Nothing { break }
+                        if !perform(mut s, mut io, mut d) { return }
+                    }
                 }
             }
             s.flush.push(i)
         }
         if s.now >= next_cron {
             next_cron = s.now + CRON_MS
-            cron(mut s, mut d)
+            cron(mut s, io, mut d)
         }
         expire_blocked(mut s)
-        if s.save_soon || s.rewrite_soon { later(mut s, mut d) }
+        if s.save_soon || s.rewrite_soon { later(mut s, io, mut d) }
         // Changes reach the log before their replies reach anyone.
         if !flush_log(mut s, mut d) { return }
         while s.flush.len() > 0 {
@@ -206,7 +421,7 @@ priv fn serve(mut s: State, mut io: Sockets, mut d: Disk, signals: std.sys.Signa
             for i in waiting {
                 if !s.clients[i].open { continue }
                 // A client served while blocked may have sent more commands meanwhile.
-                if s.clients[i].inbox.len() > s.clients[i].pos && s.clients[i].want == 0 && s.clients[i].blocked is .None && !s.clients[i].closing {
+                if !s.clients[i].tls_hs && s.clients[i].inbox.len() > s.clients[i].pos && s.clients[i].want == 0 && s.clients[i].blocked is .None && !s.clients[i].closing {
                     process(mut s, i)
                     if !flush_log(mut s, mut d) { return }
                 }
@@ -229,12 +444,12 @@ priv fn octal(v: str) -> u32 {
     if n == 0 { 448 } else { n }
 }
 
-priv fn tcp_listener(port: u64, mut poll: std.sys.Poller) -> std.os.Fd needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+priv fn tcp_listener(port: u64, token: u64, mut poll: std.sys.Poller) -> std.os.Fd needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port.to_u16())
     let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 511 })?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
-    std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
     move fd
 }
 
@@ -246,35 +461,123 @@ priv fn unix_listener(path: str, perm: str, mut poll: std.sys.Poller) -> std.os.
     move fd
 }
 
-priv fn listen(port: u64, unix_path: str, unix_perm: str) -> Sockets needs { std.sys.Poll, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+priv fn listen(port: u64, tls_port: u64, bus_port: u64, unix_path: str, unix_perm: str, move tls_ctx: Option<SslCtx>, move tls_client_ctx: Option<SslCtx>) -> Sockets needs { std.sys.Poll, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     Sockets {
-        listener: if port > 0 { .Some(tcp_listener(port, mut poll)?) } else { .None },
+        listener: if port > 0 { .Some(tcp_listener(port, LISTENER, mut poll)?) } else { .None },
+        tls_listener: if tls_port > 0 { .Some(tcp_listener(tls_port, TLS_LISTENER, mut poll)?) } else { .None },
         unix: if unix_path.len() > 0 { .Some(unix_listener(unix_path, unix_perm, mut poll)?) } else { .None },
         master: .None,
         unix_path: unix_path.clone(),
         fds: Vec.new_linear(),
+        ssls: [],
+        tls_ctx: tls_ctx,
+        tls_client_ctx: tls_client_ctx,
+        master_ssl: .None,
+        master_tls: false,
+        master_tls_hs: false,
+        master_want: 0,
+        master_poll_want: 0,
+        master_hs_deadline: 0,
+        sent_fds: Vec.new_linear(),
+        sent_ssls: [],
+        bus_listener: if bus_port > 0 { .Some(tcp_listener(bus_port, BUS_LISTENER, mut poll)?) } else { .None },
+        bus_fds: Vec.new_linear(),
+        bus_ssls: [],
         poll: move poll,
         free: [],
         closed: [],
     }
 }
 
+/// Rebuilds the TLS contexts and moves the TLS listener after a
+/// CONFIG SET of tls-* settings. On failure nothing has changed: the
+/// old contexts and listener stay in force and the caller reverts the
+/// settings. Live connections keep the context they started with.
+priv fn tls_reconfigure(mut s: State, mut io: Sockets) -> Result<(), str> needs { std.sys.Poll, std.sys.Net, SslSys } {
+    let cfg = tls_cfg(s)
+    let pair: Option<(SslCtx, SslCtx)> = .None
+    if tls_wanted(cfg) {
+        match tls_build(cfg) {
+            .Ok(built) => pair = .Some(built),
+            .Err(why) => return .Err(why),
+        }
+    }
+    // Bind the new listener before swapping anything, so a taken port
+    // leaves the running configuration untouched.
+    let new_listener: Option<std.os.Fd> = if cfg.port != s.tls_listen_port && cfg.port > 0 {
+        try { .Some(tcp_listener(cfg.port, TLS_LISTENER, mut io.poll)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                if pair is .Some(built) {
+                    SslSys.ctx_free(built.0)
+                    SslSys.ctx_free(built.1)
+                }
+                return .Err("unable to listen on tls-port ${cfg.port}: $kind")
+            },
+        }
+    } else { .None }
+    if cfg.port != s.tls_listen_port {
+        let old = std.mem.replace(mut io.tls_listener, move new_listener)
+        if old is .Some(f) { std.sys.Poll.deregister(mut io.poll, f.borrow().raw_fd()) ?? () }
+        close_slot(move old)
+        s.tls_listen_port = cfg.port
+    } else {
+        close_slot(move new_listener)
+    }
+    match pair {
+        .Some(built) => {
+            tls_free_ctx(std.mem.replace(mut io.tls_ctx, .Some(built.0)))
+            tls_free_ctx(std.mem.replace(mut io.tls_client_ctx, .Some(built.1)))
+        },
+        .None => {
+            tls_free_ctx(std.mem.replace(mut io.tls_ctx, .None))
+            tls_free_ctx(std.mem.replace(mut io.tls_client_ctx, .None))
+        },
+    }
+    // A replica link of the wrong kind (plain vs TLS) reconnects.
+    if s.master_host.len() > 0 && io.master is .Some(_) && io.master_tls != cfg.replication {
+        s.repl_close_master = true
+        s.repl_want_connect = true
+        s.repl_retry_at = s.now
+    }
+    .Ok(())
+}
+
 priv fn shut(move io: Sockets) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
-    let Sockets { listener, unix, master, unix_path, fds, poll, .. } = move io
+    // SSL objects/contexts are left to process exit; the sockets close.
+    let Sockets { listener, tls_listener, unix, master, unix_path, fds, sent_fds, bus_listener, bus_fds, poll, .. } = move io
     std.sys.Poll.close(mut poll) ?? ()
     close_slot(move listener)
+    close_slot(move tls_listener)
     close_slot(move unix)
     close_slot(move master)
     if unix_path.len() > 0 { std.sys.Fs.remove(unix_path) ?? () }
+    close_slot(move bus_listener)
     Vec.drain_with(move fds) { move fd => close_slot(move fd) }
+    Vec.drain_with(move sent_fds) { move fd => close_slot(move fd) }
+    Vec.drain_with(move bus_fds) { move fd => close_slot(move fd) }
 }
 
-/// Applies `--name value...` words to the settings.
-priv fn read_flags(mut s: State, args: Vec<str>) -> Result<(), str> {
+/// Applies `--name value...` words to the settings. A bare argument
+/// is a config file (sentinel.conf in sentinel mode), read where it
+/// appears so later flags override it.
+priv fn read_flags(mut s: State, args: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
     let i: u64 = 0
+    let port_set = false
     while i < args.len() {
-        if !args[i].starts_with("--") { return .Err("unexpected argument '${args[i]}'") }
+        if !args[i].starts_with("--") {
+            let path = args[i].clone()
+            i += 1
+            let text = try { std.sys.Fs.read_text(path)? } catch {
+                _ => return .Err("can't open config file '$path'"),
+            }
+            s.sent_config_file = path.clone()
+            match sent_read_config(mut s, text) {
+                .Ok(set) => port_set = port_set || set,
+                .Err(why) => return .Err(why),
+            }
+            continue
+        }
         let name = args[i][2..].clone()
         let words: Vec<str> = []
         i += 1
@@ -282,6 +585,33 @@ priv fn read_flags(mut s: State, args: Vec<str>) -> Result<(), str> {
             words.push(args[i].clone())
             i += 1
         }
+        if name == "loadmodule" {
+            return .Err("--loadmodule: modules are not supported in this release")
+        }
+        if name == "sentinel" {
+            if words.len() > 0 { return .Err("--sentinel: takes no value") }
+            s.sentinel_mode = true
+            continue
+        }
+        if name == "sentinel-monitor" {
+            s.sentinel_mode = true
+            let parts = words_of(std.text.join(words, " "))
+            if parts.len() != 4 { return .Err("--sentinel-monitor: needs \"name host port quorum\"") }
+            let port = std.num.parse_u64(parts[2]) ?? 0
+            let quorum = std.num.parse_u64(parts[3]) ?? 0
+            match sent_add_master(mut s, parts[0].clone(), parts[1].clone(), port, quorum) {
+                .Ok(_) => continue,
+                .Err(why) => return .Err("--sentinel-monitor: $why"),
+            }
+        }
+        if name.starts_with("sentinel-") {
+            s.sentinel_mode = true
+            match sent_flag(mut s, name.clone(), std.text.join(words, " ")) {
+                .Ok(_) => continue,
+                .Err(why) => return .Err("--$name: $why"),
+            }
+        }
+        if name == "port" { port_set = true }
         if name == "user" {
             // --user <username> <rules...>: same rules as ACL SETUSER.
             if words.len() == 0 { return .Err("--user: needs a username and rules") }
@@ -307,13 +637,21 @@ priv fn read_flags(mut s: State, args: Vec<str>) -> Result<(), str> {
             .Err(why) => return .Err("--$name: $why"),
         }
     }
+    if s.sentinel_mode && !port_set { s.config.insert("port", "26379") }
     s.port = std.num.parse_u64(setting(s, "port")) ?? 0
-    if s.port > 65535 || (s.port == 0 && setting(s, "unixsocket").len() == 0) { return .Err("--port: must be between 1 and 65535 (0 only with --unixsocket)") }
+    let tls_port = std.num.parse_u64(setting(s, "tls-port")) ?? 0
+    if tls_port > 65535 { return .Err("--tls-port: must be between 0 and 65535") }
+    if s.port > 65535 || (s.port == 0 && setting(s, "unixsocket").len() == 0 && tls_port == 0) { return .Err("--port: must be between 1 and 65535 (0 only with --unixsocket or --tls-port)") }
+    if s.port > 0 && s.port == tls_port { return .Err("--tls-port: must differ from --port") }
     apply_config(mut s)
     .Ok(())
 }
 
-pub fn main() -> u8 needs { lua.Host, std.sys.Env, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } {
+pub fn main() -> u8 needs { lua.Host, std.sys.Env, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.sys.Process } {
+    provide { ForkSys, SslSys } { main_inner() }
+}
+
+priv fn main_inner() -> u8 needs { lua.Host, ForkSys, SslSys, std.sys.Env, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.sys.Process } {
     try {
         let key = std.crypto.SipKey.random()?
         let seed = std.sys.Random.bytes(28)?
@@ -328,19 +666,56 @@ pub fn main() -> u8 needs { lua.Host, std.sys.Env, std.sys.Random, std.sys.Poll,
             std.sys.Stdio.eprintln("bredis: $why")
             return 1
         }
+        // TLS contexts first: a bad certificate is a startup failure,
+        // as in Redis, before any port is taken or file touched.
+        let cfg = tls_cfg(s)
+        let tls_ctx: Option<SslCtx> = .None
+        let tls_client_ctx: Option<SslCtx> = .None
+        if tls_wanted(cfg) {
+            let built = tls_build(cfg)
+            match move built {
+                .Ok(pair) => {
+                    tls_ctx = .Some(pair.0)
+                    tls_client_ctx = .Some(pair.1)
+                },
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("bredis: failed to configure TLS: $why")
+                    return 1
+                },
+            }
+        }
+        s.tls_listen_port = cfg.port
+        // Cluster identity/config before taking ports, so a broken
+        // nodes.conf is a startup failure like a bad certificate.
+        let cl_err = cl_init(mut s)
+        if cl_err.len() > 0 {
+            std.sys.Stdio.eprintln("bredis: $cl_err")
+            return 1
+        }
+        let bus_port = if s.cl_enabled { cl_bus_port(s) } else { 0 }
+        if s.cl_enabled && (bus_port == 0 || bus_port > 65535) {
+            std.sys.Stdio.eprintln("bredis: cluster bus port $bus_port is out of range")
+            return 1
+        }
         // Take the port first: a second server must not touch the first one's files.
-        let io = listen(s.port, setting(s, "unixsocket"), setting(s, "unixsocketperm"))?
+        let io = listen(s.port, cfg.port, bus_port, setting(s, "unixsocket"), setting(s, "unixsocketperm"), move tls_ctx, move tls_client_ctx)?
         defer shut(move io)
         let d = Disk { log: .None }
         defer close_log(move d)
-        if !open_data(mut s, mut d) { return 1 }
-        repl_config_sync(mut s)
+        if s.sentinel_mode {
+            // A Sentinel holds no dataset and loads no RDB/AOF.
+            s.config.insert("save", "")
+            s.config.insert("appendonly", "no")
+        } else {
+            if !open_data(mut s, mut d) { return 1 }
+            if !s.cl_enabled { repl_config_sync(mut s) }
+        }
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer std.sys.Signals.close(move signals) ?? ()
         if std.sys.Signals.poll_fd(signals) is .Some(fd) {
             std.sys.Poll.register(mut io.poll, fd.raw_fd(), std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
         }
-        std.sys.Stdio.eprintln("bredis $VERSION ready on 127.0.0.1:${s.port}${if setting(s, "unixsocket").len() > 0 { " and unix:${setting(s, "unixsocket")}" } else { "" }}")
+        std.sys.Stdio.eprintln("bredis $VERSION ready on 127.0.0.1:${s.port}${if cfg.port > 0 { " and tls:127.0.0.1:${cfg.port}" } else { "" }}${if setting(s, "unixsocket").len() > 0 { " and unix:${setting(s, "unixsocket")}" } else { "" }}")
         serve(mut s, mut io, mut d, signals)?
         0
     } catch {
@@ -356,9 +731,15 @@ pub fn main() -> u8 needs { lua.Host, std.sys.Env, std.sys.Random, std.sys.Poll,
 }
 
 /// Closes the master link and frees its hidden client slot for reuse.
-priv fn master_close(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net } {
+priv fn master_close(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, SslSys } {
     let fd = std.mem.replace(mut io.master, .None)
     if fd is .Some(f) { std.sys.Poll.deregister(mut io.poll, f.borrow().raw_fd()) ?? () }
+    tls_free_ssl(std.mem.replace(mut io.master_ssl, .None), io.master_tls && !io.master_tls_hs)
+    io.master_tls = false
+    io.master_tls_hs = false
+    io.master_want = 0
+    io.master_poll_want = 0
+    io.master_hs_deadline = 0
     close_slot(move fd)
     if s.master_slot >= 0 {
         let i = s.master_slot.to_u64()
@@ -375,7 +756,7 @@ priv fn master_close(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sy
 /// Dials the primary and starts the handshake. Connect is blocking with a
 /// five-second timeout (localhost in practice); a failure retries in cron
 /// time via `repl_retry_at`.
-priv fn master_dial(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+priv fn master_dial(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, std.os.Libc, SslSys } {
     let .Some(bits) = ipv4_bits(s.master_host) else {
         s.repl_retry_at = s.now + 5000
         return
@@ -390,9 +771,37 @@ priv fn master_dial(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys
         },
     }
     std.sys.Net.set_nonblocking(fd, true) ?? ()
+    // tls-replication: wrap the link before any handshake bytes. The
+    // TLS handshake itself runs through the poll loop (master_readable);
+    // the replication handshake starts once it finishes.
+    let use_tls = setting(s, "tls-replication") == "yes"
+    let ssl: Option<Ssl> = .None
+    if use_tls {
+        let .Some(ctx) = io.tls_client_ctx else {
+            std.sys.Net.close_quiet(move fd)
+            s.repl_state = 4
+            s.repl_retry_at = s.now + 5000
+            if s.master_link_down_since == 0 { s.master_link_down_since = s.now }
+            return
+        }
+        ssl = tls_connect_ssl(ctx, fd.borrow().raw_fd(), s.master_host)
+        if ssl is .None {
+            std.sys.Net.close_quiet(move fd)
+            s.repl_state = 4
+            s.repl_retry_at = s.now + 1000
+            if s.master_link_down_since == 0 { s.master_link_down_since = s.now }
+            return
+        }
+    }
     std.sys.Poll.register(mut io.poll, fd.borrow().raw_fd(), std.sys.Token { raw: MASTER }, std.sys.Interest.of(.Readable)) ?? ()
     let was = std.mem.replace(mut io.master, .Some(move fd))
     close_slot(move was)
+    tls_free_ssl(std.mem.replace(mut io.master_ssl, ssl), false)
+    io.master_tls = use_tls
+    io.master_tls_hs = use_tls
+    io.master_want = 1
+    io.master_poll_want = 1
+    io.master_hs_deadline = if use_tls { s.now + TLS_HS_TIMEOUT_MS } else { 0 }
     // Hidden client slot the stream is applied through; no fd of its own in
     // io.fds (the master fd lives in io.master), kept parallel for indexing.
     let slot = match io.free.try_pop() {
@@ -400,35 +809,57 @@ priv fn master_dial(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys
         .None => {
             s.clients.push(Client {})
             io.fds.push_linear(.None)
+            io.ssls.push(.None)
             s.clients.len() - 1
         },
     }
-    s.clients[slot] = Client { id: s.next_id, open: true, created: s.now, last_at: s.now, addr: "${s.master_host}:${s.master_port}", authed: true, name: bytes_of("master") }
+    s.clients[slot] = Client { id: s.next_id, open: true, created: s.now, last_at: s.now, addr: "${s.master_host}:${s.master_port}", authed: true, name: bytes_of("master"), tls: use_tls, lport: s.tls_listen_port }
     s.next_id += 1
     s.master_slot = slot.to_i64()
     s.repl_state = 1
     s.hs_step = 0
     s.master_last_data_at = s.now
-    hs_send(mut s)
+    if use_tls { master_tls_handshake(mut s, mut io) } else { hs_send(mut s) }
 }
 
 /// Writes queued handshake/ACK bytes to the primary, keeping any remainder.
-priv fn master_flush(mut s: State, io: Sockets) needs { std.sys.Net } {
-    if s.master_outbox.len() == 0 { return }
+priv fn master_flush(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, SslSys } {
+    if s.master_outbox.len() == 0 || io.master_tls_hs { return }
     let .Some(fd) = io.master else { return }
     let total = s.master_outbox.len()
     let at: u64 = 0
-    while at < total {
-        let n: u64 = try { std.sys.Net.send_from(fd, s.master_outbox, at)? } catch { _ => 0 }
-        if n == 0 { break }
-        at += n
+    if io.master_tls {
+        let .Some(ssl) = io.master_ssl else { return }
+        while at < total {
+            let chunk = std.num.min(total - at, READ_SIZE)
+            SslSys.err_clear()
+            let ret = SslSys.write(ssl, s.master_outbox.view_of()[at..at + chunk], chunk.to_i32())
+            if ret > 0 {
+                at += ret.to_u64()
+                continue
+            }
+            match SslSys.get_error(ssl, ret) {
+                SSL_WANT_READ => io.master_want = 1,
+                SSL_WANT_WRITE => io.master_want = 2,
+                _ => master_lost(mut s),
+            }
+            break
+        }
+        if at == total { io.master_want = 1 }
+        master_interest(mut io)
+    } else {
+        while at < total {
+            let n: u64 = try { std.sys.Net.send_from(fd, s.master_outbox, at)? } catch { _ => 0 }
+            if n == 0 { break }
+            at += n
+        }
     }
     if at == total { s.master_outbox.clear() } else if at > 0 { s.master_outbox.consume(at) }
 }
 
 /// Per-loop replication housekeeping: honour close/connect requests and
 /// flush ACKs. Runs before poll, so cron-queued ACKs go out within 100 ms.
-priv fn master_housekeep(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+priv fn master_housekeep(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, std.os.Libc, SslSys } {
     if s.repl_close_master {
         s.repl_close_master = false
         master_close(mut s, mut io)
@@ -436,28 +867,670 @@ priv fn master_housekeep(mut s: State, mut io: Sockets) needs { std.sys.Poll, st
     if s.repl_want_connect && io.master is .None && s.master_host.len() > 0 && s.now >= s.repl_retry_at {
         master_dial(mut s, mut io)
     }
-    master_flush(mut s, io)
+    master_flush(mut s, mut io)
 }
 
-/// Bytes arrived from the primary (or the link died).
-priv fn master_readable(mut s: State, mut io: Sockets) needs { lua.Host, std.sys.Poll, std.sys.Net, std.os.Libc } {
+/// One step of the master link's TLS handshake. Called at dial time
+/// (the client speaks first, so no readable event would ever fire)
+/// and on each poll event until it finishes; then the replication
+/// handshake starts. Failure drops the link for the usual reconnect.
+priv fn master_tls_handshake(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, std.os.Libc, SslSys } {
+    let .Some(ssl) = io.master_ssl else {
+        master_lost(mut s)
+        master_housekeep(mut s, mut io)
+        return
+    }
+    let want: u8 = 1
+    let step = tls_handshake(ssl, false, mut want)
+    io.master_want = want
+    if step < 0 {
+        master_lost(mut s)
+        master_housekeep(mut s, mut io)
+        return
+    }
+    if step == 0 {
+        master_interest(mut io)
+        return
+    }
+    io.master_tls_hs = false
+    io.master_hs_deadline = 0
+    io.master_want = 1
+    master_interest(mut io)
+    s.master_last_data_at = s.now
+    hs_send(mut s)
+    master_flush(mut s, mut io)
+}
+
+/// Bytes arrived from the primary (or the link died). With TLS this
+/// first drives the handshake, then decrypts; a failed handshake
+/// (wrong CA, plain primary, garbage) drops the link and the usual
+/// reconnect backoff applies.
+priv fn master_readable(mut s: State, mut io: Sockets) needs { lua.Host, std.sys.Poll, std.sys.Net, std.os.Libc, SslSys } {
     let .Some(fd) = io.master else { return }
     if s.master_slot < 0 { return }
     let i = s.master_slot.to_u64()
-    let n = try { std.sys.Net.recv_upto(fd, mut s.clients[i].inbox, READ_SIZE * 16)? } catch {
-        std.sys.IoError { kind, .. } => {
-            if !again(kind) { master_lost(mut s) }
+    if io.master_tls {
+        let .Some(ssl) = io.master_ssl else {
+            master_lost(mut s)
+            master_housekeep(mut s, mut io)
             return
-        },
-    }
-    if n == 0 {
-        master_lost(mut s)
-        return
+        }
+        if io.master_tls_hs {
+            master_tls_handshake(mut s, mut io)
+            return
+        }
+        let buf: Vec<u8> = Vec.filled(READ_SIZE, 0)
+        let total: u64 = 0
+        loop {
+            SslSys.err_clear()
+            let ret = SslSys.read(ssl, mut buf, READ_SIZE.to_i32())
+            if ret > 0 {
+                s.clients[i].inbox.push_bytes(buf[0..ret.to_u64()])
+                total += ret.to_u64()
+                if total >= READ_SIZE * 256 { break }
+                if SslSys.pending(ssl) <= 0 && ret.to_u64() < READ_SIZE { break }
+                continue
+            }
+            match SslSys.get_error(ssl, ret) {
+                SSL_WANT_READ => { io.master_want = 1; break },
+                SSL_WANT_WRITE => { io.master_want = 2; break },
+                _ => {
+                    master_lost(mut s)
+                    master_housekeep(mut s, mut io)
+                    return
+                },
+            }
+        }
+        master_interest(mut io)
+        if total == 0 { return }
+    } else {
+        let n = try { std.sys.Net.recv_upto(fd, mut s.clients[i].inbox, READ_SIZE * 16)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !again(kind) { master_lost(mut s) }
+                return
+            },
+        }
+        if n == 0 {
+            master_lost(mut s)
+            master_housekeep(mut s, mut io)
+            return
+        }
     }
     master_data(mut s)
-    master_flush(mut s, io)
+    master_flush(mut s, mut io)
     if s.repl_close_master {
         s.repl_close_master = false
         master_close(mut s, mut io)
+    }
+}
+
+// ---------- Sentinel outbound links ----------
+
+/// Closes sentinel link `li`'s socket and marks it for reconnect.
+priv fn sent_close_link(mut s: State, mut io: Sockets, li: u64) needs { std.sys.Poll, std.sys.Net, SslSys } {
+    if li >= io.sent_fds.len() { return }
+    let fd = std.mem.replace(mut io.sent_fds[li], .None)
+    if fd is .Some(f) { std.sys.Poll.deregister(mut io.poll, f.borrow().raw_fd()) ?? () }
+    let was_tls = li < s.sent_links.len() && s.sent_links[li].tls && !s.sent_links[li].tls_hs
+    if li < io.sent_ssls.len() {
+        tls_free_ssl(std.mem.replace(mut io.sent_ssls[li], .None), was_tls)
+    }
+    close_slot(move fd)
+    sent_link_down(mut s, li)
+    if li < s.sent_links.len() {
+        s.sent_links[li].tls = false
+        s.sent_links[li].tls_hs = false
+        s.sent_links[li].tls_want = 0
+        s.sent_links[li].poll_want = 0
+    }
+}
+
+priv fn sent_interest(mut s: State, mut io: Sockets, li: u64) needs { std.sys.Poll } {
+    if li >= io.sent_fds.len() || li >= s.sent_links.len() { return }
+    let .Some(fd) = io.sent_fds[li] else { return }
+    let bits: u8 = 1
+    if s.sent_links[li].outbox.len() > 0 || s.sent_links[li].tls_want == 2 { bits |= 2 }
+    if bits == s.sent_links[li].poll_want { return }
+    s.sent_links[li].poll_want = bits
+    let want = std.sys.Interest.of(.Readable)
+    if bits & 2 != 0 { want = want.with(.Writable) }
+    let token = if li % 2 == 1 { SENT_PC + li } else { SENT_CC + li }
+    std.sys.Poll.modify(mut io.poll, fd.borrow().raw_fd(), std.sys.Token { raw: token }, want) ?? ()
+}
+
+/// Dials one sentinel link (blocking connect, one second; localhost in
+/// practice, IPv4/hostname-localhost only like replication).
+priv fn sent_dial(mut s: State, mut io: Sockets, li: u64) needs { std.sys.Poll, std.sys.Net, std.os.Libc, SslSys } {
+    let i = li / 2
+    let host = s.sent_nodes[i].host.clone()
+    let port = s.sent_nodes[i].port
+    let .Some(bits) = ipv4_bits(host) else {
+        s.sent_links[li].retry_at = s.now + 5000
+        return
+    }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits.to_u32()), port.to_u16())
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))? } catch {
+        _ => {
+            s.sent_links[li].retry_at = s.now + 1000
+            return
+        },
+    }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let use_tls = setting(s, "tls-replication") == "yes"
+    let ssl: Option<Ssl> = .None
+    if use_tls {
+        let .Some(ctx) = io.tls_client_ctx else {
+            std.sys.Net.close_quiet(move fd)
+            s.sent_links[li].retry_at = s.now + 5000
+            return
+        }
+        ssl = tls_connect_ssl(ctx, fd.borrow().raw_fd(), host)
+        if ssl is .None {
+            std.sys.Net.close_quiet(move fd)
+            s.sent_links[li].retry_at = s.now + 1000
+            return
+        }
+    }
+    let token = if li % 2 == 1 { SENT_PC + li } else { SENT_CC + li }
+    std.sys.Poll.register(mut io.poll, fd.borrow().raw_fd(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable)) ?? ()
+    let was = std.mem.replace(mut io.sent_fds[li], .Some(move fd))
+    close_slot(move was)
+    tls_free_ssl(std.mem.replace(mut io.sent_ssls[li], ssl), false)
+    s.sent_links[li].tls = use_tls
+    s.sent_links[li].tls_hs = use_tls
+    s.sent_links[li].tls_want = 1
+    s.sent_links[li].poll_want = 1
+    s.sent_links[li].hs_deadline = if use_tls { s.now + TLS_HS_TIMEOUT_MS } else { 0 }
+    sent_link_up(mut s, li)
+    if use_tls { sent_tls_handshake(mut s, mut io, li) } else { sent_flush(mut s, mut io, li) }
+}
+
+priv fn sent_tls_handshake(mut s: State, mut io: Sockets, li: u64) needs { std.sys.Poll, std.sys.Net, SslSys } {
+    let .Some(ssl) = io.sent_ssls[li] else {
+        sent_close_link(mut s, mut io, li)
+        return
+    }
+    let want: u8 = 1
+    let step = tls_handshake(ssl, false, mut want)
+    s.sent_links[li].tls_want = want
+    if step < 0 {
+        sent_close_link(mut s, mut io, li)
+        return
+    }
+    if step == 0 {
+        sent_interest(mut s, mut io, li)
+        return
+    }
+    s.sent_links[li].tls_hs = false
+    s.sent_links[li].hs_deadline = 0
+    s.sent_links[li].tls_want = 0
+    sent_flush(mut s, mut io, li)
+}
+
+/// Writes a sentinel link's queued commands.
+priv fn sent_flush(mut s: State, mut io: Sockets, li: u64) needs { std.sys.Poll, std.sys.Net, SslSys } {
+    if li >= s.sent_links.len() || !s.sent_links[li].connected || s.sent_links[li].tls_hs { return }
+    if s.sent_links[li].outbox.len() == 0 { sent_interest(mut s, mut io, li); return }
+    let .Some(fd) = io.sent_fds[li] else { return }
+    let total = s.sent_links[li].outbox.len()
+    let at: u64 = 0
+    let good = true
+    if s.sent_links[li].tls {
+        let .Some(ssl) = io.sent_ssls[li] else { return }
+        while at < total {
+            let chunk = std.num.min(total - at, READ_SIZE)
+            SslSys.err_clear()
+            let ret = SslSys.write(ssl, s.sent_links[li].outbox.view_of()[at..at + chunk], chunk.to_i32())
+            if ret > 0 { at += ret.to_u64(); continue }
+            match SslSys.get_error(ssl, ret) {
+                SSL_WANT_READ => s.sent_links[li].tls_want = 1,
+                SSL_WANT_WRITE => s.sent_links[li].tls_want = 2,
+                _ => good = false,
+            }
+            break
+        }
+        if at == total { s.sent_links[li].tls_want = 0 }
+    } else {
+        while at < total {
+            let n: u64 = try { std.sys.Net.send_from(fd, s.sent_links[li].outbox, at)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    good = again(kind)
+                    0
+                },
+            }
+            if n == 0 { break }
+            at += n
+        }
+    }
+    if at == total { s.sent_links[li].outbox.clear() }
+    else if at > 0 { s.sent_links[li].outbox.consume(at) }
+    if !good {
+        sent_close_link(mut s, mut io, li)
+        return
+    }
+    sent_interest(mut s, mut io, li)
+}
+
+/// Bytes arrived on a sentinel link (or it died / became writable).
+priv fn sent_readable(mut s: State, mut io: Sockets, li: u64) needs { std.sys.Poll, std.sys.Net, std.os.Libc, SslSys } {
+    if li >= io.sent_fds.len() || li >= s.sent_links.len() { return }
+    let .Some(fd) = io.sent_fds[li] else { return }
+    if s.sent_links[li].tls {
+        let .Some(ssl) = io.sent_ssls[li] else {
+            sent_close_link(mut s, mut io, li)
+            return
+        }
+        if s.sent_links[li].tls_hs {
+            sent_tls_handshake(mut s, mut io, li)
+            return
+        }
+        let buf: Vec<u8> = Vec.filled(READ_SIZE, 0)
+        let total: u64 = 0
+        loop {
+            SslSys.err_clear()
+            let ret = SslSys.read(ssl, mut buf, READ_SIZE.to_i32())
+            if ret > 0 {
+                s.sent_links[li].inbox.push_bytes(buf[0..ret.to_u64()])
+                total += ret.to_u64()
+                if total >= READ_SIZE * 64 { break }
+                if SslSys.pending(ssl) <= 0 && ret.to_u64() < READ_SIZE { break }
+                continue
+            }
+            match SslSys.get_error(ssl, ret) {
+                SSL_WANT_READ => { s.sent_links[li].tls_want = 0; break },
+                SSL_WANT_WRITE => { s.sent_links[li].tls_want = 2; break },
+                _ => {
+                    sent_close_link(mut s, mut io, li)
+                    return
+                },
+            }
+        }
+        if total > 0 { sent_link_data(mut s, li) }
+    } else {
+        let n = try { std.sys.Net.recv_upto(fd, mut s.sent_links[li].inbox, READ_SIZE * 4)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if again(kind) {
+                    sent_flush(mut s, mut io, li)
+                } else {
+                    sent_close_link(mut s, mut io, li)
+                }
+                return
+            },
+        }
+        if n == 0 {
+            // A writable-only event on a plain link also lands here
+            // when the peer sent nothing; recv would have blocked, so
+            // n == 0 means the peer closed.
+            sent_close_link(mut s, mut io, li)
+            return
+        }
+        sent_link_data(mut s, li)
+    }
+    if s.sent_links[li].want_close {
+        sent_close_link(mut s, mut io, li)
+        return
+    }
+    sent_flush(mut s, mut io, li)
+}
+
+/// Per-loop sentinel housekeeping: close dropped links, dial missing
+/// ones, flush queued commands, drop stale TLS handshakes.
+priv fn sentinel_housekeep(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, std.os.Libc, SslSys } {
+    if !s.sentinel_mode { return }
+    while io.sent_fds.len() < s.sent_links.len() {
+        io.sent_fds.push_linear(.None)
+        io.sent_ssls.push(.None)
+    }
+    for li in 0..s.sent_links.len() {
+        let i = li / 2
+        if i >= s.sent_nodes.len() { continue }
+        let dead = s.sent_nodes[i].gone || s.sent_masters[s.sent_nodes[i].master].gone
+        if s.sent_links[li].tls_hs && s.sent_links[li].hs_deadline > 0 && s.now >= s.sent_links[li].hs_deadline {
+            sent_close_link(mut s, mut io, li)
+            continue
+        }
+        if dead || s.sent_links[li].want_close {
+            if io.sent_fds[li] is .Some(_) {
+                sent_close_link(mut s, mut io, li)
+            } else {
+                s.sent_links[li].want_close = false
+                s.sent_links[li].connected = false
+            }
+            continue
+        }
+        if io.sent_fds[li] is .None && s.now >= s.sent_links[li].retry_at {
+            sent_dial(mut s, mut io, li)
+            continue
+        }
+        // Decrypted bytes OpenSSL holds do not make the fd readable.
+        if s.sent_links[li].tls && !s.sent_links[li].tls_hs
+            && io.sent_ssls[li] is .Some(ssl) && SslSys.pending(ssl) > 0 {
+            sent_readable(mut s, mut io, li)
+            continue
+        }
+        sent_flush(mut s, mut io, li)
+    }
+}
+
+// ---------- Cluster bus links ----------
+
+/// Closes bus link `li` and detaches it from its node.
+priv fn bus_close_link(mut s: State, mut io: Sockets, li: u64) needs { std.sys.Poll, std.sys.Net, SslSys } {
+    if li >= io.bus_fds.len() { return }
+    let fd = std.mem.replace(mut io.bus_fds[li], .None)
+    if fd is .Some(f) { std.sys.Poll.deregister(mut io.poll, f.borrow().raw_fd()) ?? () }
+    let was_tls = li < s.cl_links.len() && s.cl_links[li].tls && !s.cl_links[li].tls_hs
+    if li < io.bus_ssls.len() {
+        tls_free_ssl(std.mem.replace(mut io.bus_ssls[li], .None), was_tls)
+    }
+    close_slot(move fd)
+    if li < s.cl_links.len() {
+        let node = s.cl_links[li].node
+        if node >= 0 && node.to_u64() < s.cl_nodes.len() {
+            if s.cl_nodes[node.to_u64()].link == li.to_i64() {
+                s.cl_nodes[node.to_u64()].link = -1
+                s.cl_nodes[node.to_u64()].retry_at = s.now + 1000
+            }
+            if s.cl_nodes[node.to_u64()].inbound == li.to_i64() {
+                s.cl_nodes[node.to_u64()].inbound = -1
+            }
+        }
+        s.cl_links[li].connected = false
+        s.cl_links[li].want_close = false
+        s.cl_links[li].node = -1
+        s.cl_links[li].inbox.clear()
+        s.cl_links[li].outbox.clear()
+        s.cl_links[li].tls = false
+        s.cl_links[li].tls_hs = false
+        s.cl_links[li].tls_want = 0
+        s.cl_links[li].poll_want = 0
+    }
+}
+
+priv fn bus_interest(mut s: State, mut io: Sockets, li: u64) needs { std.sys.Poll } {
+    if li >= io.bus_fds.len() || li >= s.cl_links.len() { return }
+    let .Some(fd) = io.bus_fds[li] else { return }
+    let bits: u8 = 1
+    if s.cl_links[li].outbox.len() > 0 || s.cl_links[li].tls_want == 2 { bits |= 2 }
+    if bits == s.cl_links[li].poll_want { return }
+    s.cl_links[li].poll_want = bits
+    let want = std.sys.Interest.of(.Readable)
+    if bits & 2 != 0 { want = want.with(.Writable) }
+    std.sys.Poll.modify(mut io.poll, fd.borrow().raw_fd(), std.sys.Token { raw: CL_BUS + li }, want) ?? ()
+}
+
+/// A free bus link slot (reused) or a fresh one, with parallel socket.
+priv fn bus_new_link(mut s: State, mut io: Sockets) -> u64 {
+    for li in 0..s.cl_links.len() {
+        if !s.cl_links[li].connected && io.bus_fds[li] is .None {
+            s.cl_links[li] = ClLink { created: s.now }
+            return li
+        }
+    }
+    s.cl_links.push(ClLink { created: s.now })
+    io.bus_fds.push_linear(.None)
+    io.bus_ssls.push(.None)
+    s.cl_links.len() - 1
+}
+
+priv fn bus_attach(mut s: State, mut io: Sockets, li: u64, move fd: std.os.Fd, inbound: bool, peer_ip: str) needs { std.sys.Poll, std.sys.Net, SslSys } {
+    let use_tls = setting(s, "tls-cluster") == "yes"
+    let ssl: Option<Ssl> = .None
+    if use_tls {
+        if inbound {
+            let .Some(ctx) = io.tls_ctx else {
+                std.sys.Net.close_quiet(move fd)
+                return
+            }
+            ssl = tls_accept_ssl(ctx, fd.borrow().raw_fd(), "yes")
+        } else {
+            let .Some(ctx) = io.tls_client_ctx else {
+                std.sys.Net.close_quiet(move fd)
+                return
+            }
+            ssl = tls_connect_ssl(ctx, fd.borrow().raw_fd(), peer_ip)
+        }
+        if ssl is .None {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+    }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    std.sys.Poll.register(mut io.poll, fd.borrow().raw_fd(), std.sys.Token { raw: CL_BUS + li }, std.sys.Interest.of(.Readable)) ?? ()
+    let was = std.mem.replace(mut io.bus_fds[li], .Some(move fd))
+    close_slot(move was)
+    tls_free_ssl(std.mem.replace(mut io.bus_ssls[li], ssl), false)
+    s.cl_links[li].connected = true
+    s.cl_links[li].inbound = inbound
+    s.cl_links[li].peer_ip = peer_ip.clone()
+    s.cl_links[li].tls = use_tls
+    s.cl_links[li].tls_hs = use_tls
+    s.cl_links[li].tls_want = 1
+    s.cl_links[li].poll_want = 1
+    s.cl_links[li].hs_deadline = if use_tls { s.now + TLS_HS_TIMEOUT_MS } else { 0 }
+    if use_tls { bus_tls_handshake(mut s, mut io, li) }
+}
+
+priv fn bus_accept_all(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, std.os.Libc, SslSys } {
+    loop {
+        let next: Option<std.os.Fd> = match io.bus_listener {
+            .Some(fd) => try { .Some(std.sys.Net.accept_nonblocking(fd)?) } catch { std.sys.IoError { .. } => .None },
+            .None => return,
+        }
+        match move next {
+            .None => return,
+            .Some(fd) => {
+                let peer_ip = peer(fd).split(":")[0].clone()
+                let li = bus_new_link(mut s, mut io)
+                bus_attach(mut s, mut io, li, move fd, true, peer_ip)
+            },
+        }
+    }
+}
+
+/// Dials node `i`'s bus port (blocking connect, 1s; localhost in
+/// practice) and greets it with MEET or PING.
+priv fn bus_dial(mut s: State, mut io: Sockets, i: u64) needs { std.sys.Poll, std.sys.Net, std.os.Libc, SslSys } {
+    let host = s.cl_nodes[i].ip.clone()
+    let cport = if s.cl_nodes[i].cport > 0 { s.cl_nodes[i].cport } else { s.cl_nodes[i].port + 10000 }
+    let .Some(bits) = ipv4_bits(host) else {
+        s.cl_nodes[i].retry_at = s.now + 5000
+        return
+    }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits.to_u32()), cport.to_u16())
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))? } catch {
+        _ => {
+            s.cl_nodes[i].retry_at = s.now + 1000
+            return
+        },
+    }
+    let li = bus_new_link(mut s, mut io)
+    s.cl_links[li].node = i.to_i64()
+    s.cl_nodes[i].link = li.to_i64()
+    bus_attach(mut s, mut io, li, move fd, false, host)
+    if !s.cl_links[li].connected {
+        s.cl_nodes[i].link = -1
+        s.cl_nodes[i].retry_at = s.now + 1000
+        return
+    }
+    let kind = if s.cl_nodes[i].flags & CL_MEET != 0 { CL_MEET_MSG } else { CL_PING }
+    cl_send_ping(mut s, i, li.to_i64(), kind)
+    s.cl_nodes[i].ping_sent = s.now
+    bus_flush(mut s, mut io, li)
+}
+
+priv fn bus_tls_handshake(mut s: State, mut io: Sockets, li: u64) needs { std.sys.Poll, std.sys.Net, SslSys } {
+    let .Some(ssl) = io.bus_ssls[li] else {
+        bus_close_link(mut s, mut io, li)
+        return
+    }
+    let want: u8 = 1
+    let step = tls_handshake(ssl, s.cl_links[li].inbound, mut want)
+    s.cl_links[li].tls_want = want
+    if step < 0 {
+        bus_close_link(mut s, mut io, li)
+        return
+    }
+    if step == 0 {
+        bus_interest(mut s, mut io, li)
+        return
+    }
+    s.cl_links[li].tls_hs = false
+    s.cl_links[li].hs_deadline = 0
+    s.cl_links[li].tls_want = 0
+    bus_flush(mut s, mut io, li)
+}
+
+priv fn bus_flush(mut s: State, mut io: Sockets, li: u64) needs { std.sys.Poll, std.sys.Net, SslSys } {
+    if li >= s.cl_links.len() || !s.cl_links[li].connected || s.cl_links[li].tls_hs { return }
+    if s.cl_links[li].outbox.len() == 0 { bus_interest(mut s, mut io, li); return }
+    let .Some(fd) = io.bus_fds[li] else { return }
+    let total = s.cl_links[li].outbox.len()
+    let at: u64 = 0
+    let good = true
+    if s.cl_links[li].tls {
+        let .Some(ssl) = io.bus_ssls[li] else { return }
+        while at < total {
+            let chunk = std.num.min(total - at, READ_SIZE)
+            SslSys.err_clear()
+            let ret = SslSys.write(ssl, s.cl_links[li].outbox.view_of()[at..at + chunk], chunk.to_i32())
+            if ret > 0 { at += ret.to_u64(); continue }
+            match SslSys.get_error(ssl, ret) {
+                SSL_WANT_READ => s.cl_links[li].tls_want = 1,
+                SSL_WANT_WRITE => s.cl_links[li].tls_want = 2,
+                _ => good = false,
+            }
+            break
+        }
+        if at == total { s.cl_links[li].tls_want = 0 }
+    } else {
+        while at < total {
+            let n: u64 = try { std.sys.Net.send_from(fd, s.cl_links[li].outbox, at)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    good = again(kind)
+                    0
+                },
+            }
+            if n == 0 { break }
+            at += n
+        }
+    }
+    if at == total { s.cl_links[li].outbox.clear() }
+    else if at > 0 { s.cl_links[li].outbox.consume(at) }
+    if !good {
+        bus_close_link(mut s, mut io, li)
+        return
+    }
+    bus_interest(mut s, mut io, li)
+}
+
+/// Parses whole bus messages out of link `li`'s inbox.
+priv fn bus_parse(mut s: State, li: u64) -> bool {
+    loop {
+        let have = s.cl_links[li].inbox.len()
+        if have < 8 { return true }
+        let head = s.cl_links[li].inbox.view_of()
+        if !head[0..4].eq(b"RCmb") { return false }
+        let totlen = get_u32be(head, 4)
+        if totlen < CL_HDR || totlen > 67108864 { return false }
+        if have < totlen { return true }
+        let msg = head[0..totlen].to_vec()
+        s.cl_links[li].inbox.consume(totlen)
+        if !cl_process(mut s, li, msg) { return false }
+    }
+}
+
+priv fn bus_readable(mut s: State, mut io: Sockets, li: u64) needs { std.sys.Poll, std.sys.Net, std.os.Libc, SslSys } {
+    if li >= io.bus_fds.len() || li >= s.cl_links.len() { return }
+    let .Some(fd) = io.bus_fds[li] else { return }
+    if s.cl_links[li].tls {
+        let .Some(ssl) = io.bus_ssls[li] else {
+            bus_close_link(mut s, mut io, li)
+            return
+        }
+        if s.cl_links[li].tls_hs {
+            bus_tls_handshake(mut s, mut io, li)
+            return
+        }
+        let buf: Vec<u8> = Vec.filled(READ_SIZE, 0)
+        let total: u64 = 0
+        loop {
+            SslSys.err_clear()
+            let ret = SslSys.read(ssl, mut buf, READ_SIZE.to_i32())
+            if ret > 0 {
+                s.cl_links[li].inbox.push_bytes(buf[0..ret.to_u64()])
+                total += ret.to_u64()
+                if total >= READ_SIZE * 64 { break }
+                if SslSys.pending(ssl) <= 0 && ret.to_u64() < READ_SIZE { break }
+                continue
+            }
+            match SslSys.get_error(ssl, ret) {
+                SSL_WANT_READ => { s.cl_links[li].tls_want = 0; break },
+                SSL_WANT_WRITE => { s.cl_links[li].tls_want = 2; break },
+                _ => {
+                    bus_close_link(mut s, mut io, li)
+                    return
+                },
+            }
+        }
+        if total > 0 && !bus_parse(mut s, li) {
+            bus_close_link(mut s, mut io, li)
+            return
+        }
+    } else {
+        let n = try { std.sys.Net.recv_upto(fd, mut s.cl_links[li].inbox, READ_SIZE * 16)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if again(kind) {
+                    bus_flush(mut s, mut io, li)
+                } else {
+                    bus_close_link(mut s, mut io, li)
+                }
+                return
+            },
+        }
+        if n == 0 {
+            bus_close_link(mut s, mut io, li)
+            return
+        }
+        if !bus_parse(mut s, li) {
+            bus_close_link(mut s, mut io, li)
+            return
+        }
+    }
+    if s.cl_links[li].want_close {
+        bus_close_link(mut s, mut io, li)
+        return
+    }
+    bus_flush(mut s, mut io, li)
+}
+
+/// Per-loop cluster housekeeping: save nodes.conf when dirty, dial
+/// nodes we have no outbound link to, flush, drop stale handshakes.
+priv fn cluster_housekeep(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.Fs, std.sys.Stdio, SslSys } {
+    if !s.cl_enabled { return }
+    if s.cl_save_want { let _ = cl_save_config(mut s) }
+    for li in 0..s.cl_links.len() {
+        if !s.cl_links[li].connected { continue }
+        if s.cl_links[li].tls_hs && s.cl_links[li].hs_deadline > 0 && s.now >= s.cl_links[li].hs_deadline {
+            bus_close_link(mut s, mut io, li)
+            continue
+        }
+        if s.cl_links[li].want_close {
+            bus_close_link(mut s, mut io, li)
+            continue
+        }
+        if s.cl_links[li].tls && !s.cl_links[li].tls_hs
+            && li < io.bus_ssls.len() && io.bus_ssls[li] is .Some(ssl) && SslSys.pending(ssl) > 0 {
+            bus_readable(mut s, mut io, li)
+            continue
+        }
+        bus_flush(mut s, mut io, li)
+    }
+    for i in 0..s.cl_nodes.len() {
+        if i == s.cl_me || s.cl_nodes[i].gone { continue }
+        if s.cl_nodes[i].flags & CL_NOADDR != 0 { continue }
+        if s.cl_nodes[i].link < 0 && s.now >= s.cl_nodes[i].retry_at {
+            bus_dial(mut s, mut io, i)
+        }
     }
 }
