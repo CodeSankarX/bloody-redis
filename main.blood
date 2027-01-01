@@ -15,7 +15,6 @@ priv const CL_BUS: u64 = 4000000
 priv const BUS_LISTENER: u64 = 4294967291
 priv const CRON_MS: i64 = 100
 priv const READ_SIZE: u64 = 16384
-priv const SUB_BACKLOG: u64 = 33554432
 
 /// The sockets of [[State]]'s clients, by the same index, and the queue that watches them.
 pub linear struct Sockets {
@@ -294,11 +293,15 @@ priv fn send(mut s: State, mut io: Sockets, i: u64) -> bool needs { std.sys.Poll
             at += n
         }
     }
-    if at == total { s.clients[i].outbox.clear() } else { s.clients[i].outbox.consume(at) }
+    if at == total {
+        // Don't retain a huge buffer's capacity for the next reply.
+        if total > 1048576 { s.clients[i].outbox = std.bytes.Bytes.new() } else { s.clients[i].outbox.clear() }
+    } else { s.clients[i].outbox.consume(at) }
+    if s.clients[i].ob_exempt > at { s.clients[i].ob_exempt -= at } else { s.clients[i].ob_exempt = 0 }
     s.clients[i].stuck = at < total
     interest(mut s, mut io, i)
-    // A subscriber too slow for its messages is cut off at Redis's default limit.
-    if subscribed(s.clients[i]) > 0 && s.clients[i].outbox.len() > SUB_BACKLOG { return false }
+    // A client too slow for its output is cut off at its class limit.
+    if ob_check(mut s, i) { return false }
     good && !(s.clients[i].closing && at == total)
 }
 
@@ -420,6 +423,8 @@ priv fn serve(mut s: State, mut io: Sockets, mut d: Disk, signals: std.sys.Signa
             let waiting = std.mem.take(mut s.flush)
             for i in waiting {
                 if !s.clients[i].open { continue }
+                // Over its output-buffer limit: disconnect, discard output.
+                if s.clients[i].drop { hang_up(mut s, mut io, i); continue }
                 // A client served while blocked may have sent more commands meanwhile.
                 if !s.clients[i].tls_hs && s.clients[i].inbox.len() > s.clients[i].pos && s.clients[i].want == 0 && s.clients[i].blocked is .None && !s.clients[i].closing {
                     process(mut s, i)
