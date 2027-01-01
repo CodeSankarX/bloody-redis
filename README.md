@@ -28,6 +28,13 @@ Each compares against real Redis, and clears the servers it is pointed at.
 | `python3 tests/crash.py BREDIS_PORT` | extreme arguments and damaged data; it must survive |
 | `python3 tests/release.py BREDIS_PORT` | memory freed by deletes goes back to the system |
 | `python3 tests/bench.py REDIS_BIN_FOLDER BREDIS PART` | `plain`, `pipelined`, `sizes`, `log` or `memory` |
+| `python3 tests/snapshots.py ./bredis REDIS_SERVER` | fork-based BGSAVE/BGREWRITEAOF/full sync, writes during, crash during rewrite |
+| `python3 tests/cluster.py ./bredis REDIS_SERVER` | cluster mode: slots, MOVED/ASK, reshard, failover, mixed cluster with real Redis, TLS bus |
+| `python3 tests/gaps.py ./bredis REDIS_SERVER` | eviction, ACL, unix sockets, CLIENT PAUSE/TRACKING, COMMAND DOCS, MIGRATE |
+| `python3 tests/replication.py ./bredis REDIS_SERVER` | PSYNC full/partial resync, WAIT, promotion, interop with real Redis both ways |
+| `python3 tests/remaining.py ./bredis REDIS_SERVER` | FUNCTION/FCALL, FAILOVER, PFDEBUG/PFSELFTEST vs real Redis |
+| `python3 tests/tls.py ./bredis REDIS_SERVER` | TLS port, client-cert auth, replication over TLS (needs Redis built `BUILD_TLS=yes`) |
+| `python3 tests/sentinel.py ./bredis REDIS_SERVER` | Sentinel monitoring, election, failover, interop with real Redis both ways |
 
 ## Speed against Redis 7.0.0
 
@@ -147,6 +154,14 @@ One request at a time the two are nearly level (SET 1.04x, GET 1.08x), as above.
 the M5 numbers — the 1.84x SET above still needs a re-run on the M5 with these controls stated
 before leaning on it.
 
+Re-run again on 1 Jan 2027 after the production gaps below landed (snapshots, TLS, Sentinel,
+cluster), same VM and controls, two passes: pipelined SET 760k/823k vs Redis 622k/638k
+(**1.22x / 1.29x**, CPU 0.99/0.91 vs 1.35/1.34 µs/req), GET 784k/782k vs 674k/671k
+(**1.16x / 1.17x**, CPU 0.96/0.94 vs 1.21/1.20 µs/req), one at a time 1.03–1.06x. That re-run
+first caught a real regression — pipelined SET had collapsed to ~44k/s because trimming the
+replication backlog memmoved ~1 MiB per write once it filled — fixed by amortized trimming and
+by not feeding a backlog before the first replica connects, as Redis does.
+
 Profiling (user/kernel CPU split + `strace -c`; no `perf` in that VM): kernel/network cost per
 request is identical for both (~0.35 µs, ~1 read + 1 write per 16-request batch). The whole gap
 is user-space command handling (~0.57 µs vs ~0.96 µs per SET). This is not a better Redis
@@ -163,40 +178,42 @@ pre-encoded command streams replayed to both servers, medians of 3, same VM and 
 above. Two schemas: **hash** (sorted set of timestamps + per-candle hash) and **compact**
 (OHLCV encoded in the sorted-set member).
 
-Hash schema:
+Hash schema (post-gaps re-run, 1 Jan 2027; first run in brackets where it moved):
 
 | phase | bredis ops/s | Redis ops/s | ratio | bredis CPU µs/op | Redis CPU µs/op |
 |---|---:|---:|---:|---:|---:|
-| ingest (candles/s) | 418,585 | 185,609 | **2.26x** | 2.22 | 5.20 |
-| latest candle | 772,947 | 329,727 | **2.34x** | 1.25 | 2.97 |
-| range 375 (day chart) | 2,904 | 1,221 | **2.38x** | 333 | 788 |
-| range 1,875 (5-day) | 591 | 249 | **2.37x** | 1,667 | 3,896 |
-| update forming candle | 926,462 | 572,246 | **1.62x** | 1.00 | 1.62 |
+| ingest (candles/s) | 340,812 | 180,925 | **1.88x** (was 2.26x) | 2.83 | 5.43 |
+| latest candle | 635,551 | 342,246 | **1.86x** (was 2.34x) | 1.56 | 2.97 |
+| range 375 (day chart) | 2,606 | 1,267 | **2.06x** (was 2.38x) | 371 | 779 |
+| range 1,875 (5-day) | 511 | 247 | **2.07x** (was 2.37x) | 1,833 | 3,875 |
+| update forming candle | 799,600 | 565,771 | **1.41x** (was 1.62x) | 1.19 | 1.69 |
 
 Compact schema:
 
 | phase | bredis ops/s | Redis ops/s | ratio | bredis CPU µs/op | Redis CPU µs/op |
 |---|---:|---:|---:|---:|---:|
-| ingest (candles/s) | 1,057,828 | 596,303 | **1.77x** | 0.90 | 1.63 |
-| latest candle | 1,588,089 | 677,966 | **2.34x** | 0.47 | 1.41 |
-| range 375 (day chart) | 18,377 | 4,727 | **3.89x** | 50 | 208 |
-| range 1,875 (5-day) | 3,558 | 1,076 | **3.31x** | 250 | 896 |
-| update forming candle | 264,901 | 291,651 | **0.91x** | 3.69 | 3.37 |
+| ingest (candles/s) | 899,955 | 590,958 | **1.52x** (was 1.77x) | 1.05 | 1.65 |
+| latest candle | 1,425,390 | 668,757 | **2.13x** (was 2.34x) | 0.78 | 1.41 |
+| range 375 (day chart) | 20,050 | 5,204 | **3.85x** (was 3.89x) | 50 | 188 |
+| range 1,875 (5-day) | 3,859 | 1,117 | **3.45x** (was 3.31x) | 250 | 854 |
+| update forming candle | 427,579 | 324,412 | **1.32x** (was 0.91x) | 2.19 | 3.06 |
 
-Memory for 600k candles: hash schema 217 vs 257 B/candle (bredis less); compact 125 vs
-121 B/candle (bredis slightly more). Plain one-at-a-time latest-candle latency is a tie
-(~0.020 vs ~0.023 ms p50); range latency is ~2x (hash) to ~3–4x (compact) better.
+The lead narrowed on ingest/latest after the production-gap batches (per-command overhead),
+range queries held, and the one loss flipped: updating the forming candle in compact form
+went from 0.91x to 1.32x after a sorted-set range-count fix. Memory for 600k candles: hash
+schema 218 vs 256 B/candle (bredis less); compact 125 vs 121 B/candle (bredis slightly
+more). Plain one-at-a-time latest-candle latency is a tie (~0.020 vs ~0.022 ms p50); range
+latency is ~2x (hash) to ~3–4x (compact) better.
 
 The OHLC gap is wider than SET/GET because ingestion is many small commands and chart queries
 are big replies: per-command overhead and IO batching dominate. `strace` shows bredis
 reading/writing in far larger chunks than Redis under flood (261 recv + 252 send vs 2,993 read
 + 2,967 write for the same compact ingest + 300 range queries), so part of the win is batching,
-not just the language. Honest loss: updating the forming candle in compact form is 0.91x —
-Redis wins that path. Schema choice mattered as much as server choice.
+not just the language. Schema choice mattered as much as server choice.
 
 ## Production gaps: filled and remaining
 
-Filled (1 Jan 2027, tested in `tests/gaps.py`, `tests/replication.py` and `tests/remaining.py` against real Redis 7.0.15):
+Filled (1 Jan 2027, tested in `tests/gaps.py`, `tests/replication.py`, `tests/remaining.py`, `tests/snapshots.py`, `tests/tls.py`, `tests/sentinel.py` and `tests/cluster.py` against real Redis 7.0.15):
 
 - `maxmemory` + eviction: `--maxmemory`, `--maxmemory-policy`, `--maxmemory-samples`,
   `CONFIG GET/SET`, all eight policies (`noeviction`, `allkeys-lru`, `volatile-lru`,
@@ -233,8 +250,10 @@ Filled (1 Jan 2027, tested in `tests/gaps.py`, `tests/replication.py` and `tests
   MULTI/EXEC, script effects propagate command by command); expiry and eviction
   deletions propagate too. Replica chaining works (applied bytes are forwarded raw).
   Interoperates with real Redis 7.0.15 in both directions, including partial resync
-  both ways. Honest limits: no diskless replication, no Sentinel or cluster failover (coordinated `FAILOVER` between a primary and its replica works, including against real Redis in both directions),
-  snapshot generation and RDB loading block the serving thread (as SAVE/startup do),
+  both ways. Honest limits: no diskless replication (coordinated `FAILOVER` between a primary and its replica works, including against real Redis in both directions),
+  RDB loading blocks the serving thread (as startup does; full-sync snapshot
+  generation forks a child, falling back to the serving thread only when another
+  snapshot child is already running),
   the primary dial is blocking with a five-second connect timeout, hostnames other
   than `localhost` are not resolved, `min-replicas-to-write` is not implemented, and
   the replication offset counts from process start (Redis starts counting when the
@@ -257,12 +276,139 @@ Filled (1 Jan 2027, tested in `tests/gaps.py`, `tests/replication.py` and `tests
   sparse/dense agreement, and a 100,000-element cardinality check within 5%; Redis runs its
   count check to ten million elements).
 
+- `BGSAVE`, `BGREWRITEAOF`, save points, auto AOF rewrite and replication full sync
+  fork a snapshot child (copy-on-write), so clients keep being served meanwhile;
+  one child at a time, with `BGSAVE SCHEDULE` / scheduled rewrites behind it, as in
+  Redis. The child serialises the whole snapshot in memory before writing it (Redis
+  streams), so its copy-on-write figure is an approximation (private-dirty pages
+  less the snapshot buffer, Linux only; 0 elsewhere), and a fork failure is reported
+  through `INFO` status fields rather than the command reply, which is sent before
+  the fork. `SAVE` still blocks, as Redis's does. `rdb-save-incremental-fsync` and
+  `aof-rewrite-incremental-fsync` are accepted but have nothing to pace.
+
+- TLS, via OpenSSL (the same library Redis uses with `BUILD_TLS=yes`; the binary now
+  links libssl/libcrypto, so OpenSSL is a runtime dependency): `--tls-port` alongside or
+  instead of `--port` (`--port 0 --tls-port N` is TLS-only), `--tls-cert-file`,
+  `--tls-key-file` (+ `--tls-key-file-pass` for an encrypted key), `--tls-ca-cert-file` /
+  `--tls-ca-cert-dir`, `--tls-auth-clients yes|optional|no` (default `yes`),
+  `--tls-client-cert-file` / `--tls-client-key-file` (+ pass) for the certificate a
+  replica presents, `--tls-replication yes` (replica dials the primary's TLS port,
+  verifies its certificate against the CA and its hostname — Redis checks the chain
+  only, so the primary's certificate needs a SAN for the dialled host/IP — and presents
+  a client certificate; `FAILOVER` hands over over TLS too), `--tls-protocols`
+  (default TLSv1.2+TLSv1.3), `--tls-ciphers`, `--tls-ciphersuites`,
+  `--tls-prefer-server-ciphers`, `--tls-session-caching` / `-cache-size` /
+  `-cache-timeout`, and `--tls-dh-params-file`. `--tls-cluster yes` encrypts the cluster bus (see Cluster below).
+  Every `tls-*` setting is `CONFIG GET`/`SET`-able as in Redis: a set that would break
+  the TLS configuration is refused and reverted, a good one swaps contexts and moves
+  the TLS listener live without disturbing existing connections. Handshakes are
+  nonblocking with a 10-second deadline, so garbage or silent peers cannot wedge the
+  loop or hold a slot; `CLIENT LIST` shows the TLS port in `laddr` (Redis 7.0 has no
+  separate ssl flag). Verified in `tests/tls.py` (52 checks), including `redis-cli
+  --tls` against bredis and replication with real Redis 7.0.15 (built `BUILD_TLS=yes`)
+  in both directions. `MIGRATE` still dials plain TCP, as Redis's does.
+
+- Sentinel: `--sentinel` mode (default port 26379) configured by flags
+  (`--sentinel-monitor "name host port quorum"`, repeatable,
+  `--sentinel-down-after-milliseconds`, `--sentinel-failover-timeout`,
+  `--sentinel-parallel-syncs`, `--sentinel-auth-user`/`-auth-pass` for the
+  monitored nodes, `--sentinel-notification-script`,
+  `--sentinel-client-reconfig-script`, `--sentinel-deny-scripts-reconfig`,
+  `--sentinel-announce-ip`/`-announce-port`) or by a `sentinel.conf` file
+  (`sentinel monitor`, per-master `sentinel down-after-milliseconds` etc.,
+  `sentinel deny-scripts-reconfig`, `sentinel announce-ip/port`,
+  `sentinel sentinel-user/pass`, `port`, `requirepass`). It monitors primaries
+  and replicas (PING every second, INFO every ten seconds — both tighten when
+  down-after is small), discovers replicas from INFO and peer Sentinels from
+  `__sentinel__:hello`, tracks `s_down`/`o_down`/`disconnected`, offsets,
+  run IDs and replica priority (`--replica-priority`, reported as
+  `slave_priority` in INFO), and rejects data commands exactly as Redis's
+  Sentinel does (only its 15 commands exist; `COMMAND COUNT` is 15 there and
+  stays 240 in data mode). `SENTINEL master/masters/replicas/slaves/sentinels/
+  get-master-addr-by-name/reset/failover/ckquorum/flushconfig/set/remove/
+  monitor/myid/pending-scripts/is-master-down-by-addr/info-cache/config`
+  answer in Redis's shapes, as do the `INFO sentinel` section and sentinel
+  `ROLE`. Failover is quorum-plus-majority leader election by epoch vote,
+  best-replica selection (priority, then offset, then run ID; disconnected,
+  s_down and priority-0 replicas excluded), `REPLICAOF NO ONE`, replica
+  reconfiguration honouring `parallel-syncs`, the old primary rejoining as a
+  replica, and the usual published events (`+sdown`, `+odown`,
+  `+try-failover`, `+elected-leader`, `+failover-state-*`, `+switch-master`,
+  ...). Notification and client-reconfig scripts are executed (detached;
+  exit status, Redis's retry/backoff and its 60-second kill are not tracked).
+  `requirepass` protects the Sentinel itself, and with `--tls-replication yes`
+  plus the `tls-*` settings it monitors and fails over TLS-only nodes.
+  Verified in `tests/sentinel.py` (87 checks) including interop both ways:
+  bredis Sentinel failing over real Redis 7.0.15 nodes, and a real Redis
+  Sentinel failing over bredis nodes. Honest limits: the config file is never
+  rewritten (in flags mode or file mode), so a restarted Sentinel re-reads the
+  configured primary rather than the promoted one and `SENTINEL flushconfig`
+  is a no-op `+OK`; monitored hosts must be IPv4 literals or `localhost` (no
+  DNS; announce IP defaults to 127.0.0.1, matching the localhost bind);
+  outbound connects are blocking with a one-second timeout; tilt mode is not
+  implemented (`sentinel_tilt` is always 0); `SENTINEL info` is an extension
+  (Redis 7.0 rejects it) returning the INFO sentinel section, as is
+  `SENTINEL set ... deny-scripts-reconfig`; `SENTINEL debug` with arguments
+  and `simulate-failure` crash modes are stubs; sentinel-mode `COMMAND LIST`
+  omits some subcommand entries and `COMMAND DOCS` is empty there.
+
+- Cluster: `--cluster-enabled yes` with `--cluster-config-file` (default
+  `nodes.conf`, Redis's format — node lines plus the `vars currentEpoch ...
+  lastVoteEpoch ...` line — so a node restarts with the same identity, slots
+  and peers), `--cluster-node-timeout` (15000), `--cluster-port` (bus port;
+  default data port + 10000, or TLS port + 10000 with `--tls-cluster yes`),
+  `--cluster-replica-validity-factor`, `--cluster-migration-barrier`,
+  `--cluster-require-full-coverage`, `--cluster-replica-no-failover`,
+  `--cluster-allow-reads-when-down`, `--cluster-allow-pubsubshard-when-down`,
+  `--cluster-allow-replica-migration`, `--cluster-announce-ip`/`-port`/
+  `-bus-port`/`-tls-port`/`-hostname`, `--cluster-preferred-endpoint-type`,
+  `--cluster-link-sendbuf-limit` (slave spellings accepted as aliases).
+  CRC16/XMODEM hash slots with `{tag}` hash tags; routing in dispatch gives
+  `MOVED`/`ASK`/`CROSSSLOT`/`CLUSTERDOWN`/`TRYAGAIN` as Redis does, including
+  `ASKING`, `READONLY`/`READWRITE` replica reads, MULTI/EXEC as a unit,
+  script/function slot rules (`no-cluster`, `allow-cross-slot-keys`), and
+  shard pub/sub (`SPUBLISH`/`SSUBSCRIBE`) routed by slot. Only DB 0 is usable
+  (`SELECT` above 0, `SWAPDB` and `MOVE` answer as Redis does in cluster
+  mode). `CLUSTER` implements INFO/NODES/SLOTS/SHARDS/LINKS/MYID/KEYSLOT/
+  COUNTKEYSINSLOT/GETKEYSINSLOT/ADDSLOTS/DELSLOTS/ADDSLOTSRANGE/
+  DELSLOTSRANGE/FLUSHSLOTS/SETSLOT (NODE/IMPORTING/MIGRATING/STABLE)/MEET/
+  FORGET/REPLICATE/REPLICAS/COUNT-FAILURE-REPORTS/FAILOVER [FORCE|TAKEOVER]/
+  RESET [HARD|SOFT]/SAVECONFIG/BUMPEPOCH/SET-CONFIG-EPOCH/HELP
+  (`MYSHARDID` does not exist in 7.0 and answers unknown-subcommand, as
+  Redis 7.0.15 does). Manual resharding works end to end
+  (SETSLOT IMPORTING/MIGRATING + `MIGRATE`, which uses `RESTORE-ASKING` in
+  cluster mode, + SETSLOT NODE, with `ASK` redirects meanwhile). The cluster
+  bus speaks Redis's binary protocol (RCmb v1: MEET/PING/PONG/FAIL/PUBLISH/
+  PUBLISHSHARD/FAILOVER_AUTH_REQUEST/ACK/UPDATE/MFSTART, gossip sections,
+  hostname extension): node discovery by MEET/gossip, PFAIL after
+  node-timeout, FAIL when a majority of slot-serving primaries report,
+  config-epoch propagation and slot UPDATEs, replica election with
+  rank-delayed auth requests and majority votes, manual `CLUSTER FAILOVER`
+  (MFSTART pause + offset catch-up), and the old primary rejoining as a
+  replica of the new one. Regular `PUBLISH` propagates over the bus to all
+  nodes, `SPUBLISH` to the slot owner's replicas. With `--tls-cluster yes`
+  (plus `--tls-replication yes`) the bus and replication run over TLS.
+  Verified in `tests/cluster.py` (134 checks), including interop with real
+  Redis 7.0.15: a mixed cluster of two bredis nodes and one Redis node
+  created by `redis-cli --cluster create`, passing `redis-cli --cluster
+  check`, and a bredis replica of a real Redis primary manually failing over
+  it (the real Redis old primary demoted and synced from bredis).
+  Honest limits: IPv4/localhost only, no DNS (announced hostnames are
+  carried and used for redirects, but dialing needs an IPv4 literal or
+  localhost); gossip sections carry up to 32 nodes, PFAIL nodes first
+  (Redis carries ~10%, minimum 3, plus PFAIL — wire-compatible, different
+  scaling); replica migration to orphaned primaries is not implemented
+  (`cluster-migration-barrier` is parsed but drives nothing;
+  `cluster-allow-replica-migration` governs the demote/re-point path);
+  mixed TLS-bus interop with real Redis is untested (TLS bus verified
+  bredis-to-bredis); large clusters, partitions beyond the minority rule,
+  and hostname-only addressing are untested.
+
 Still missing:
 
-- Cluster mode, Sentinel, modules, TLS. (`CLUSTER` and `MODULE` answer as Redis does with
-  cluster support disabled / no modules loaded, but there is no cluster mode or module API.)
-- Snapshots and log rewrites run on the serving thread, so clients wait meanwhile: about
-  0.1 s for a million small keys.
+- Modules are not supported in this release: `MODULE LIST` answers empty and
+  `MODULE LOAD`/`UNLOAD`/`LOADEX` return Redis's module-command-not-allowed
+  error. A Redis C-ABI module implementation is parked for a later release.
 - Scripts: no `cmsgpack`, `struct`, `loadstring` or RESP3. One that runs about five seconds is ended,
   keeping what it wrote so far; Redis would let it go on.
 - RDB files from Redis versions before 7.0 that hold ziplists are refused.

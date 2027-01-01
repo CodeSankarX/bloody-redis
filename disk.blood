@@ -2,6 +2,15 @@ namespace bredis
 
 priv const TRIM_MS: i64 = 10000
 
+/// The snapshot child: std has no `fork`, so the three calls the child
+/// machinery needs are bound here (granted in package.blood). `waitpid`,
+/// `kill`, `signal` and `_exit` come from `std.sys.ProcSys`.
+extern service ForkSys {
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    fn pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
+    fn close(fd: i32) -> i32 = "close";
+}
+
 /// The append-only log in use.
 pub linear struct Disk {
     log: Option<std.os.Fd>
@@ -10,8 +19,16 @@ pub linear struct Disk {
     size: u64 = 0
     /// The size right after the last rewrite.
     base: u64 = 0
+    /// Bytes in the incremental file being appended to.
+    incr: u64 = 0
     unsynced: bool = false
     synced_at: i64 = 0
+    /// Bumped whenever a fresh log replaces the old one, so a rewrite
+    /// child from before the change cannot swap its manifest in after.
+    gen: u64 = 0
+    /// The running rewrite's new sequence and the generation it started in.
+    rewrite_seq: u64 = 0
+    rewrite_gen: u64 = 0
 }
 
 priv fn in_dir(s: State, name: str) -> str { "${setting(s, "dir")}/$name" }
@@ -20,13 +37,21 @@ priv fn log_dir(s: State) -> str { in_dir(s, setting(s, "appenddirname")) }
 
 priv fn log_name(s: State, seq: u64, kind: str) -> str { "${setting(s, "appendfilename")}.$seq.$kind" }
 
+priv fn manifest_path(s: State) -> str { "${log_dir(s)}/${setting(s, "appendfilename")}.manifest" }
+
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bredis: $line") }
+
+/// Keeps the `INFO` mirrors of the log's sizes current.
+priv fn mirror_sizes(mut s: State, d: Disk) {
+    s.aof_size = d.size
+    s.aof_base = d.base
+}
 
 /// Loads what an earlier run saved and opens the log if it is on. False when something is there
 /// but can't be read: starting empty would later overwrite it.
 priv fn open_data(mut s: State, mut d: Disk) -> bool needs { lua.Host, std.sys.Fs, std.sys.Stdio } {
     let on = setting(s, "appendonly") == "yes"
-    let manifest = "${log_dir(s)}/${setting(s, "appendfilename")}.manifest"
+    let manifest = manifest_path(s)
     let dump = in_dir(s, setting(s, "dbfilename"))
     try {
         if on && std.sys.Fs.exists(manifest)? {
@@ -37,6 +62,7 @@ priv fn open_data(mut s: State, mut d: Disk) -> bool needs { lua.Host, std.sys.F
         }
         s.aof_on = on
         s.dirty = 0
+        mirror_sizes(mut s, d)
         true
     } catch {
         Corrupt { why } => {
@@ -51,6 +77,9 @@ priv fn open_data(mut s: State, mut d: Disk) -> bool needs { lua.Host, std.sys.F
 }
 
 /// Loads the files `manifest` lists and opens the last one to go on writing.
+/// A manifest left by a rewrite that was still running when the server
+/// stopped lists the old base and incremental files plus the new
+/// incremental one; replaying all of them in order is exactly right.
 priv fn load_log(mut s: State, mut d: Disk, manifest: Vec<u8>) needs { lua.Host, std.sys.Fs, std.sys.Stdio } fails { Corrupt, std.sys.IoError } {
     let last = ""
     let text = lossy(manifest)
@@ -69,6 +98,7 @@ priv fn load_log(mut s: State, mut d: Disk, manifest: Vec<u8>) needs { lua.Host,
         let good = replay(mut s, bytes)?
         d.size += good
         if files[i].1 == "b" { d.base = good }
+        if files[i].1 == "i" { d.incr = good }
         if good < bytes.len() {
             if i + 1 < files.len() || setting(s, "aof-load-truncated") != "yes" { fail Corrupt { why: "$path ends in the middle of a command" } }
             say("$path ended in the middle of a command; dropping its last ${bytes.len() - good} bytes")
@@ -88,6 +118,9 @@ priv fn replay(mut s: State, bytes: Vec<u8>) -> u64 needs { lua.Host } fails { C
     let at: u64 = 0
     if bytes.len() >= 5 && bytes[0..5].eq(b"REDIS") { at = load_snapshot(mut s, bytes)? }
     s.clients.push(Client { open: true, authed: true, pos: at, start: at })
+    // Replay is not client traffic: no cluster routing, no propagation.
+    let was_applying = s.applying_repl
+    s.applying_repl = true
     s.cid = s.clients.len() - 1
     let c = s.cid
     let good = at
@@ -109,13 +142,16 @@ priv fn replay(mut s: State, bytes: Vec<u8>) -> u64 needs { lua.Host } fails { C
             .Bad(why) => fail Corrupt { why: "the log is broken: $why" },
         }
     }
+    s.applying_repl = was_applying
     let _ = s.clients.try_pop()
     s.cid = 0
     good
 }
 
 /// Starts a new log: a snapshot of everything, and an empty file for what comes next. The
-/// manifest is replaced last, so a crash leaves the old log in force.
+/// manifest is replaced last, so a crash leaves the old log in force. This
+/// blocking form is for startup and for `CONFIG SET appendonly yes`;
+/// `BGREWRITEAOF` goes through the child in [[start_rewrite]].
 priv fn start_log(mut s: State, mut d: Disk) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = log_dir(s)
     std.sys.Fs.make_dir_all(dir)?
@@ -128,13 +164,16 @@ priv fn start_log(mut s: State, mut d: Disk) needs { std.sys.Fs } fails { std.sy
     let fd = std.sys.Fs.open("$dir/$incr", .Truncate)?
     errdefer std.sys.Fs.close_quiet(move fd)
     let manifest = "file $base seq $seq type b\nfile $incr seq $seq type i\n"
-    std.sys.Fs.write_durable("$dir/${setting(s, "appendfilename")}.manifest", manifest, .Ordered)?
+    std.sys.Fs.write_durable(manifest_path(s), manifest, .Ordered)?
     close_fd(std.mem.replace(mut d.log, .Some(move fd)))
     d.seq = seq
     d.size = b.len()
     d.base = b.len()
+    d.incr = 0
+    d.gen += 1
     s.aof.clear()
     s.aof_db = -1
+    mirror_sizes(mut s, d)
     if old > 0 {
         // Left behind, they only waste space.
         std.sys.Fs.remove("$dir/${log_name(s, old, "base.rdb")}") ?? ()
@@ -171,9 +210,11 @@ priv fn flush_log(mut s: State, mut d: Disk) -> bool needs { std.sys.Fs, std.sys
         }
         if always { std.sys.Fs.sync(fd, .Ordered)? }
         d.size += s.aof.len()
+        d.incr += s.aof.len()
         d.unsynced = !always
         s.aof.clear()
         s.aof_ok = true
+        mirror_sizes(mut s, d)
         refuse(mut s)
         true
     } catch {
@@ -186,19 +227,21 @@ priv fn flush_log(mut s: State, mut d: Disk) -> bool needs { std.sys.Fs, std.sys
     }
 }
 
-/// Turns writes away while the disk can't be written, as Redis does.
+/// Turns writes away while the disk can't be written, as Redis does: after
+/// a failed snapshot only when save points are configured and
+/// `stop-writes-on-bgsave-error` is on.
 priv fn refuse(mut s: State) {
     s.refuse = if !s.aof_ok {
         "MISCONF Errors writing to the AOF file: see the server's output"
-    } else if !s.save_ok && setting(s, "save").len() > 0 {
+    } else if !s.save_ok && setting(s, "save").len() > 0 && setting(s, "stop-writes-on-bgsave-error") == "yes" {
         "MISCONF Redis is configured to save RDB snapshots, but it's currently unable to persist to disk. Commands that may modify the data set are disabled, because this instance is configured to report errors during writes if RDB snapshotting fails (stop-writes-on-bgsave-error option). Please check the Redis logs for details about the RDB error."
     } else {
         ""
     }
 }
 
-// shortcut: snapshots and rewrites run on the serving thread, so clients wait while they are
-// written; fork or snapshot incrementally once datasets reach a few GB
+/// The blocking `SAVE`: writes the snapshot on the serving thread, as
+/// Redis's `SAVE` does. `BGSAVE` forks instead (see [[start_child]]).
 priv fn save(mut s: State) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let path = in_dir(s, setting(s, "dbfilename"))
     s.save_ok = try {
@@ -220,15 +263,455 @@ priv fn save(mut s: State) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     s.save_ok
 }
 
+// ---------- the snapshot child ----------
+//
+// `BGSAVE`, `BGREWRITEAOF` and a replication full sync fork one child at
+// a time, as Redis does. The child sees the dataset as of the fork
+// (copy-on-write), serialises it to a temp file, renames it into place
+// (for a full sync the parent reads the temp file instead), reports its
+// copy-on-write size and the snapshot size over a pipe, and `_exit`s: no
+// destructors, no socket cleanup, nothing of the server's runs in it.
+// The parent keeps serving, reaps the child with `waitpid(WNOHANG)` in
+// cron, and only then updates `LASTSAVE`/dirty accounting or swaps the
+// AOF manifest, so a failed child leaves the old files in force.
+//
+// AOF rewrite under concurrent writes: before forking, the parent
+// flushes the log buffer, creates the new incremental file, appends it
+// to the manifest (old base, old incremental, new incremental) and
+// switches appends to it. Writes during the rewrite land in the new
+// incremental file; the child writes the new base beside them. On
+// success the parent rewrites the manifest as new base + new
+// incremental and deletes the old files. A crash at any point replays
+// a manifest that covers every write: before the swap it is the
+// three-file form, after it the two-file form.
+
+priv fn child_busy(s: State) -> bool { s.child_pid > 0 }
+
+/// What the child measures before exiting: private-dirty pages from
+/// `/proc/self/smaps_rollup` (Linux), less the snapshot buffer itself,
+/// which Redis's streaming writer never holds. 0 where unreadable.
+priv fn cow_bytes(snap_len: u64) -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/self/smaps_rollup")? } catch { _ => return 0 }
+    for line in text.split("\n") {
+        if line.starts_with("Private_Dirty:") {
+            for w in words_of(line) {
+                if parse_u64(bytes_of(w)) is .Some(kb) {
+                    let bytes = kb * 1024
+                    return if bytes > snap_len { (bytes - snap_len) / 4096 * 4096 } else { 0 }
+                }
+            }
+        }
+    }
+    0
+}
+
+/// The child's whole life. Never returns: every path ends in `_exit`.
+priv fn child_work(s: State, tmp: str, final: str, cow_w: i32) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let code: i32 = 1
+    try {
+        let b = snapshot(s)
+        std.sys.Fs.write_durable(tmp, b.view_of(), .Ordered)?
+        if final.len() > 0 {
+            std.os.Libc.rename(tmp, final)?
+            // Land the rename itself, as write_durable lands its own.
+            let dir: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(setting(s, "dir"), .Read)?) } catch { _ => .None }
+            match move dir {
+                .Some(fd) => {
+                    std.sys.Fs.sync(fd, .Ordered) ?? ()
+                    std.sys.Fs.close_quiet(move fd)
+                },
+                .None => {},
+            }
+        }
+        let report = le_bytes(cow_bytes(b.len()))
+        report.push_u64_le(b.len())
+        let _ = std.os.Libc.write(cow_w, report) ?? 0
+        code = 0
+    } catch {
+        std.sys.IoError { kind, path } => say("snapshot child: can't write $path: $kind"),
+        std.os.Errno { code } => say("snapshot child: rename failed with errno $code"),
+    }
+    if code != 0 { std.sys.Fs.remove(tmp) ?? () }
+    provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+    std.os.exit(1)
+}
+
+/// Closes the child's copies of the server's sockets, so it holds neither
+/// the listening port nor any client connection if the parent dies.
+priv fn child_close_fds(io: Sockets, d: Disk, cow_r: i32) needs { ForkSys } {
+    let _ = ForkSys.close(cow_r)
+    if std.os.borrow_fd_opt(io.listener) is .Some(f) { let _ = ForkSys.close(f.raw_fd()) }
+    if std.os.borrow_fd_opt(io.tls_listener) is .Some(f) { let _ = ForkSys.close(f.raw_fd()) }
+    if std.os.borrow_fd_opt(io.unix) is .Some(f) { let _ = ForkSys.close(f.raw_fd()) }
+    if std.os.borrow_fd_opt(io.master) is .Some(f) { let _ = ForkSys.close(f.raw_fd()) }
+    if std.os.borrow_fd_opt(d.log) is .Some(f) { let _ = ForkSys.close(f.raw_fd()) }
+    for i in 0..io.fds.len() {
+        if std.os.borrow_fd_opt(io.fds[i]) is .Some(f) { let _ = ForkSys.close(f.raw_fd()) }
+    }
+    if std.os.borrow_fd_opt(io.bus_listener) is .Some(f) { let _ = ForkSys.close(f.raw_fd()) }
+    for i in 0..io.bus_fds.len() {
+        if std.os.borrow_fd_opt(io.bus_fds[i]) is .Some(f) { let _ = ForkSys.close(f.raw_fd()) }
+    }
+    for i in 0..io.sent_fds.len() {
+        if std.os.borrow_fd_opt(io.sent_fds[i]) is .Some(f) { let _ = ForkSys.close(f.raw_fd()) }
+    }
+}
+
+/// Prepares a rewrite's new incremental file and three-file manifest, and
+/// switches appends to it. False when the disk refuses; appends then stay
+/// on the old file and the old manifest stays in force.
+priv fn rewrite_setup(mut s: State, mut d: Disk) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    // Everything logged so far must be in the old incremental file before
+    // the snapshot is taken, or replay would apply it twice.
+    if !flush_log(mut s, mut d) { return false }
+    let dir = log_dir(s)
+    let seq = d.seq + 1
+    let incr = log_name(s, seq, "incr.aof")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let old = if std.sys.Fs.exists(manifest_path(s))? { lossy(std.sys.Fs.read(manifest_path(s))?) } else { "" }
+        let fd = std.sys.Fs.open("$dir/$incr", .Truncate)?
+        let manifest = "$old"
+        if manifest.len() > 0 && !manifest.ends_with("\n") { manifest.push("\n") }
+        manifest.push("file $incr seq $seq type i\n")
+        try { std.sys.Fs.write_durable(manifest_path(s), manifest, .Ordered)? } catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.remove("$dir/$incr") ?? ()
+                fail e
+            },
+        }
+        close_fd(std.mem.replace(mut d.log, .Some(move fd)))
+        d.seq = seq
+        d.rewrite_seq = seq
+        d.rewrite_gen = d.gen
+        d.incr = 0
+        s.aof_db = -1
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            say("can't rewrite the log: $path: $kind")
+            false
+        },
+    }
+}
+
+/// Forks the child for `kind` (1 save, 2 rewrite, 3 sync). The reply to
+/// the command that asked has usually already been sent, so a fork
+/// failure is reported through the status fields and the log, as a
+/// failed background save is in Redis once it is running.
+priv fn start_child(mut s: State, io: Sockets, mut d: Disk, kind: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, ForkSys } {
+    if child_busy(s) { return false }
+    let tmp = ""
+    let final = ""
+    if kind == 1 {
+        tmp = in_dir(s, "temp-${s.pid}.rdb")
+        final = in_dir(s, setting(s, "dbfilename"))
+    } else if kind == 2 {
+        if !rewrite_setup(mut s, mut d) {
+            s.aof_rewrite_ok = false
+            s.aof_rewrite_failures += 1
+            s.last_rewrite_secs = 0
+            s.rewrite_retry_at = s.now + 5000
+            return false
+        }
+        tmp = "${log_dir(s)}/${log_name(s, d.rewrite_seq, "base.rdb")}.tmp-${s.pid}"
+        final = "${log_dir(s)}/${log_name(s, d.rewrite_seq, "base.rdb")}"
+    } else {
+        tmp = in_dir(s, "temp-repl-${s.pid}.rdb")
+        s.sync_offset = s.repl_offset
+        let c = s.sync_client
+        if c >= 0 && c.to_u64() < s.clients.len() && s.clients[c.to_u64()].open && s.clients[c.to_u64()].id == s.sync_client_id {
+            s.backlog_active = true
+            s.clients[c.to_u64()].sync_pending = true
+            s.clients[c.to_u64()].sync_buf.clear()
+        }
+    }
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    tick(mut s)
+    let fork_at = s.now_us
+    let _ = try { ForkSys.pipe(mut pair)? } catch { _ => -1 }
+    let pid = if pair.read < 0 { -1 } else { try { ForkSys.fork()? } catch { _ => -1 } }
+    if pid == 0 {
+        // The child: drop the server's sockets, take the default signal
+        // dispositions back, write the snapshot, and _exit. Nothing here
+        // may return into the event loop.
+        child_close_fds(io, d, pair.read)
+        provide { std.sys.ProcSys } {
+            let _ = std.sys.ProcSys.signal(2, 0)
+            let _ = std.sys.ProcSys.signal(15, 0)
+        }
+        child_work(s, tmp, final, pair.write)
+        std.os.exit(1)
+    }
+    let _ = ForkSys.close(pair.write)
+    if pid < 0 {
+        let _ = ForkSys.close(pair.read)
+        say("can't fork a snapshot child")
+        child_failed(mut s, mut d, kind, 0)
+        return false
+    }
+    tick(mut s)
+    s.latest_fork_usec = std.num.max(s.now_us - fork_at, 0).to_u64()
+    s.total_forks += 1
+    s.child_pid = pid.to_i64()
+    s.child_kind = kind
+    s.child_started = s.now
+    s.child_dirty = s.dirty
+    s.child_tmp = tmp.clone()
+    s.child_cow_r = pair.read.to_i64()
+    if kind == 1 { s.bgsave_want = false; s.bgsave_scheduled = false }
+    if kind == 2 { s.rewrite_want = false; s.rewrite_scheduled = false }
+    if kind == 3 { s.sync_want = false }
+    true
+}
+
+/// A child that failed (or could not fork): status fields and write
+/// refusal follow Redis; the old files stay in force.
+priv fn child_failed(mut s: State, mut _d: Disk, kind: u64, secs: i64) needs { std.sys.Fs, std.sys.Stdio } {
+    if kind == 1 {
+        s.save_ok = false
+        s.last_bgsave_secs = secs
+        s.tried_save = s.now / 1000
+    } else if kind == 2 {
+        s.aof_rewrite_ok = false
+        s.aof_rewrite_failures += 1
+        s.last_rewrite_secs = secs
+        s.rewrite_retry_at = s.now + 5000
+        // The three-file manifest and the new incremental file stay: they
+        // are a correct log, just not a rewritten one.
+    } else {
+        say("full sync snapshot failed; dropping the replica")
+        drop_sync_client(mut s)
+    }
+    if s.child_tmp.len() > 0 { std.sys.Fs.remove(s.child_tmp) ?? () }
+    refuse(mut s)
+}
+
+/// The pending full-sync client is gone or its snapshot failed: close it
+/// so the replica reconnects and asks again.
+priv fn drop_sync_client(mut s: State) {
+    let c = s.sync_client
+    if c >= 0 && c.to_u64() < s.clients.len() && s.clients[c.to_u64()].id == s.sync_client_id {
+        s.clients[c.to_u64()].sync_pending = false
+        s.clients[c.to_u64()].sync_buf.clear()
+        s.clients[c.to_u64()].closing = true
+        s.flush.push(c.to_u64())
+    }
+    s.sync_client = -1
+}
+
+/// A rewrite child landed its base file: swap the manifest to new base +
+/// new incremental, then delete the files the old manifest listed.
+priv fn rewrite_done(mut s: State, mut d: Disk, base_size: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    if d.gen != d.rewrite_gen {
+        // A fresh log replaced this one meanwhile; the base is an orphan.
+        std.sys.Fs.remove("${log_dir(s)}/${log_name(s, d.rewrite_seq, "base.rdb")}") ?? ()
+        return
+    }
+    let dir = log_dir(s)
+    let base = log_name(s, d.rewrite_seq, "base.rdb")
+    let incr = log_name(s, d.rewrite_seq, "incr.aof")
+    let old = try { lossy(std.sys.Fs.read(manifest_path(s))?) } catch { _ => "" }
+    let manifest = "file $base seq ${d.rewrite_seq} type b\nfile $incr seq ${d.rewrite_seq} type i\n"
+    try { std.sys.Fs.write_durable(manifest_path(s), manifest, .Ordered)? } catch {
+        std.sys.IoError { kind, path } => {
+            // The three-file manifest still covers every write.
+            say("can't swap the log manifest: $path: $kind")
+            s.aof_rewrite_ok = false
+            s.aof_rewrite_failures += 1
+            return
+        },
+    }
+    if base_size > 0 { d.base = base_size }
+    d.size = d.base + d.incr
+    mirror_sizes(mut s, d)
+    for line in old.split("\n") {
+        let w = words_of(line)
+        if w.len() >= 6 && w[0] == "file" && w[1] != base && w[1] != incr && !w[1].contains("/") {
+            std.sys.Fs.remove("$dir/${w[1]}") ?? ()
+        }
+    }
+}
+
+/// A full-sync child landed its snapshot: send it, then everything that
+/// was written while it ran, and mark the client a replica.
+priv fn sync_done(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
+    let c = s.sync_client
+    let bytes = try { std.sys.Fs.read(s.child_tmp)? } catch {
+        std.sys.IoError { kind, path } => {
+            say("can't read the sync snapshot $path: $kind")
+            drop_sync_client(mut s)
+            return
+        },
+    }
+    std.sys.Fs.remove(s.child_tmp) ?? ()
+    if c < 0 || c.to_u64() >= s.clients.len() || !s.clients[c.to_u64()].open || s.clients[c.to_u64()].id != s.sync_client_id || !s.clients[c.to_u64()].sync_pending {
+        s.sync_client = -1
+        return
+    }
+    let i = c.to_u64()
+    if !s.sync_old { s.clients[i].outbox.push_str("+FULLRESYNC ${s.repl_id} ${s.sync_offset}\r\n") }
+    s.clients[i].outbox.push_str("$$${bytes.len()}\r\n")
+    s.clients[i].outbox.push_bytes(bytes)
+    s.clients[i].outbox.push_bytes(s.clients[i].sync_buf.view_of())
+    s.clients[i].sync_buf.clear()
+    s.clients[i].sync_pending = false
+    s.clients[i].is_replica = true
+    s.clients[i].repl_ack = s.repl_offset
+    s.clients[i].repl_since = s.now
+    s.clients[i].repl_last_ack_at = s.now
+    s.clients[i].name = bytes_of("replica")
+    s.sync_full += 1
+    s.repl_db = -1
+    if backlog_len(s) == 0 { s.backlog_first = s.repl_offset }
+    s.flush.push(i)
+    s.sync_client = -1
+}
+
+/// Reaps the child if it has finished (or waits for it when `block`).
+/// Completion updates the persistence accounting; failure leaves the
+/// old files in force and marks the status fields.
+priv fn reap_child(mut s: State, mut d: Disk, block: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, ForkSys } {
+    if !child_busy(s) { return false }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let got = -1
+    loop {
+        got = provide { std.sys.ProcSys } {
+            try { std.sys.ProcSys.wait(s.child_pid.to_i32(), mut status, if block { 0 } else { 1 })? } catch {
+                std.os.Errno { code } => if code == std.os.EINTR && block { -2 } else { -1 },
+            }
+        }
+        if got != -2 { break }
+    }
+    if got == 0 { return false }
+    // The child's report: copy-on-write bytes and snapshot size. It wrote
+    // before exiting, so this read ends at EOF.
+    let cow: u64 = 0
+    let snap_size: u64 = 0
+    if s.child_cow_r >= 0 {
+        let buf: Vec<u8> = Vec.filled(16, 0)
+        let have: u64 = 0
+        while have < 16 {
+            let n = try { std.os.Libc.read(s.child_cow_r.to_i32(), mut buf[have..16])? } catch { _ => 0 }
+            if n <= 0 { break }
+            have += n.to_u64()
+        }
+        if have >= 16 {
+            cow = std.bytes.load_u64_le(buf, 0)
+            snap_size = std.bytes.load_u64_le(buf, 8)
+        }
+        let _ = ForkSys.close(s.child_cow_r.to_i32())
+        s.child_cow_r = -1
+    }
+    let kind = s.child_kind
+    let secs = std.num.max((s.now - s.child_started) / 1000, 0)
+    let ok = got > 0 && status.value & 127 == 0 && status.value / 256 & 255 == 0
+    s.child_pid = 0
+    s.child_kind = 0
+    s.trim_due = true
+    if !ok {
+        if got > 0 { say("snapshot child exited with status ${status.value}") }
+        child_failed(mut s, mut d, kind, secs)
+        s.child_tmp = ""
+        return true
+    }
+    if kind == 1 {
+        s.save_ok = true
+        s.dirty_at_save = std.num.max(s.dirty_at_save, s.child_dirty)
+        s.last_save = s.now / 1000
+        s.saves += 1
+        s.last_bgsave_secs = secs
+        s.cow_rdb = cow
+        refuse(mut s)
+    } else if kind == 2 {
+        s.aof_rewrite_ok = true
+        s.aof_rewrites += 1
+        s.aof_rewrite_failures = 0
+        s.last_rewrite_secs = secs
+        s.cow_aof = cow
+        rewrite_done(mut s, mut d, snap_size)
+    } else {
+        s.cow_rdb = cow
+        sync_done(mut s)
+    }
+    s.child_tmp = ""
+    true
+}
+
+/// Kills the child and reaps it, for shutdown: no snapshot may land
+/// after the server has gone.
+priv fn kill_child(mut s: State, mut d: Disk) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, ForkSys } {
+    if !child_busy(s) { return }
+    provide { std.sys.ProcSys } { let _ = std.sys.ProcSys.kill(s.child_pid.to_i32(), 9) }
+    let _ = reap_child(mut s, mut d, true)
+}
+
+/// Starts the next queued fork, first asked first, when no child runs.
+priv fn start_pending(mut s: State, io: Sockets, mut d: Disk) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, ForkSys } {
+    if child_busy(s) { return }
+    if s.sync_want {
+        let c = s.sync_client
+        if c >= 0 && c.to_u64() < s.clients.len() && s.clients[c.to_u64()].open && s.clients[c.to_u64()].id == s.sync_client_id {
+            let _ = start_child(mut s, io, mut d, 3)
+            return
+        }
+        s.sync_want = false
+        s.sync_client = -1
+    }
+    if s.bgsave_want && (!s.rewrite_want || s.bgsave_order <= s.rewrite_order) {
+        let _ = start_child(mut s, io, mut d, 1)
+        return
+    }
+    if s.rewrite_want {
+        let _ = start_child(mut s, io, mut d, 2)
+        return
+    }
+    if s.bgsave_scheduled {
+        let _ = start_child(mut s, io, mut d, 1)
+        return
+    }
+    if s.rewrite_scheduled {
+        let _ = start_child(mut s, io, mut d, 2)
+    }
+}
+
 /// Does what the last command asked of the event loop, and answers it. False to stop serving.
-priv fn perform(mut s: State, mut d: Disk) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Net } {
+priv fn perform(mut s: State, mut io: Sockets, mut d: Disk) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, ForkSys, SslSys } {
     let ask = std.mem.replace(mut s.ask, .Nothing)
     let c = s.cid
     match ask {
         .Nothing => {},
-        .Save => s.clients[c].outbox.push_str(if save(mut s) { "+OK\r\n" } else { "-ERR\r\n" }),
+        .Save => {
+            // `SAVE` during a background save is refused by the command
+            // handler, as Redis refuses it; a queued fork is superseded.
+            s.bgsave_want = false
+            s.bgsave_scheduled = false
+            s.clients[c].outbox.push_str(if save(mut s) { "+OK\r\n" } else { "-ERR\r\n" })
+        },
         .Configure => {
-            repl_config_sync(mut s)
+            // A tls-* set is validated here, before its reply flushes:
+            // building the new contexts either swaps them in or the
+            // settings revert and the +OK becomes Redis's error.
+            if s.tls_old.len() > 0 {
+                match tls_reconfigure(mut s, mut io) {
+                    .Ok(_) => {},
+                    .Err(why) => {
+                        for old in s.tls_old { s.config.insert(old.0.clone(), old.1.clone()) }
+                        say("unable to update TLS configuration: $why")
+                        if c < s.clients.len() && s.clients[c].open {
+                            let out = s.clients[c].outbox.view_of()
+                            if out.len() >= 5 && out[out.len() - 5..].eq(b"+OK\r\n") {
+                                s.clients[c].outbox.truncate(out.len() - 5)
+                                let clean = why.replace("\r", " ").replace("\n", " ")
+                                s.clients[c].outbox.push_str("-ERR CONFIG SET failed (possibly related to argument 'tls-cert-file') - Unable to update TLS configuration: $clean\r\n")
+                            }
+                        }
+                    },
+                }
+                s.tls_old.clear()
+            }
+            if !s.cl_enabled { repl_config_sync(mut s) }
             let on = setting(s, "appendonly") == "yes"
             if on != s.aof_on {
                 s.aof_on = on
@@ -237,9 +720,24 @@ priv fn perform(mut s: State, mut d: Disk) -> bool needs { std.sys.Fs, std.sys.S
                     close_fd(std.mem.replace(mut d.log, .None))
                 }
             }
+            refuse(mut s)
         },
         .Migrate => do_migrate(mut s),
+        .ClusterSave => {
+            let ok = cl_save_config(mut s)
+            if c < s.clients.len() && s.clients[c].open {
+                s.clients[c].outbox.push_str(if ok { "+OK\r\n" } else { "-ERR error saving the cluster node config\r\n" })
+            }
+        },
         .Shutdown { save: wanted } => {
+            // No child may land a snapshot after shutdown, and a queued
+            // fork must not start: kill and reap first, then save.
+            s.bgsave_want = false
+            s.rewrite_want = false
+            s.bgsave_scheduled = false
+            s.rewrite_scheduled = false
+            s.sync_want = false
+            kill_child(mut s, mut d)
             if wanted && !save(mut s) {
                 if c < s.clients.len() { s.clients[c].outbox.push_str("-ERR Errors trying to SHUTDOWN. Check logs.\r\n") }
                 return true
@@ -252,7 +750,14 @@ priv fn perform(mut s: State, mut d: Disk) -> bool needs { std.sys.Fs, std.sys.S
     true
 }
 
+/// The blocking rewrite for `CONFIG SET appendonly yes`. While a child
+/// runs it would race the child's files, so the request is queued as a
+/// background rewrite instead (the log is already being written).
 priv fn rewrite_log(mut s: State, mut d: Disk) needs { std.sys.Fs, std.sys.Stdio } {
+    if child_busy(s) || s.rewrite_want {
+        s.rewrite_scheduled = true
+        return
+    }
     try { start_log(mut s, mut d)? } catch {
         std.sys.IoError { kind, path } => say("can't rewrite the log: $path: $kind"),
     }
@@ -264,18 +769,26 @@ priv fn sync_log(mut d: Disk) needs { std.sys.Fs } {
     d.unsynced = false
 }
 
-/// The saves and rewrites commands asked for with `BGSAVE` and `BGREWRITEAOF`.
-priv fn later(mut s: State, mut d: Disk) needs { std.sys.Fs, std.sys.Stdio } {
-    if s.save_soon { let _ = save(mut s) }
-    if s.rewrite_soon { rewrite_log(mut s, mut d) }
+/// Forks whatever `BGSAVE`, `BGREWRITEAOF` or a full sync asked for, once
+/// the running commands are answered.
+priv fn later(mut s: State, io: Sockets, mut d: Disk) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, ForkSys } {
     s.save_soon = false
     s.rewrite_soon = false
+    let _ = reap_child(mut s, mut d, false)
+    start_pending(mut s, io, mut d)
     s.trim_due = true
 }
 
 /// Ten times a second: expiry, idle clients, save points and the log's upkeep.
-priv fn cron(mut s: State, mut d: Disk) needs { std.sys.Fs, lua.Host } {
+priv fn cron(mut s: State, io: Sockets, mut d: Disk) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, lua.Host, ForkSys, std.sys.Process } {
+    let _ = reap_child(mut s, mut d, false)
     repl_cron(mut s)
+    sentinel_cron(mut s)
+    cl_cron(mut s)
+    if s.sent_log.len() > 0 {
+        let lines = std.mem.take(mut s.sent_log)
+        for line in lines { say(line) }
+    }
     replay_paused(mut s)
     // A replica does not expire keys itself; the primary sends DEL.
     if s.master_host.len() == 0 { sweep(mut s) }
@@ -295,23 +808,38 @@ priv fn cron(mut s: State, mut d: Disk) needs { std.sys.Fs, lua.Host } {
             }
         }
     }
+    // Save points fork a background save, as Redis's do. While a child
+    // runs (or one is queued) the next cron re-checks, so a save point
+    // that falls during a rewrite is taken right after it.
     let changes = s.dirty - s.dirty_at_save
-    if changes > 0 && (s.save_ok || s.now / 1000 - s.tried_save >= 5) {
+    if changes > 0 && !child_busy(s) && !s.bgsave_want && !s.bgsave_scheduled && (s.save_ok || s.now / 1000 - s.tried_save >= 5) {
         let secs = s.now / 1000 - s.last_save
         for p in save_points(setting(s, "save")) ?? [] {
             if changes >= p.1 && secs >= p.0 {
-                s.save_soon = true
+                s.bgsave_want = true
+                s.want_order += 1
+                s.bgsave_order = s.want_order
                 break
             }
         }
     }
-    if !s.aof_on { return }
-    if d.unsynced && s.now - d.synced_at >= 1000 && setting(s, "appendfsync") == "everysec" {
-        d.synced_at = s.now
-        sync_log(mut d)
+    if s.aof_on {
+        if d.unsynced && s.now - d.synced_at >= 1000 && setting(s, "appendfsync") == "everysec" {
+            d.synced_at = s.now
+            sync_log(mut d)
+        }
+        let pct = limit_of(s, "auto-aof-rewrite-percentage")
+        if pct > 0 && s.now >= s.rewrite_retry_at && d.size > limit_of(s, "auto-aof-rewrite-min-size") && d.size - d.base >= d.base * pct / 100 && !s.rewrite_want && !s.rewrite_scheduled {
+            if child_busy(s) && s.child_kind != 2 {
+                s.rewrite_scheduled = true
+            } else if !child_busy(s) {
+                s.rewrite_want = true
+                s.want_order += 1
+                s.rewrite_order = s.want_order
+            }
+        }
     }
-    let pct = limit_of(s, "auto-aof-rewrite-percentage")
-    if pct > 0 && d.size > limit_of(s, "auto-aof-rewrite-min-size") && d.size - d.base >= d.base * pct / 100 { s.rewrite_soon = true }
+    start_pending(mut s, io, mut d)
 }
 
 /// Returns freed memory to the system, at most every ten seconds and only if something ran since:
