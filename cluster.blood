@@ -1,0 +1,2350 @@
+namespace bredis
+
+// Cluster mode (`--cluster-enabled yes`): hash slots, MOVED/ASK
+// redirection, the Redis cluster bus (binary gossip protocol, wire
+// compatible with Redis 7.0: "RCmb" header, PING/PONG/MEET/FAIL/
+// PUBLISH/PUBLISHSHARD/FAILOVER_AUTH_REQUEST/ACK/UPDATE/MFSTART),
+// failure detection (PFAIL -> FAIL by majority of slot-serving
+// primaries), replica election and manual failover, and nodes.conf
+// persistence in Redis's own format.
+//
+// Sockets live in the event loop (main.blood) like Sentinel's links:
+// one outbound link per known node plus accepted inbound links, each
+// with inbox/outbox here. Command handlers and cron only queue bytes;
+// housekeeping dials, flushes and writes nodes.conf.
+//
+// Deliberate simplifications, documented in README: gossip sections
+// carry up to 32 nodes (Redis ~10%, min 3, plus all PFAIL); a node
+// that stops claiming a slot keeps it bound until reassigned, as
+// Redis does (owner_not_claiming); replica migration to orphaned
+// primaries is not done (cluster-allow-replica-migration governs the
+// demote-to-replica path, as in Redis); IPv4/localhost only.
+
+pub const CL_SLOTS: u64 = 16384
+pub const CL_MASTER: u64 = 1
+pub const CL_SLAVE: u64 = 2
+pub const CL_PFAIL: u64 = 4
+pub const CL_FAIL: u64 = 8
+pub const CL_MYSELF: u64 = 16
+pub const CL_HANDSHAKE: u64 = 32
+pub const CL_NOADDR: u64 = 64
+pub const CL_MEET: u64 = 128
+pub const CL_MIGRATE_TO: u64 = 256
+pub const CL_NOFAILOVER: u64 = 512
+
+/// Bus message types, as on the wire.
+pub const CL_PING: u64 = 0
+pub const CL_PONG: u64 = 1
+pub const CL_MEET_MSG: u64 = 2
+pub const CL_FAIL_MSG: u64 = 3
+pub const CL_PUBLISH_MSG: u64 = 4
+pub const CL_AUTH_REQ: u64 = 5
+pub const CL_AUTH_ACK: u64 = 6
+pub const CL_UPDATE_MSG: u64 = 7
+pub const CL_MFSTART: u64 = 8
+pub const CL_MODULE_MSG: u64 = 9
+pub const CL_PUBLISHSHARD_MSG: u64 = 10
+
+/// Header size before the data union; gossip entry size. See cluster.h.
+priv const CL_HDR: u64 = 2256
+priv const CL_GOSSIP: u64 = 104
+
+pub struct ClNode {
+    id: str = ""
+    ip: str = ""
+    hostname: str = ""
+    port: u64 = 0
+    pport: u64 = 0
+    cport: u64 = 0
+    flags: u64 = 0
+    epoch: u64 = 0
+    /// Slot bitmap, 2048 bytes, bit `slot & 7` of byte `slot >> 3`
+    /// (the cluster bus / Redis in-memory layout).
+    slots: Vec<u8> = []
+    numslots: u64 = 0
+    /// Primary node id when this node is a replica, else "".
+    slaveof: str = ""
+    ping_sent: i64 = 0
+    pong_received: i64 = 0
+    data_received: i64 = 0
+    fail_time: i64 = 0
+    voted_time: i64 = 0
+    repl_offset: u64 = 0
+    created: i64 = 0
+    /// Failure reports: (reporter node id, when), pruned by validity.
+    reports: Vec<(str, i64)> = []
+    /// Outbound / inbound bus link index, -1 for none.
+    link: i64 = -1
+    inbound: i64 = -1
+    retry_at: i64 = 0
+    gone: bool = false
+}
+
+/// One cluster bus connection. The socket itself is the event loop's.
+pub struct ClLink {
+    /// Node index this link talks to, -1 until identified (inbound).
+    node: i64 = -1
+    inbound: bool = false
+    connected: bool = false
+    want_close: bool = false
+    created: i64 = 0
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    tls: bool = false
+    tls_hs: bool = false
+    tls_want: u8 = 0
+    poll_want: u8 = 0
+    hs_deadline: i64 = 0
+    peer_ip: str = ""
+}
+
+// ---------- hash slots ----------
+
+/// CRC16/XMODEM table entry, computed on the fly (poly 0x1021).
+priv fn crc16_byte(crc: u64, b: u8) -> u64 {
+    let c = crc ^ (b.to_u64() << 8)
+    for _ in 0..8 {
+        c = if c & 0x8000 != 0 { ((c << 1) ^ 0x1021) & 0xffff } else { (c << 1) & 0xffff }
+    }
+    c
+}
+
+/// The hash slot of `key`: CRC16 of the `{tag}` part when a non-empty
+/// tag is present, else of the whole key, modulo 16384.
+priv fn key_slot(key: [u8]) -> u64 {
+    let from: u64 = 0
+    let to: u64 = key.len()
+    let open: i64 = -1
+    for i in 0..key.len() {
+        if key[i] == '{' { open = i.to_i64(); break }
+    }
+    if open >= 0 {
+        for i in open.to_u64() + 1..key.len() {
+            if key[i] == '}' {
+                if i > open.to_u64() + 1 {
+                    from = open.to_u64() + 1
+                    to = i
+                }
+                break
+            }
+        }
+    }
+    let crc: u64 = 0
+    for i in from..to { crc = crc16_byte(crc, key[i]) }
+    crc & 16383
+}
+
+test "keyslot known values" {
+    assert key_slot(b"foo") == 12182
+    assert key_slot(b"{user1000}.followers") == 3443
+    assert key_slot(b"{user1000}.following") == 3443
+    assert key_slot(b"{}") == key_slot(b"{}")
+    assert key_slot(b"a{b}c") == key_slot(b"b")
+    assert key_slot(b"") == 0
+}
+
+// ---------- node table helpers ----------
+
+priv fn cl_me(s: State) -> u64 { s.cl_me }
+
+priv fn cl_node(s: State, id: str) -> Option<u64> {
+    for i in 0..s.cl_nodes.len() {
+        if !s.cl_nodes[i].gone && s.cl_nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cl_is_master(s: State, i: u64) -> bool { s.cl_nodes[i].flags & CL_MASTER != 0 }
+priv fn cl_is_slave(s: State, i: u64) -> bool { s.cl_nodes[i].flags & CL_SLAVE != 0 }
+
+priv fn slot_bit(slots: Vec<u8>, slot: u64) -> bool {
+    slots.len() == 2048 && slots[slot >> 3] & (1 << (slot & 7)).to_u8() != 0
+}
+
+priv fn slot_set(mut slots: Vec<u8>, slot: u64, on: bool) {
+    if slots.len() != 2048 { return }
+    let bit = (1 << (slot & 7)).to_u8()
+    if on { slots[slot >> 3] |= bit } else { slots[slot >> 3] &= ~bit }
+}
+
+priv fn count_bits(slots: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    for b in slots {
+        let x = b
+        while x != 0 {
+            n += (x & 1).to_u64()
+            x >>= 1
+        }
+    }
+    n
+}
+
+/// Rebuilds the slot -> owner map and per-node slot counts.
+priv fn cl_rebuild_owners(mut s: State) {
+    for j in 0..CL_SLOTS { s.cl_owner[j] = -1 }
+    for i in 0..s.cl_nodes.len() {
+        if s.cl_nodes[i].gone { continue }
+        s.cl_nodes[i].numslots = count_bits(s.cl_nodes[i].slots)
+        if !cl_is_master(s, i) { continue }
+        for slot in 0..CL_SLOTS {
+            if slot_bit(s.cl_nodes[i].slots, slot) { s.cl_owner[slot] = i.to_i64() }
+        }
+    }
+}
+
+priv fn cl_timeout(s: State) -> i64 {
+    std.num.max(limit_of(s, "cluster-node-timeout").to_i64(), 1)
+}
+
+/// Announced ports, following Redis's deriveAnnouncedPorts.
+priv fn cl_announced(s: State) -> (u64, u64, u64) {
+    let tls_cluster = setting(s, "tls-cluster") == "yes"
+    let base = if tls_cluster { limit_of(s, "tls-port") } else { s.port }
+    let port = base
+    let pport: u64 = if tls_cluster { s.port } else { 0 }
+    let cport = if limit_of(s, "cluster-port") > 0 { limit_of(s, "cluster-port") } else { base + 10000 }
+    if tls_cluster && limit_of(s, "cluster-announce-tls-port") > 0 {
+        port = limit_of(s, "cluster-announce-tls-port")
+        pport = limit_of(s, "cluster-announce-port")
+    } else if limit_of(s, "cluster-announce-port") > 0 {
+        port = limit_of(s, "cluster-announce-port")
+    }
+    if limit_of(s, "cluster-announce-bus-port") > 0 {
+        cport = limit_of(s, "cluster-announce-bus-port")
+    }
+    (port, pport, cport)
+}
+
+/// The bus port we actually listen on (announce-bus-port only changes
+/// what we advertise, as in Redis).
+priv fn cl_bus_port(s: State) -> u64 {
+    if limit_of(s, "cluster-port") > 0 { return limit_of(s, "cluster-port") }
+    let base = if setting(s, "tls-cluster") == "yes" { limit_of(s, "tls-port") } else { s.port }
+    base + 10000
+}
+
+/// Keeps my own node entry in step with the cluster-* settings.
+priv fn cl_update_myself(mut s: State) {
+    if !s.cl_enabled { return }
+    let me = s.cl_me
+    let (port, pport, cport) = cl_announced(s)
+    s.cl_nodes[me].port = port
+    s.cl_nodes[me].pport = pport
+    s.cl_nodes[me].cport = cport
+    let ip = setting(s, "cluster-announce-ip")
+    s.cl_nodes[me].ip = if ip.len() > 0 { ip } else { "127.0.0.1" }
+    s.cl_nodes[me].hostname = setting(s, "cluster-announce-hostname")
+    if setting(s, "cluster-replica-no-failover") == "yes" {
+        s.cl_nodes[me].flags |= CL_NOFAILOVER
+    } else {
+        s.cl_nodes[me].flags &= ~CL_NOFAILOVER
+    }
+}
+
+/// Preferred endpoint for MOVED/ASK/SLOTS, per
+/// cluster-preferred-endpoint-type.
+priv fn cl_endpoint(s: State, i: u64) -> str {
+    match setting(s, "cluster-preferred-endpoint-type") {
+        "hostname" => if s.cl_nodes[i].hostname.len() > 0 { s.cl_nodes[i].hostname.clone() } else { s.cl_nodes[i].ip.clone() },
+        "unknown-endpoint" => if s.cl_nodes[i].ip.len() > 0 { s.cl_nodes[i].ip.clone() } else { "?".clone() },
+        _ => s.cl_nodes[i].ip.clone(),
+    }
+}
+
+/// The port a redirect should name for the running client: the
+/// plaintext port when the cluster is TLS but this client is not.
+priv fn cl_redirect_port(s: State, i: u64) -> u64 {
+    let use_pport = setting(s, "tls-cluster") == "yes"
+        && s.cid < s.clients.len() && !s.clients[s.cid].tls
+    if use_pport && s.cl_nodes[i].pport > 0 { s.cl_nodes[i].pport } else { s.cl_nodes[i].port }
+}
+
+/// Recomputes cluster_state / size, as clusterUpdateState does
+/// (minority-partition and full-coverage rules; the writable delay
+/// after boot is kept, the rejoin delay is not).
+priv fn cl_update_state(mut s: State) {
+    if !s.cl_enabled { return }
+    let ok = true
+    if setting(s, "cluster-require-full-coverage") == "yes" {
+        for slot in 0..CL_SLOTS {
+            let o = s.cl_owner[slot]
+            if o < 0 || s.cl_nodes[o.to_u64()].flags & CL_FAIL != 0 {
+                ok = false
+                break
+            }
+        }
+    }
+    let size: u64 = 0
+    let reachable: u64 = 0
+    for i in 0..s.cl_nodes.len() {
+        if s.cl_nodes[i].gone { continue }
+        if cl_is_master(s, i) && s.cl_nodes[i].numslots > 0 {
+            size += 1
+            if s.cl_nodes[i].flags & (CL_FAIL | CL_PFAIL) == 0 { reachable += 1 }
+        }
+    }
+    s.cl_size = size
+    if reachable < size / 2 + 1 {
+        ok = false
+        if s.cl_minority_since == 0 { s.cl_minority_since = s.now }
+    } else {
+        s.cl_minority_since = 0
+    }
+    // A master that just booted waits CLUSTER_WRITABLE_DELAY (2s)
+    // before calling the state ok, giving the cluster a chance to
+    // reconfigure it first.
+    if ok && !s.cl_state_ok && cl_is_master(s, s.cl_me) && s.now - s.cl_started < 2000 {
+        return
+    }
+    s.cl_state_ok = ok
+}
+
+priv fn cl_mark_dirty(mut s: State) {
+    s.cl_save_want = true
+    cl_update_state(mut s)
+}
+
+/// Adds a node (or returns the existing index). `flags` as given.
+priv fn cl_add_node(mut s: State, id: str, ip: str, port: u64, cport: u64, flags: u64) -> u64 {
+    if cl_node(s, id) is .Some(i) { return i }
+    s.cl_nodes.push(ClNode {
+        id: id.clone(), ip: ip.clone(), port, cport, flags,
+        slots: Vec.filled(2048, 0), created: s.now,
+        data_received: s.now, pong_received: s.now,
+    })
+    s.cl_nodes.len() - 1
+}
+
+/// Forgets node `i`: closes its links, unassigns its slots, clears
+/// migrating/importing references. The entry stays as a tombstone.
+priv fn cl_del_node(mut s: State, i: u64) {
+    for li in [s.cl_nodes[i].link, s.cl_nodes[i].inbound] {
+        if li >= 0 && li.to_u64() < s.cl_links.len() {
+            s.cl_links[li.to_u64()].want_close = true
+            s.cl_links[li.to_u64()].node = -1
+        }
+    }
+    s.cl_nodes[i].link = -1
+    s.cl_nodes[i].inbound = -1
+    s.cl_nodes[i].gone = true
+    s.cl_nodes[i].slots = Vec.filled(2048, 0)
+    s.cl_nodes[i].numslots = 0
+    for slot in 0..CL_SLOTS {
+        if s.cl_migrating[slot] == i.to_i64() { s.cl_migrating[slot] = -1 }
+        if s.cl_importing[slot] == i.to_i64() { s.cl_importing[slot] = -1 }
+    }
+    cl_rebuild_owners(mut s)
+    cl_mark_dirty(mut s)
+}
+
+priv fn cl_blacklisted(s: State, id: str) -> bool {
+    for b in s.cl_blacklist {
+        if b.0 == id && b.1 > s.now { return true }
+    }
+    false
+}
+
+// ---------- node description (CLUSTER NODES / nodes.conf) ----------
+
+priv fn cl_flags_word(s: State, i: u64) -> str {
+    let f = s.cl_nodes[i].flags
+    let out = ""
+    if f & CL_MYSELF != 0 { out.push("myself,") }
+    if f & CL_MASTER != 0 { out.push("master,") }
+    if f & CL_SLAVE != 0 { out.push("slave,") }
+    if f & CL_PFAIL != 0 { out.push("fail?,") }
+    if f & CL_FAIL != 0 { out.push("fail,") }
+    if f & CL_HANDSHAKE != 0 { out.push("handshake,") }
+    if f & CL_NOADDR != 0 { out.push("noaddr,") }
+    if f & CL_NOFAILOVER != 0 { out.push("nofailover,") }
+    if out.len() == 0 { return "noflags".clone() }
+    out[0..out.len() - 1].clone()
+}
+
+/// Slot ranges of node `i` as `0-5460 5462` text ("" when none).
+priv fn cl_slot_ranges(s: State, i: u64) -> str {
+    let out = ""
+    let slot: u64 = 0
+    while slot < CL_SLOTS {
+        if !slot_bit(s.cl_nodes[i].slots, slot) {
+            slot += 1
+            continue
+        }
+        let start = slot
+        while slot < CL_SLOTS && slot_bit(s.cl_nodes[i].slots, slot) { slot += 1 }
+        let end = slot - 1
+        if out.len() > 0 { out.push(" ") }
+        if start == end { out.push("$start") } else { out.push("$start-$end") }
+    }
+    out
+}
+
+priv fn cl_node_line(s: State, i: u64, use_pport: bool) -> str {
+    let n = s.cl_nodes[i]
+    let port = if use_pport && n.pport > 0 { n.pport } else { n.port }
+    let addr = if n.flags & CL_NOADDR != 0 {
+        ":0@0".clone()
+    } else if n.hostname.len() > 0 {
+        "${n.ip}:$port@${n.cport},${n.hostname}"
+    } else {
+        "${n.ip}:$port@${n.cport}"
+    }
+    let master = if n.slaveof.len() > 0 { n.slaveof.clone() } else { "-".clone() }
+    let link = if i == s.cl_me || n.link >= 0 || n.inbound >= 0 { "connected" } else { "disconnected" }
+    let ping = if i == s.cl_me { 0 } else { n.ping_sent }
+    let pong = if i == s.cl_me { 0 } else { n.pong_received }
+    let out = "${n.id} $addr ${cl_flags_word(s, i)} $master $ping $pong ${n.epoch} $link"
+    let ranges = cl_slot_ranges(s, i)
+    if ranges.len() > 0 { out.push(" $ranges") }
+    if i == s.cl_me {
+        for slot in 0..CL_SLOTS {
+            if s.cl_migrating[slot] >= 0 {
+                out.push(" [$slot->-${s.cl_nodes[s.cl_migrating[slot].to_u64()].id}]")
+            }
+            if s.cl_importing[slot] >= 0 {
+                out.push(" [$slot-<-${s.cl_nodes[s.cl_importing[slot].to_u64()].id}]")
+            }
+        }
+    }
+    out
+}
+
+priv fn cl_nodes_text(s: State, use_pport: bool) -> str {
+    let out = ""
+    for i in 0..s.cl_nodes.len() {
+        if s.cl_nodes[i].gone { continue }
+        out.push("${cl_node_line(s, i, use_pport)}\n")
+    }
+    out
+}
+
+// ---------- CLUSTER INFO / SLOTS / SHARDS / LINKS ----------
+
+priv fn cl_info_text(s: State) -> str {
+    let assigned: u64 = 0
+    let ok: u64 = 0
+    let pfail: u64 = 0
+    let fail: u64 = 0
+    for slot in 0..CL_SLOTS {
+        let o = s.cl_owner[slot]
+        if o < 0 { continue }
+        assigned += 1
+        let f = s.cl_nodes[o.to_u64()].flags
+        if f & CL_FAIL != 0 { fail += 1 }
+        else if f & CL_PFAIL != 0 { pfail += 1 }
+        else { ok += 1 }
+    }
+    let known: u64 = 0
+    for n in s.cl_nodes { if !n.gone { known += 1 } }
+    let out = "cluster_state:${if s.cl_state_ok { "ok" } else { "fail" }}\r\n"
+    out.push("cluster_slots_assigned:$assigned\r\n")
+    out.push("cluster_slots_ok:$ok\r\n")
+    out.push("cluster_slots_pfail:$pfail\r\n")
+    out.push("cluster_slots_fail:$fail\r\n")
+    out.push("cluster_known_nodes:$known\r\n")
+    out.push("cluster_size:${s.cl_size}\r\n")
+    out.push("cluster_current_epoch:${s.cl_current_epoch}\r\n")
+    out.push("cluster_my_epoch:${s.cl_nodes[s.cl_me].epoch}\r\n")
+    let names = ["ping", "pong", "meet", "fail", "publish", "failover_auth_request",
+        "failover_auth_ack", "update", "mfstart", "module", "publishshard"]
+    let sent_total: u64 = 0
+    let recv_total: u64 = 0
+    for t in 0..11 {
+        if s.cl_sent[t] > 0 { out.push("cluster_stats_messages_${names[t]}_sent:${s.cl_sent[t]}\r\n") }
+        sent_total += s.cl_sent[t]
+    }
+    out.push("cluster_stats_messages_sent:$sent_total\r\n")
+    for t in 0..11 {
+        if s.cl_received[t] > 0 { out.push("cluster_stats_messages_${names[t]}_received:${s.cl_received[t]}\r\n") }
+        recv_total += s.cl_received[t]
+    }
+    out.push("cluster_stats_messages_received:$recv_total\r\n")
+    out.push("total_cluster_links_buffer_limit_exceeded:0\r\n")
+    out
+}
+
+/// Replicas of master `i` (node indices).
+priv fn cl_replicas_of(s: State, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in 0..s.cl_nodes.len() {
+        if !s.cl_nodes[j].gone && cl_is_slave(s, j) && s.cl_nodes[j].slaveof == s.cl_nodes[i].id {
+            out.push(j)
+        }
+    }
+    out
+}
+
+priv fn cl_slots_reply(mut s: State, mut r: Reply) {
+    // One entry per (owner, contiguous range).
+    let entries: Vec<(u64, u64, u64)> = []
+    let slot: u64 = 0
+    while slot < CL_SLOTS {
+        let o = s.cl_owner[slot]
+        if o < 0 {
+            slot += 1
+            continue
+        }
+        let start = slot
+        while slot < CL_SLOTS && s.cl_owner[slot] == o { slot += 1 }
+        entries.push((start, slot - 1, o.to_u64()))
+    }
+    r.array(entries.len())
+    for e in entries {
+        let reps = cl_replicas_of(s, e.2)
+        r.array(2 + 1 + reps.len())
+        r.count(e.0)
+        r.count(e.1)
+        for node in [e.2] {
+            r.array(4)
+            r.text(cl_endpoint(s, node))
+            r.count(cl_redirect_port(s, node))
+            r.text(s.cl_nodes[node].id)
+            r.text(s.cl_nodes[node].hostname)
+        }
+        for node in reps {
+            r.array(4)
+            r.text(cl_endpoint(s, node))
+            r.count(cl_redirect_port(s, node))
+            r.text(s.cl_nodes[node].id)
+            r.text(s.cl_nodes[node].hostname)
+        }
+    }
+}
+
+priv fn cl_shards_reply(mut s: State, mut r: Reply) {
+    let masters: Vec<u64> = []
+    for i in 0..s.cl_nodes.len() {
+        if !s.cl_nodes[i].gone && cl_is_master(s, i) && s.cl_nodes[i].numslots > 0 {
+            masters.push(i)
+        }
+    }
+    r.array(masters.len())
+    for m in masters {
+        r.map(2)
+        r.text("slots")
+        let ranges: Vec<(u64, u64)> = []
+        let slot: u64 = 0
+        while slot < CL_SLOTS {
+            if s.cl_owner[slot] != m.to_i64() {
+                slot += 1
+                continue
+            }
+            let start = slot
+            while slot < CL_SLOTS && s.cl_owner[slot] == m.to_i64() { slot += 1 }
+            ranges.push((start, slot - 1))
+        }
+        r.array(ranges.len() * 2)
+        for rg in ranges {
+            r.count(rg.0)
+            r.count(rg.1)
+        }
+        r.text("nodes")
+        let nodes: Vec<u64> = [m]
+        for rep in cl_replicas_of(s, m) { nodes.push(rep) }
+        r.array(nodes.len())
+        for node in nodes {
+            let n = s.cl_nodes[node]
+            let health = if n.flags & CL_FAIL != 0 { "fail" } else if n.flags & CL_PFAIL != 0 { "loading" } else { "online" }
+            let pairs: u64 = if setting(s, "tls-cluster") == "yes" { 8 } else { 7 }
+            r.map(pairs)
+            r.text("id")
+            r.text(n.id)
+            r.text("port")
+            r.count(cl_redirect_port(s, node))
+            if setting(s, "tls-cluster") == "yes" {
+                r.text("tls-port")
+                r.count(n.port)
+            }
+            r.text("ip")
+            r.text(n.ip)
+            r.text("endpoint")
+            r.text(cl_endpoint(s, node))
+            r.text("role")
+            r.text(if cl_is_master(s, node) { "master" } else { "replica" })
+            r.text("replication-offset")
+            r.count(if node == s.cl_me { s.repl_offset } else { n.repl_offset })
+            r.text("health")
+            r.text(health)
+        }
+    }
+}
+
+priv fn cl_links_reply(mut s: State, mut r: Reply) {
+    let live: Vec<u64> = []
+    for li in 0..s.cl_links.len() {
+        if s.cl_links[li].connected && !s.cl_links[li].want_close { live.push(li) }
+    }
+    r.array(live.len())
+    for li in live {
+        let l = s.cl_links[li]
+        r.map(6)
+        r.text("direction")
+        r.text(if l.inbound { "from" } else { "to" })
+        r.text("node")
+        if l.node >= 0 { r.text(s.cl_nodes[l.node.to_u64()].id) } else { r.null() }
+        r.text("create-time")
+        r.int(l.created)
+        r.text("events")
+        r.text("r")
+        r.text("send-buffer-allocated")
+        r.count(0)
+        r.text("send-buffer-used")
+        r.count(l.outbox.len())
+    }
+}
+
+// ---------- cluster bus wire format ----------
+// Layout (all integers big-endian), Redis cluster.h clusterMsg:
+//   sig "RCmb" | totlen u32 | ver u16 | port u16 | type u16 |
+//   count u16 | currentEpoch u64 | configEpoch u64 | offset u64 |
+//   sender[40] | myslots[2048] | slaveof[40] | myip[46] |
+//   extensions u16 | notused[30] | pport u16 | cport u16 |
+//   flags u16 | state u8 | mflags[3] | data...
+// Gossip entry (104): nodename[40] ping_sent u32 pong_received u32
+//   ip[46] port u16 cport u16 flags u16 pport u16 notused u16.
+// FAIL data: nodename[40]. UPDATE data: configEpoch u64 nodename[40]
+//   slots[2048]. PUBLISH/PUBLISHSHARD data: channel_len u32
+//   message_len u32 then channel+message bytes.
+
+priv fn put_u16be(mut b: std.bytes.Bytes, n: u64) {
+    b.push_byte((n >> 8).to_u8())
+    b.push_byte(n.to_u8())
+}
+
+priv fn put_u32be(mut b: std.bytes.Bytes, n: u64) {
+    for i in 0..4 { b.push_byte((n >> (24 - i * 8)).to_u8()) }
+}
+
+priv fn put_u64be(mut b: std.bytes.Bytes, n: u64) {
+    for i in 0..8 { b.push_byte((n >> (56 - i * 8)).to_u8()) }
+}
+
+priv fn get_u16be(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 8) | b[at + 1].to_u64()
+}
+
+priv fn get_u32be(b: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..4 { n = (n << 8) | b[at + i].to_u64() }
+    n
+}
+
+priv fn get_u64be(b: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { n = (n << 8) | b[at + i].to_u64() }
+    n
+}
+
+priv fn put_fixed(mut b: std.bytes.Bytes, text: str, width: u64) {
+    let bytes = bytes_of(text)
+    let n = std.num.min(bytes.len(), width)
+    b.push_bytes(bytes[0..n])
+    for _ in n..width { b.push_byte(0) }
+}
+
+priv fn get_fixed(b: [u8], at: u64, width: u64) -> str {
+    let end = at
+    while end < at + width && b[end] != 0 { end += 1 }
+    lossy(b[at..end])
+}
+
+/// Builds a bus message of `kind` with `data` appended after the
+/// header. `count` is the gossip count for ping-family messages,
+/// `mflags0` the first message-flag byte.
+priv fn cl_build(mut s: State, kind: u64, count: u64, mflags0: u8, data: [u8]) -> Vec<u8> {
+    let me = s.cl_me
+    // A replica advertises its primary's slots and epoch, as Redis does.
+    let master = me
+    if cl_is_slave(s, me) && s.cl_nodes[me].slaveof.len() > 0 {
+        if cl_node(s, s.cl_nodes[me].slaveof) is .Some(mi) { master = mi }
+    }
+    let (port, pport, cport) = cl_announced(s)
+    let b = std.bytes.Bytes.new()
+    b.push_str("RCmb")
+    put_u32be(mut b, CL_HDR + data.len())
+    put_u16be(mut b, 1)
+    put_u16be(mut b, port)
+    put_u16be(mut b, kind)
+    put_u16be(mut b, count)
+    put_u64be(mut b, s.cl_current_epoch)
+    put_u64be(mut b, s.cl_nodes[master].epoch)
+    put_u64be(mut b, s.repl_offset)
+    put_fixed(mut b, s.cl_nodes[me].id, 40)
+    b.push_bytes(s.cl_nodes[master].slots)
+    put_fixed(mut b, s.cl_nodes[me].slaveof, 40)
+    // myip: only the announced IP, zeroed otherwise (auto-discovery).
+    put_fixed(mut b, setting(s, "cluster-announce-ip"), 46)
+    // Hostname extension, when announced.
+    let hostname = s.cl_nodes[me].hostname
+    let ext = kind <= CL_MEET_MSG && hostname.len() > 0
+    put_u16be(mut b, if ext { 1 } else { 0 })
+    for _ in 0..30 { b.push_byte(0) }
+    put_u16be(mut b, pport)
+    put_u16be(mut b, cport)
+    put_u16be(mut b, s.cl_nodes[me].flags & ~CL_MYSELF & ~CL_MEET)
+    b.push_byte(if s.cl_state_ok { 0 } else { 1 })
+    let mf = mflags0
+    if cl_is_master(s, me) && s.cl_mf_end > s.now { mf |= 1 }
+    if ext { mf |= 4 }
+    b.push_byte(mf)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_bytes(data)
+    if ext {
+        let body = hostname.len() + 1
+        let total = ((8 + body + 7) / 8) * 8
+        put_u32be(mut b, total)
+        put_u16be(mut b, 0)
+        put_u16be(mut b, 0)
+        b.push_str(hostname)
+        for _ in 0..total - 8 - hostname.len() { b.push_byte(0) }
+    }
+    // totlen must cover the extension too.
+    let out = b.view_of().to_vec()
+    let total = out.len()
+    for i in 0..4 { out[4 + i] = (total >> (24 - i * 8)).to_u8() }
+    out
+}
+
+/// Queues `msg` on link `li`.
+priv fn cl_send_link(mut s: State, li: u64, msg: Vec<u8>, kind: u64) {
+    if li >= s.cl_links.len() || !s.cl_links[li].connected { return }
+    let limit = memory(setting(s, "cluster-link-sendbuf-limit")) ?? 0
+    if limit > 0 && s.cl_links[li].outbox.len() + msg.len() > limit {
+        s.cl_links[li].want_close = true
+        return
+    }
+    s.cl_links[li].outbox.push_bytes(msg)
+    s.cl_sent[kind] += 1
+}
+
+/// Sends `msg` to node `i` over its outbound link, else inbound.
+priv fn cl_send_node(mut s: State, i: u64, msg: Vec<u8>, kind: u64) {
+    let li = s.cl_nodes[i].link
+    if li < 0 { li = s.cl_nodes[i].inbound }
+    if li >= 0 { cl_send_link(mut s, li.to_u64(), msg, kind) }
+}
+
+/// Broadcasts to every known node except myself/handshake/gone.
+priv fn cl_broadcast(mut s: State, msg: Vec<u8>, kind: u64) {
+    for i in 0..s.cl_nodes.len() {
+        if i == s.cl_me || s.cl_nodes[i].gone { continue }
+        if s.cl_nodes[i].flags & CL_HANDSHAKE != 0 { continue }
+        cl_send_node(mut s, i, msg.clone(), kind)
+    }
+}
+
+/// Gossip section: other known nodes, PFAIL ones always included.
+priv fn cl_gossip_data(s: State, exclude: u64) -> (Vec<u8>, u64) {
+    let b = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for pass in 0..2 {
+        for i in 0..s.cl_nodes.len() {
+            if count >= 32 { break }
+            if i == s.cl_me || i == exclude || s.cl_nodes[i].gone { continue }
+            let n = s.cl_nodes[i]
+            if n.flags & (CL_HANDSHAKE | CL_NOADDR) != 0 { continue }
+            let pfail = n.flags & CL_PFAIL != 0
+            if pass == 0 && !pfail { continue }
+            if pass == 1 && pfail { continue }
+            put_fixed(mut b, n.id, 40)
+            put_u32be(mut b, (n.ping_sent / 1000).to_u64())
+            put_u32be(mut b, (n.pong_received / 1000).to_u64())
+            put_fixed(mut b, n.ip, 46)
+            put_u16be(mut b, n.port)
+            put_u16be(mut b, n.cport)
+            put_u16be(mut b, n.flags & ~CL_MYSELF & ~CL_MEET)
+            put_u16be(mut b, n.pport)
+            put_u16be(mut b, 0)
+            count += 1
+        }
+    }
+    (b.view_of().to_vec(), count)
+}
+
+/// Sends a PING/PONG/MEET to node `i` (or on link `li` when >= 0).
+priv fn cl_send_ping(mut s: State, i: u64, li: i64, kind: u64) {
+    let (data, count) = cl_gossip_data(s, i)
+    let msg = cl_build(mut s, kind, count, 0, data)
+    if li >= 0 {
+        cl_send_link(mut s, li.to_u64(), msg, kind)
+    } else {
+        cl_send_node(mut s, i, msg, kind)
+    }
+    if kind == CL_PING && i < s.cl_nodes.len() {
+        s.cl_nodes[i].ping_sent = s.now
+    }
+}
+
+priv fn cl_broadcast_pong(mut s: State) {
+    for i in 0..s.cl_nodes.len() {
+        if i == s.cl_me || s.cl_nodes[i].gone { continue }
+        if s.cl_nodes[i].flags & CL_HANDSHAKE != 0 { continue }
+        cl_send_ping(mut s, i, -1, CL_PONG)
+    }
+}
+
+/// UPDATE about node `about` to node `to`.
+priv fn cl_send_update(mut s: State, to: u64, about: u64) {
+    let data = std.bytes.Bytes.new()
+    put_u64be(mut data, s.cl_nodes[about].epoch)
+    put_fixed(mut data, s.cl_nodes[about].id, 40)
+    data.push_bytes(s.cl_nodes[about].slots)
+    let msg = cl_build(mut s, CL_UPDATE_MSG, 0, 0, data.view_of())
+    cl_send_node(mut s, to, msg, CL_UPDATE_MSG)
+}
+
+// ---------- role changes ----------
+
+/// Becomes a replica of node `i` (clusterSetMaster): slots cleared,
+/// replication pointed at it. Caller ensures we hold no slots, or
+/// accepts losing them (failover demotion).
+priv fn cl_set_master(mut s: State, i: u64) {
+    let me = s.cl_me
+    s.cl_nodes[me].flags &= ~(CL_MASTER | CL_MIGRATE_TO)
+    s.cl_nodes[me].flags |= CL_SLAVE
+    s.cl_nodes[me].slots = Vec.filled(2048, 0)
+    s.cl_nodes[me].numslots = 0
+    s.cl_nodes[me].slaveof = s.cl_nodes[i].id.clone()
+    for slot in 0..CL_SLOTS {
+        s.cl_migrating[slot] = -1
+        s.cl_importing[slot] = -1
+    }
+    s.cl_mf_end = 0
+    s.cl_mf_can_start = false
+    set_replicaof(mut s, s.cl_nodes[i].ip.clone(), s.cl_nodes[i].port)
+    cl_rebuild_owners(mut s)
+    cl_mark_dirty(mut s)
+}
+
+/// Becomes a primary (promotion / reset): replication detached.
+priv fn cl_set_node_as_master(mut s: State) {
+    let me = s.cl_me
+    s.cl_nodes[me].flags &= ~CL_SLAVE
+    s.cl_nodes[me].flags |= CL_MASTER
+    s.cl_nodes[me].slaveof = ""
+    set_replicaof(mut s, "", 0)
+}
+
+/// Takes over my primary's slots after winning an election or a
+/// takeover (clusterFailoverReplaceYourMaster).
+priv fn cl_replace_master(mut s: State) {
+    let me = s.cl_me
+    let old = cl_node(s, s.cl_nodes[me].slaveof)
+    if old is .Some(oi) {
+        s.cl_nodes[me].slots = s.cl_nodes[oi].slots.clone()
+        s.cl_nodes[oi].slots = Vec.filled(2048, 0)
+        s.cl_nodes[oi].numslots = 0
+        // The old primary becomes my replica in our view; it will
+        // demote itself when it sees the higher epoch claiming slots.
+        s.cl_nodes[oi].flags &= ~CL_MASTER
+        s.cl_nodes[oi].flags |= CL_SLAVE
+        s.cl_nodes[oi].slaveof = s.cl_nodes[me].id.clone()
+    }
+    cl_set_node_as_master(mut s)
+    s.cl_mf_end = 0
+    s.cl_mf_can_start = false
+    cl_rebuild_owners(mut s)
+    cl_mark_dirty(mut s)
+    cl_broadcast_pong(mut s)
+}
+
+/// Applies a slot configuration claim by node `sender` at `epoch`
+/// (clusterUpdateSlotsConfigWith): rebinds slots the sender claims
+/// when unassigned, unclaimed by their owner, or claimed with a
+/// greater epoch; demotes us / re-points our replication when our
+/// primary is left slotless by this claim.
+priv fn cl_update_slots(mut s: State, sender: u64, epoch: u64, claimed: Vec<u8>) {
+    if sender == s.cl_me { return }
+    let me = s.cl_me
+    let curmaster = if cl_is_master(s, me) { me.to_i64() } else {
+        match cl_node(s, s.cl_nodes[me].slaveof) {
+            .Some(mi) => mi.to_i64(),
+            .None => -1,
+        }
+    }
+    let sender_slots = count_bits(claimed)
+    let migrated: u64 = 0
+    let dirty: Vec<u64> = []
+    for slot in 0..CL_SLOTS {
+        if slot_bit(claimed, slot) {
+            if s.cl_owner[slot] == sender.to_i64() {
+                slot_set(mut s.cl_not_claiming, slot, false)
+                continue
+            }
+            if s.cl_importing[slot] >= 0 { continue }
+            let owner = s.cl_owner[slot]
+            let unclaimed = owner < 0 || slot_bit(s.cl_not_claiming, slot)
+            if unclaimed || s.cl_nodes[owner.to_u64()].epoch < epoch {
+                if owner == me.to_i64() && cl_count_keys(s, slot) > 0 {
+                    dirty.push(slot)
+                }
+                if owner == curmaster && curmaster >= 0 { migrated += 1 }
+                // Move the bit from the old owner to the sender.
+                if owner >= 0 { slot_set(mut s.cl_nodes[owner.to_u64()].slots, slot, false) }
+                slot_set(mut s.cl_nodes[sender].slots, slot, true)
+                slot_set(mut s.cl_not_claiming, slot, false)
+                s.cl_owner[slot] = sender.to_i64()
+            }
+        } else if s.cl_owner[slot] == sender.to_i64() {
+            slot_set(mut s.cl_not_claiming, slot, true)
+        }
+    }
+    cl_rebuild_owners(mut s)
+    let cur_left = if curmaster >= 0 { s.cl_nodes[curmaster.to_u64()].numslots } else { 1 }
+    if migrated > 0 && curmaster >= 0 && cur_left == 0
+        && (setting(s, "cluster-allow-replica-migration") == "yes" || sender_slots == migrated) {
+        // Our shard has a new primary: replicate from it. (When we
+        // are the old primary this is the rejoin-as-replica path.)
+        cl_set_master(mut s, sender)
+        return
+    }
+    // Sub-replica safeguard: my primary became a replica itself.
+    if cl_is_slave(s, me) && s.cl_nodes[me].slaveof.len() > 0 {
+        if cl_node(s, s.cl_nodes[me].slaveof) is .Some(mi) {
+            if cl_is_slave(s, mi) && s.cl_nodes[mi].slaveof.len() > 0
+                && s.cl_nodes[mi].slaveof != s.cl_nodes[me].id {
+                if cl_node(s, s.cl_nodes[mi].slaveof) is .Some(gi) {
+                    cl_set_master(mut s, gi)
+                    return
+                }
+            }
+        }
+    }
+    // Slots we lost while still holding keys, without being demoted:
+    // delete those keys, as Redis does.
+    for slot in dirty {
+        if s.cl_owner[slot] != me.to_i64() { cl_del_keys_in_slot(mut s, slot) }
+    }
+    cl_mark_dirty(mut s)
+}
+
+/// Keys in db0 whose slot is `slot`.
+priv fn cl_count_keys(s: State, slot: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.dbs[0].map.len() {
+        if key_slot(s.dbs[0].map.name(i)) == slot { n += 1 }
+    }
+    n
+}
+
+priv fn cl_del_keys_in_slot(mut s: State, slot: u64) {
+    let keys: Vec<Vec<u8>> = []
+    for i in 0..s.dbs[0].map.len() {
+        let k = s.dbs[0].map.name(i)
+        if key_slot(k) == slot { keys.push(k.to_vec()) }
+    }
+    let cur = s.cur
+    s.cur = 0
+    for k in keys {
+        if remove_key(mut s, k) {
+            s.dirty += 1
+            log_words(mut s, "DEL", [k.view_of()])
+        }
+    }
+    s.cur = cur
+}
+
+// ---------- receiving bus messages ----------
+
+/// Records a failure report about node `about` from `reporter`.
+priv fn cl_add_report(mut s: State, about: u64, reporter: str) {
+    for j in 0..s.cl_nodes[about].reports.len() {
+        if s.cl_nodes[about].reports[j].0 == reporter {
+            s.cl_nodes[about].reports[j] = (reporter.clone(), s.now)
+            return
+        }
+    }
+    s.cl_nodes[about].reports.push((reporter.clone(), s.now))
+}
+
+/// Valid failure reports about `about` (within 2*node-timeout),
+/// counting our own PFAIL view.
+priv fn cl_report_count(mut s: State, about: u64) -> u64 {
+    let validity = cl_timeout(s) * 2
+    let kept: Vec<(str, i64)> = []
+    for r in s.cl_nodes[about].reports {
+        if s.now - r.1 <= validity { kept.push(r.clone()) }
+    }
+    s.cl_nodes[about].reports = move kept
+    let n = s.cl_nodes[about].reports.len()
+    if s.cl_nodes[about].flags & CL_PFAIL != 0 { n += 1 }
+    n
+}
+
+/// Marks node `i` FAIL and broadcasts it, when a majority of
+/// slot-serving primaries report it.
+priv fn cl_maybe_fail(mut s: State, i: u64) {
+    if i == s.cl_me || s.cl_nodes[i].flags & CL_FAIL != 0 { return }
+    if !cl_is_master(s, i) || s.cl_nodes[i].numslots == 0 { return }
+    let quorum = s.cl_size / 2 + 1
+    if cl_report_count(mut s, i) < quorum { return }
+    s.cl_nodes[i].flags |= CL_FAIL
+    s.cl_nodes[i].flags &= ~CL_PFAIL
+    s.cl_nodes[i].fail_time = s.now
+    let data = std.bytes.Bytes.new()
+    put_fixed(mut data, s.cl_nodes[i].id, 40)
+    let msg = cl_build(mut s, CL_FAIL_MSG, 0, 0, data.view_of())
+    cl_broadcast(mut s, msg, CL_FAIL_MSG)
+    cl_mark_dirty(mut s)
+}
+
+/// One gossip entry from `sender`: learn/update the node, collect
+/// failure reports.
+priv fn cl_gossip_entry(mut s: State, sender: u64, b: [u8], at: u64) {
+    let id = get_fixed(b, at, 40)
+    if id.len() != 40 || id == s.cl_nodes[s.cl_me].id { return }
+    let ip = get_fixed(b, at + 48, 46)
+    let port = get_u16be(b, at + 94)
+    let cport = get_u16be(b, at + 96)
+    let flags = get_u16be(b, at + 98)
+    let pport = get_u16be(b, at + 100)
+    let idx = match cl_node(s, id) {
+        .Some(i) => i,
+        .None => {
+            if cl_blacklisted(s, id) || ip.len() == 0 || port == 0 { return }
+            let i = cl_add_node(mut s, id.clone(), ip.clone(), port, cport, flags & (CL_MASTER | CL_SLAVE | CL_NOFAILOVER))
+            s.cl_nodes[i].pport = pport
+            cl_mark_dirty(mut s)
+            i
+        },
+    }
+    if idx == sender { return }
+    // Address updates for a node we cannot currently reach.
+    if s.cl_nodes[idx].link < 0 && s.cl_nodes[idx].inbound < 0 && ip.len() > 0 && port > 0 {
+        s.cl_nodes[idx].ip = ip
+        s.cl_nodes[idx].port = port
+        s.cl_nodes[idx].cport = cport
+        s.cl_nodes[idx].pport = pport
+    }
+    if flags & (CL_PFAIL | CL_FAIL) != 0 {
+        cl_add_report(mut s, idx, s.cl_nodes[sender].id.clone())
+        cl_maybe_fail(mut s, idx)
+    }
+}
+
+/// Processes one whole bus message received on link `li`.
+/// Returns false when the link should be dropped.
+priv fn cl_process(mut s: State, li: u64, msg: Vec<u8>) -> bool {
+    if msg.len() < CL_HDR { return false }
+    if !msg[0..4].eq(b"RCmb") { return false }
+    if get_u16be(msg, 8) != 1 { return false }
+    let kind = get_u16be(msg, 12)
+    if kind >= 11 { return false }
+    let count = get_u16be(msg, 14)
+    let sender_epoch_cur = get_u64be(msg, 16)
+    let sender_epoch = get_u64be(msg, 24)
+    let sender_offset = get_u64be(msg, 32)
+    let sender_id = get_fixed(msg, 40, 40)
+    if sender_id.len() != 40 { return false }
+    if sender_id == s.cl_nodes[s.cl_me].id { return true }
+    let sender_port = get_u16be(msg, 10)
+    let slaveof = get_fixed(msg, 2128, 40)
+    let myip = get_fixed(msg, 2168, 46)
+    let extensions = get_u16be(msg, 2214)
+    let sender_pport = get_u16be(msg, 2246)
+    let sender_cport = get_u16be(msg, 2248)
+    let sender_flags = get_u16be(msg, 2250)
+    let mflags0 = msg[2253]
+    s.cl_received[kind] += 1
+    if sender_epoch_cur > s.cl_current_epoch {
+        s.cl_current_epoch = sender_epoch_cur
+        cl_mark_dirty(mut s)
+    }
+    // Identify the sender. Unknown senders are only accepted on MEET
+    // (or when this link was dialed to a handshake node, which then
+    // learns its id from the reply).
+    let sender = match cl_node(s, sender_id) {
+        .Some(i) => i,
+        .None => {
+            let link_node = s.cl_links[li].node
+            if link_node >= 0 && s.cl_nodes[link_node.to_u64()].flags & CL_HANDSHAKE != 0 {
+                let i = link_node.to_u64()
+                s.cl_nodes[i].id = sender_id.clone()
+                s.cl_nodes[i].flags &= ~(CL_HANDSHAKE | CL_MEET)
+                cl_mark_dirty(mut s)
+                i
+            } else if kind == CL_MEET_MSG && !cl_blacklisted(s, sender_id) {
+                let ip = if myip.len() > 0 { myip.clone() } else { s.cl_links[li].peer_ip.clone() }
+                let i = cl_add_node(mut s, sender_id.clone(), ip, sender_port, sender_cport, CL_MASTER)
+                cl_mark_dirty(mut s)
+                i
+            } else {
+                return true
+            }
+        },
+    }
+    if s.cl_links[li].node < 0 {
+        s.cl_links[li].node = sender.to_i64()
+        if s.cl_links[li].inbound && s.cl_nodes[sender].inbound < 0 {
+            s.cl_nodes[sender].inbound = li.to_i64()
+        }
+    }
+    // Liveness: any packet clears PFAIL; FAIL clears once it is old
+    // enough or the node proves itself with a fresh config.
+    s.cl_nodes[sender].data_received = s.now
+    s.cl_nodes[sender].repl_offset = sender_offset
+    if kind == CL_PONG || kind == CL_PING || kind == CL_MEET_MSG {
+        s.cl_nodes[sender].pong_received = s.now
+    }
+    if s.cl_nodes[sender].flags & CL_PFAIL != 0 {
+        s.cl_nodes[sender].flags &= ~CL_PFAIL
+        cl_mark_dirty(mut s)
+    }
+    if s.cl_nodes[sender].flags & CL_FAIL != 0
+        && s.now - s.cl_nodes[sender].fail_time > cl_timeout(s) * 2 {
+        s.cl_nodes[sender].flags &= ~CL_FAIL
+        s.cl_nodes[sender].reports = []
+        cl_mark_dirty(mut s)
+    }
+    // Address/role from the header.
+    if myip.len() > 0 { s.cl_nodes[sender].ip = myip.clone() }
+    if sender_port > 0 { s.cl_nodes[sender].port = sender_port }
+    s.cl_nodes[sender].pport = sender_pport
+    if sender_cport > 0 { s.cl_nodes[sender].cport = sender_cport }
+    let role = sender_flags & (CL_MASTER | CL_SLAVE)
+    if role != 0 {
+        s.cl_nodes[sender].flags = (s.cl_nodes[sender].flags & ~(CL_MASTER | CL_SLAVE | CL_NOFAILOVER | CL_HANDSHAKE))
+            | role | (sender_flags & CL_NOFAILOVER)
+    }
+    s.cl_nodes[sender].slaveof = if cl_is_slave(s, sender) { slaveof.clone() } else { "".clone() }
+    // Hostname extension after the gossip section.
+    if mflags0 & 4 != 0 && extensions > 0 && kind <= CL_MEET_MSG {
+        let at = CL_HDR + count * CL_GOSSIP
+        if at + 8 < msg.len() {
+            let total = get_u32be(msg, at)
+            if total >= 8 && at + total <= msg.len() {
+                s.cl_nodes[sender].hostname = get_fixed(msg, at + 8, total - 8)
+            }
+        }
+    }
+    // Slot configuration from the header bitmap. A replica's bitmap
+    // is its primary's; only a primary's claim rebinds slots, and a
+    // stale epoch claim is answered with UPDATEs about the owners.
+    let claimed = msg[80..2128].to_vec()
+    if cl_is_master(s, sender) {
+        if sender_epoch >= s.cl_nodes[sender].epoch {
+            s.cl_nodes[sender].epoch = sender_epoch
+            cl_update_slots(mut s, sender, sender_epoch, claimed)
+        } else {
+            cl_send_update(mut s, sender, sender)
+        }
+    } else if slaveof.len() > 0 {
+        // Learn the primary's epoch; assign only unassigned slots to
+        // it, never steal from a newer owner on a replica's say-so.
+        if cl_node(s, slaveof) is .Some(mi) {
+            if sender_epoch > s.cl_nodes[mi].epoch && cl_is_master(s, mi) {
+                // The primary bumped its epoch (e.g. after importing);
+                // its own header will carry the bitmap soon.
+            }
+            let unassigned = Vec.filled(2048, 0)
+            let any = false
+            for slot in 0..CL_SLOTS {
+                if slot_bit(claimed, slot) && s.cl_owner[slot] < 0 {
+                    slot_set(mut unassigned, slot, true)
+                    any = true
+                }
+            }
+            if any { cl_update_slots(mut s, mi, sender_epoch, unassigned) }
+        }
+    }
+    match kind {
+        CL_PING | CL_MEET_MSG => {
+            for g in 0..count {
+                let at = CL_HDR + g * CL_GOSSIP
+                if at + CL_GOSSIP <= msg.len() {
+                    cl_gossip_entry(mut s, sender, msg, at)
+                }
+            }
+            cl_send_ping(mut s, sender, li.to_i64(), CL_PONG)
+        },
+        CL_PONG => {
+            for g in 0..count {
+                let at = CL_HDR + g * CL_GOSSIP
+                if at + CL_GOSSIP <= msg.len() {
+                    cl_gossip_entry(mut s, sender, msg, at)
+                }
+            }
+            // Manual failover: the primary paused and told us its
+            // offset; we may start the election once caught up.
+            if cl_is_slave(s, s.cl_me) && s.cl_mf_end > s.now
+                && s.cl_nodes[s.cl_me].slaveof == sender_id && mflags0 & 1 != 0 {
+                s.cl_mf_offset = sender_offset.to_i64()
+                s.cl_mf_can_start = true
+            }
+        },
+        CL_FAIL_MSG => {
+            if msg.len() >= CL_HDR + 40 {
+                let about_id = get_fixed(msg, CL_HDR, 40)
+                if cl_node(s, about_id) is .Some(ai) {
+                    if ai != s.cl_me {
+                        cl_add_report(mut s, ai, sender_id.clone())
+                        // A FAIL broadcast from a primary that counted
+                        // a majority is taken at face value, as Redis
+                        // does when the reporter is a master.
+                        if cl_is_master(s, sender) && s.cl_nodes[ai].flags & CL_FAIL == 0 {
+                            s.cl_nodes[ai].flags |= CL_FAIL
+                            s.cl_nodes[ai].flags &= ~CL_PFAIL
+                            s.cl_nodes[ai].fail_time = s.now
+                            cl_mark_dirty(mut s)
+                        }
+                    }
+                }
+            }
+        },
+        CL_PUBLISH_MSG | CL_PUBLISHSHARD_MSG => {
+            if msg.len() >= CL_HDR + 8 {
+                let clen = get_u32be(msg, CL_HDR)
+                let mlen = get_u32be(msg, CL_HDR + 4)
+                if CL_HDR + 8 + clen + mlen <= msg.len() {
+                    let channel = msg[CL_HDR + 8..CL_HDR + 8 + clen].to_vec()
+                    let message = msg[CL_HDR + 8 + clen..CL_HDR + 8 + clen + mlen].to_vec()
+                    if kind == CL_PUBLISH_MSG {
+                        let _ = publish(mut s, channel, message)
+                    } else {
+                        cl_deliver_shard(mut s, channel, message)
+                    }
+                }
+            }
+        },
+        CL_AUTH_REQ => cl_auth_request(mut s, sender, sender_epoch_cur, sender_epoch, claimed, mflags0 & 2 != 0),
+        CL_AUTH_ACK => {
+            if s.cl_auth_sent && sender_epoch_cur == s.cl_auth_epoch {
+                s.cl_auth_count += 1
+            }
+        },
+        CL_UPDATE_MSG => {
+            if msg.len() >= CL_HDR + 8 + 40 + 2048 {
+                let epoch = get_u64be(msg, CL_HDR)
+                let about_id = get_fixed(msg, CL_HDR + 8, 40)
+                if cl_node(s, about_id) is .Some(ai) {
+                    if ai != s.cl_me && cl_is_master(s, ai) && epoch >= s.cl_nodes[ai].epoch {
+                        s.cl_nodes[ai].epoch = epoch
+                        cl_update_slots(mut s, ai, epoch, msg[CL_HDR + 48..CL_HDR + 48 + 2048].to_vec())
+                    }
+                }
+            }
+        },
+        CL_MODULE_MSG => {
+            // Module messages: modules are not supported in this
+            // release, so the payload is dropped (counted above).
+        },
+        CL_MFSTART => {
+            // Our replica wants a manual failover: pause writes and
+            // answer with a PONG carrying the paused flag + offset.
+            if cl_is_master(s, s.cl_me) && s.cl_nodes[sender].slaveof == s.cl_nodes[s.cl_me].id {
+                s.cl_mf_end = s.now + 5000
+                s.pause_until = s.now + cl_timeout(s) * 2
+                s.pause_write = true
+                cl_send_ping(mut s, sender, li.to_i64(), CL_PONG)
+            }
+        },
+        _ => {},
+    }
+    cl_update_state(mut s)
+    true
+}
+
+/// Delivers a shard-channel message to local subscribers.
+priv fn cl_deliver_shard(mut s: State, channel: Vec<u8>, message: Vec<u8>) -> u64 {
+    let to: Vec<u64> = match s.shards.index_of_slice_opt(channel) {
+        .Some(i) => s.shards.values_view()[i].clone(),
+        .None => [],
+    }
+    for c in to { push_to(mut s, c, [b"smessage", channel.view_of(), message.view_of()]) }
+    to.len()
+}
+
+/// FAILOVER_AUTH_REQUEST handling: vote when Redis would.
+priv fn cl_auth_request(mut s: State, sender: u64, req_epoch: u64, req_config_epoch: u64, claimed: Vec<u8>, force_ack: bool) {
+    let me = s.cl_me
+    if cl_is_slave(s, me) || s.cl_nodes[me].numslots == 0 { return }
+    if req_epoch < s.cl_current_epoch { return }
+    if s.cl_last_vote_epoch == s.cl_current_epoch { return }
+    if !cl_is_slave(s, sender) { return }
+    let master = cl_node(s, s.cl_nodes[sender].slaveof)
+    let .Some(mi) = master else { return }
+    if s.cl_nodes[mi].flags & CL_FAIL == 0 && !force_ack { return }
+    if s.now - s.cl_nodes[mi].voted_time < cl_timeout(s) * 2 { return }
+    for slot in 0..CL_SLOTS {
+        if !slot_bit(claimed, slot) { continue }
+        let owner = s.cl_owner[slot]
+        if owner < 0 || slot_bit(s.cl_not_claiming, slot) { continue }
+        if s.cl_nodes[owner.to_u64()].epoch > req_config_epoch { return }
+    }
+    s.cl_last_vote_epoch = s.cl_current_epoch
+    s.cl_nodes[mi].voted_time = s.now
+    cl_mark_dirty(mut s)
+    let msg = cl_build(mut s, CL_AUTH_ACK, 0, 0, [])
+    cl_send_node(mut s, sender, msg, CL_AUTH_ACK)
+}
+
+/// PUBLISH propagation over the bus (all nodes) and SPUBLISH
+/// propagation (replicas of the slot owner).
+priv fn cl_propagate_publish(mut s: State, channel: [u8], message: [u8], shard: bool) {
+    if !s.cl_enabled { return }
+    let data = std.bytes.Bytes.new()
+    put_u32be(mut data, channel.len())
+    put_u32be(mut data, message.len())
+    data.push_bytes(channel)
+    data.push_bytes(message)
+    let kind = if shard { CL_PUBLISHSHARD_MSG } else { CL_PUBLISH_MSG }
+    let msg = cl_build(mut s, kind, 0, 0, data.view_of())
+    if shard {
+        let owner = s.cl_owner[key_slot(channel)]
+        if owner >= 0 {
+            for rep in cl_replicas_of(s, owner.to_u64()) {
+                if rep != s.cl_me { cl_send_node(mut s, rep, msg.clone(), kind) }
+            }
+        }
+    } else {
+        cl_broadcast(mut s, msg, kind)
+    }
+}
+
+// ---------- cron: ping, failure detection, elections ----------
+
+priv fn cl_cron(mut s: State) {
+    if !s.cl_enabled { return }
+    if s.cl_config_dirty {
+        s.cl_config_dirty = false
+        cl_update_myself(mut s)
+        cl_mark_dirty(mut s)
+        cl_broadcast_pong(mut s)
+    }
+    let timeout = cl_timeout(s)
+    for i in 0..s.cl_nodes.len() {
+        if i == s.cl_me || s.cl_nodes[i].gone { continue }
+        if s.cl_nodes[i].flags & CL_NOADDR != 0 { continue }
+        let linked = s.cl_nodes[i].link >= 0 || s.cl_nodes[i].inbound >= 0
+        if linked && s.now - s.cl_nodes[i].ping_sent >= 1000 {
+            let kind = if s.cl_nodes[i].flags & CL_MEET != 0 { CL_MEET_MSG } else { CL_PING }
+            cl_send_ping(mut s, i, -1, kind)
+            if kind == CL_MEET_MSG { s.cl_nodes[i].ping_sent = s.now }
+        }
+        // PFAIL: no data for node-timeout while a ping is outstanding,
+        // or while we have no link at all (housekeeping keeps dialing,
+        // so a dead node's link drops and no ping can be sent; Redis
+        // reaches the same state via reconnect + ping_sent).
+        if s.cl_nodes[i].flags & (CL_PFAIL | CL_FAIL | CL_HANDSHAKE) == 0
+            && s.now - s.cl_nodes[i].data_received > timeout
+            && (s.cl_nodes[i].ping_sent > s.cl_nodes[i].pong_received || !linked) {
+            s.cl_nodes[i].flags |= CL_PFAIL
+            cl_mark_dirty(mut s)
+            cl_maybe_fail(mut s, i)
+        }
+        // Prune stale failure reports.
+        let _ = cl_report_count(mut s, i)
+    }
+    // Manual failover expiry on the primary side releases the pause.
+    if s.cl_mf_end > 0 && s.now > s.cl_mf_end && cl_is_master(s, s.cl_me) {
+        s.cl_mf_end = 0
+        if s.pause_until > s.now && s.fo_state == 0 { s.pause_until = 0 }
+    }
+    cl_handle_failover(mut s)
+    cl_redirect_blocked(mut s)
+    cl_update_state(mut s)
+}
+
+/// Blocked clients whose slot moved away (or the cluster went down)
+/// are released with a redirection, as Redis does.
+priv fn cl_redirect_blocked(mut s: State) {
+    if s.blocked == 0 { return }
+    for c in 0..s.clients.len() {
+        if s.clients[c].blocked is .Some(b) {
+            let a = b.cmd.args()
+            if s.commands.find(a.at(0)) is .Some(i) {
+                let saved = s.cid
+                s.cid = c
+                let err = cl_route(mut s, i, a)
+                s.cid = saved
+                if err.len() > 0 { release(mut s, c, err) }
+            }
+        }
+    }
+}
+
+/// Replica election / manual failover progress
+/// (clusterHandleSlaveFailover).
+priv fn cl_handle_failover(mut s: State) {
+    let me = s.cl_me
+    if cl_is_master(s, me) { return }
+    let .Some(mi) = cl_node(s, s.cl_nodes[me].slaveof) else { return }
+    let manual = s.cl_mf_end > s.now && s.cl_mf_can_start
+    if s.cl_mf_end > 0 && s.now > s.cl_mf_end && !s.cl_auth_sent {
+        s.cl_mf_end = 0
+        s.cl_mf_can_start = false
+        return
+    }
+    if s.cl_nodes[mi].flags & CL_FAIL == 0 && !manual { return }
+    if setting(s, "cluster-replica-no-failover") == "yes" && !manual { return }
+    if s.cl_nodes[mi].numslots == 0 { return }
+    // Data validity: how long since the primary last sent us data.
+    if !manual {
+        let factor = limit_of(s, "cluster-replica-validity-factor").to_i64()
+        if factor > 0 {
+            let down_since = if s.master_link_down_since > 0 { s.master_link_down_since } else { s.now }
+            let age = s.now - down_since
+            if age > cl_timeout(s) { age -= cl_timeout(s) }
+            let ping_period = std.num.max(limit_of(s, "repl-ping-replica-period").to_i64(), 1) * 1000
+            if age > ping_period + cl_timeout(s) * factor { return }
+        }
+    }
+    // Manual failover waits until we applied the primary's offset.
+    if manual && !s.cl_mf_force && s.cl_mf_offset >= 0
+        && s.repl_offset < s.cl_mf_offset.to_u64() { return }
+    let auth_timeout = std.num.max(cl_timeout(s) * 2, 2000)
+    let auth_age = s.now - s.cl_auth_time
+    if auth_age > auth_timeout * 2 || (manual && !s.cl_auth_sent && auth_age > auth_timeout) {
+        // Schedule a new election, delayed by rank (offset order).
+        let rank: u64 = 0
+        for rep in cl_replicas_of(s, mi) {
+            if rep != me && s.cl_nodes[rep].repl_offset > s.repl_offset { rank += 1 }
+        }
+        s.cl_auth_rank = rank
+        s.cl_auth_count = 0
+        s.cl_auth_sent = false
+        s.cl_auth_time = if manual { s.now } else {
+            s.now + 500 + s.rng.below(500).to_i64() + (rank * 1000).to_i64()
+        }
+        if !manual { cl_broadcast_pong(mut s) }
+        return
+    }
+    if s.now < s.cl_auth_time { return }
+    if auth_age > auth_timeout && s.cl_auth_sent { return }
+    if !s.cl_auth_sent {
+        s.cl_current_epoch += 1
+        s.cl_auth_epoch = s.cl_current_epoch
+        s.cl_auth_count = 0
+        s.cl_auth_sent = true
+        let msg = cl_build(mut s, CL_AUTH_REQ, 0, if manual { 2 } else { 0 }, [])
+        cl_broadcast(mut s, msg, CL_AUTH_REQ)
+        cl_mark_dirty(mut s)
+        return
+    }
+    let quorum = s.cl_size / 2 + 1
+    if s.cl_auth_count >= quorum {
+        if s.cl_nodes[me].epoch < s.cl_auth_epoch {
+            s.cl_nodes[me].epoch = s.cl_auth_epoch
+        }
+        s.cl_auth_sent = false
+        cl_replace_master(mut s)
+    }
+}
+
+// ---------- routing ----------
+
+/// Key argument positions of command `a` for cluster routing: the
+/// spec/keys_of positions plus the movable-key cases keys_of does
+/// not cover. Empty when the command takes no keys.
+priv fn cl_key_positions(s: State, a: Args) -> Vec<u64> {
+    let name = lower_str(a.at(0))
+    match name {
+        "sort" | "sort_ro" => {
+            let out: Vec<u64> = [1]
+            for i in 2..a.len() {
+                if a.is(i, "store") && i + 1 < a.len() { out.push(i + 1) }
+            }
+            return out
+        },
+        "georadius" | "georadiusbymember" | "georadius_ro" | "georadiusbymember_ro" => {
+            let out: Vec<u64> = [1]
+            for i in 2..a.len() {
+                if (a.is(i, "store") || a.is(i, "storedist")) && i + 1 < a.len() { out.push(i + 1) }
+            }
+            return out
+        },
+        "xgroup" | "xinfo" => {
+            if a.len() > 2 { return [2] }
+            return []
+        },
+        "migrate" => {
+            let out: Vec<u64> = []
+            if a.len() > 3 && a.at(3).len() > 0 { out.push(3) }
+            for i in 6..a.len() {
+                if a.is(i, "keys") {
+                    for j in i + 1..a.len() { out.push(j) }
+                    break
+                }
+            }
+            return out
+        },
+        "object" | "memory" => {
+            // OBJECT <sub> <key>, MEMORY USAGE <key>.
+            if a.len() > 2 && (a.is(1, "encoding") || a.is(1, "idletime") || a.is(1, "freq")
+                || a.is(1, "refcount") || a.is(1, "usage")) {
+                return [2]
+            }
+            return []
+        },
+        _ => {},
+    }
+    match keys_of(s, a, 0) {
+        .Ok(positions) => positions,
+        .Err(_) => [],
+    }
+}
+
+/// The redirection error for command `i`/`a`, or "" to serve it here.
+/// Follows getNodeByQuery: unbound slot, CROSSSLOT, cluster-down,
+/// migrating/importing (ASK/TRYAGAIN), readonly replica, MOVED.
+priv fn cl_route(mut s: State, i: u64, a: Args) -> str {
+    if !s.cl_enabled { return "" }
+    if s.applying_repl || s.cid.to_i64() == s.master_slot { return "" }
+    let name = s.commands.specs[i].name
+    if name == "exec" { return cl_route_exec(mut s) }
+    let positions = cl_key_positions(s, a)
+    if positions.len() == 0 { return "" }
+    // A function with allow-cross-slot-keys may span slots, but all
+    // of them must be local.
+    if (name == "fcall" || name == "fcall_ro") && a.len() > 2 {
+        if function_at(s, a.at(1)) is .Some((li, fi)) {
+            if s.libraries[li].funcs[fi].flags.contains(b"allow-cross-slot-keys".to_vec()) {
+                for p in positions {
+                    let slot = key_slot(a.at(p))
+                    let owner = s.cl_owner[slot]
+                    if owner < 0 { return "CLUSTERDOWN Hash slot not served" }
+                    if owner != s.cl_me.to_i64() {
+                        return "MOVED $slot ${cl_endpoint(s, owner.to_u64())}:${cl_redirect_port(s, owner.to_u64())}"
+                    }
+                }
+                return ""
+            }
+        }
+    }
+    cl_route_keys(mut s, i, a, positions, false)
+}
+
+/// Routing over the queued MULTI commands, as one request.
+priv fn cl_route_exec(mut s: State) -> str {
+    let c = s.cid
+    if !s.clients[c].in_multi { return "" }
+    let positions: Vec<(u64, Vec<u8>)> = []
+    let write = false
+    let pubsub_shard = false
+    for cmd in s.clients[c].queued {
+        let a = cmd.args()
+        if s.commands.find(a.at(0)) is .Some(i) {
+            if s.commands.specs[i].flags & F_WRITE != 0 { write = true }
+            let n = s.commands.specs[i].name
+            if n == "spublish" || n == "ssubscribe" || n == "sunsubscribe" { pubsub_shard = true }
+            for p in cl_key_positions(s, a) {
+                positions.push((i, a.at(p).to_vec()))
+            }
+        }
+    }
+    if positions.len() == 0 { return "" }
+    cl_route_key_list(mut s, positions, write, pubsub_shard, false)
+}
+
+priv fn cl_route_keys(mut s: State, i: u64, a: Args, positions: Vec<u64>, _exec: bool) -> str {
+    let keys: Vec<(u64, Vec<u8>)> = []
+    for p in positions { keys.push((i, a.at(p).to_vec())) }
+    let name = s.commands.specs[i].name
+    let shard = name == "spublish" || name == "ssubscribe" || name == "sunsubscribe"
+    let write = s.commands.specs[i].flags & F_WRITE != 0
+        || name == "restore-asking" || name == "migrate"
+    cl_route_key_list(mut s, keys, write, shard, name == "restore-asking" || name == "migrate")
+}
+
+priv fn cl_route_key_list(mut s: State, keys: Vec<(u64, Vec<u8>)>, write: bool, shard: bool, asking_cmd: bool) -> str {
+    let first = keys[0].1.clone()
+    let slot = key_slot(first)
+    let owner = s.cl_owner[slot]
+    if owner < 0 { return "CLUSTERDOWN Hash slot not served" }
+    let multiple = false
+    for k in keys {
+        if !k.1.view_of().eq(first) {
+            if key_slot(k.1) != slot {
+                return "CROSSSLOT Keys in request don't hash to the same slot"
+            }
+            multiple = true
+        }
+    }
+    if !s.cl_state_ok {
+        if shard {
+            if setting(s, "cluster-allow-pubsubshard-when-down") != "yes" {
+                return "CLUSTERDOWN The cluster is down"
+            }
+        } else if setting(s, "cluster-allow-reads-when-down") != "yes" {
+            return "CLUSTERDOWN The cluster is down"
+        } else if write {
+            return "CLUSTERDOWN The cluster is down and only accepts read commands"
+        }
+    }
+    let me = s.cl_me.to_i64()
+    let migrating = owner == me && s.cl_migrating[slot] >= 0
+    let importing = s.cl_importing[slot] >= 0
+    if (migrating || importing) && !shard {
+        let missing: u64 = 0
+        let existing: u64 = 0
+        for k in keys {
+            if s.dbs[0].map.find(k.1) is .Some(_) { existing += 1 } else { missing += 1 }
+        }
+        if migrating && missing > 0 {
+            if existing > 0 {
+                return "TRYAGAIN Multiple keys request during rehashing of slot"
+            }
+            let target = s.cl_migrating[slot].to_u64()
+            return "ASK $slot ${cl_endpoint(s, target)}:${cl_redirect_port(s, target)}"
+        }
+        if importing && (s.clients[s.cid].asking || asking_cmd) {
+            if multiple && missing > 0 {
+                return "TRYAGAIN Multiple keys request during rehashing of slot"
+            }
+            return ""
+        }
+    }
+    // Readonly replica serving its primary's slots.
+    if (s.clients[s.cid].cl_readonly || shard) && !write
+        && cl_is_slave(s, s.cl_me)
+        && s.cl_nodes[s.cl_me].slaveof == s.cl_nodes[owner.to_u64()].id {
+        return ""
+    }
+    if owner != me {
+        return "MOVED $slot ${cl_endpoint(s, owner.to_u64())}:${cl_redirect_port(s, owner.to_u64())}"
+    }
+    ""
+}
+
+// ---------- ASKING / READONLY / READWRITE ----------
+
+priv fn cmd_asking(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !s.cl_enabled {
+        return .Err(.Msg("ERR This instance has cluster support disabled"))
+    }
+    s.clients[s.cid].asking = true
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_readonly(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !s.cl_enabled {
+        return .Err(.Msg("ERR This instance has cluster support disabled"))
+    }
+    s.clients[s.cid].cl_readonly = true
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_readwrite(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !s.cl_enabled {
+        return .Err(.Msg("ERR This instance has cluster support disabled"))
+    }
+    s.clients[s.cid].cl_readonly = false
+    r.ok()
+    .Ok(())
+}
+
+// ---------- CLUSTER command ----------
+
+priv fn cl_slot_arg(a: Args, i: u64) -> Result<u64, Fail> {
+    match parse_int(a.at(i)) {
+        .Some(n) if n >= 0 && n < 16384 => .Ok(n.to_u64()),
+        _ => .Err(.Msg("ERR Invalid or out of range slot")),
+    }
+}
+
+priv fn cl_arity(sub: str) -> Fail {
+    .Msg("ERR wrong number of arguments for 'cluster|$sub' command")
+}
+
+priv fn cmd_cluster(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !s.cl_enabled {
+        return .Err(.Msg("ERR This instance has cluster support disabled"))
+    }
+    let me = s.cl_me
+    let sub = lower_str(a.at(1))
+    match sub {
+        "help" => {
+            if a.len() != 2 { return .Err(cl_arity("help")) }
+            help(mut r, "CLUSTER", [
+                "ADDSLOTS <slot> [<slot> ...]",
+                "    Assign slots to current node.",
+                "ADDSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]",
+                "    Assign slots which are between <start-slot> and <end-slot> to current node.",
+                "BUMPEPOCH",
+                "    Advance the cluster config epoch.",
+                "COUNT-FAILURE-REPORTS <node-id>",
+                "    Return number of failure reports for <node-id>.",
+                "COUNTKEYSINSLOT <slot>",
+                "    Return the number of keys in <slot>.",
+                "DELSLOTS <slot> [<slot> ...]",
+                "    Delete slots information from current node.",
+                "DELSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]",
+                "    Delete slots information which are between <start-slot> and <end-slot> from current node.",
+                "FAILOVER [FORCE|TAKEOVER]",
+                "    Promote current replica node to being a master.",
+                "FORGET <node-id>",
+                "    Remove a node from the cluster.",
+                "GETKEYSINSLOT <slot> <count>",
+                "    Return key names stored by current node in a slot.",
+                "FLUSHSLOTS",
+                "    Delete current node own slots information.",
+                "INFO",
+                "    Return information about the cluster.",
+                "KEYSLOT <key>",
+                "    Return the hash slot for <key>.",
+                "MEET <ip> <port> [<bus-port>]",
+                "    Connect nodes into a working cluster.",
+                "MYID",
+                "    Return the node id.",
+                "NODES",
+                "    Return cluster configuration seen by node. Output format:",
+                "    <id> <ip:port> <flags> <master> <pings> <pongs> <epoch> <link> <slot> ...",
+                "REPLICATE <node-id>",
+                "    Configure current node as replica to <node-id>.",
+                "RESET [HARD|SOFT]",
+                "    Reset current node (default: soft).",
+                "SET-CONFIG-EPOCH <epoch>",
+                "    Set config epoch of current node.",
+                "SETSLOT <slot> (IMPORTING <node-id>|MIGRATING <node-id>|STABLE|NODE <node-id>)",
+                "    Set slot state.",
+                "REPLICAS <node-id>",
+                "    Return <node-id> replicas.",
+                "SAVECONFIG",
+                "    Force saving cluster configuration on disk.",
+                "SLOTS",
+                "    Return information about slots range mappings. Each range is made of:",
+                "    start, end, master and replicas IP addresses, ports and ids",
+                "SHARDS",
+                "    Return information about slot range mappings and the nodes associated with them.",
+                "LINKS",
+                "    Return information about all network links between this node and its peers.",
+                "    Output format is an array where each array element is a map containing attributes of a link",
+            ])
+        },
+        "info" => {
+            if a.len() != 2 { return .Err(cl_arity("info")) }
+            r.text(cl_info_text(s))
+        },
+        "nodes" => {
+            if a.len() != 2 { return .Err(cl_arity("nodes")) }
+            let use_pport = setting(s, "tls-cluster") == "yes" && !s.clients[s.cid].tls
+            r.text(cl_nodes_text(s, use_pport))
+        },
+        "myid" => {
+            if a.len() != 2 { return .Err(cl_arity("myid")) }
+            r.text(s.cl_nodes[me].id)
+        },
+        "slots" => {
+            if a.len() != 2 { return .Err(cl_arity("slots")) }
+            cl_slots_reply(mut s, mut r)
+        },
+        "shards" => {
+            if a.len() != 2 { return .Err(cl_arity("shards")) }
+            cl_shards_reply(mut s, mut r)
+        },
+        "links" => {
+            if a.len() != 2 { return .Err(cl_arity("links")) }
+            cl_links_reply(mut s, mut r)
+        },
+        "keyslot" => {
+            if a.len() != 3 { return .Err(cl_arity("keyslot")) }
+            r.count(key_slot(a.at(2)))
+        },
+        "countkeysinslot" => {
+            if a.len() != 3 { return .Err(cl_arity("countkeysinslot")) }
+            let .Some(slot) = parse_int(a.at(2)) else {
+                return .Err(.Msg("ERR Invalid slot"))
+            }
+            if slot < 0 || slot >= 16384 { return .Err(.Msg("ERR Invalid slot")) }
+            r.count(cl_count_keys(s, slot.to_u64()))
+        },
+        "getkeysinslot" => {
+            if a.len() != 4 { return .Err(cl_arity("getkeysinslot")) }
+            let slot = parse_int(a.at(2)) ?? -1
+            let count = parse_int(a.at(3)) ?? -1
+            if slot < 0 || slot >= 16384 || count < 0 {
+                return .Err(.Msg("ERR Invalid slot or number of keys"))
+            }
+            let keys: Vec<Vec<u8>> = []
+            for i in 0..s.dbs[0].map.len() {
+                if keys.len() >= count.to_u64() { break }
+                let k = s.dbs[0].map.name(i)
+                if key_slot(k) == slot.to_u64() { keys.push(k.to_vec()) }
+            }
+            r.array(keys.len())
+            for k in keys { r.bulk(k) }
+        },
+        "addslots" | "delslots" => {
+            if a.len() < 3 { return .Err(cl_arity(sub.clone())) }
+            let del = sub == "delslots"
+            let slots: Vec<u64> = []
+            for i in 2..a.len() {
+                let slot = cl_slot_arg(a, i)?
+                if slots.contains(slot) {
+                    return .Err(.Msg("ERR Slot $slot specified multiple times"))
+                }
+                slots.push(slot)
+                if !del && s.cl_owner[slot] >= 0 {
+                    return .Err(.Msg("ERR Slot $slot is already busy"))
+                }
+                if del && s.cl_owner[slot] != me.to_i64() && s.cl_owner[slot] >= 0 {
+                    // Redis deletes only own slots; others are a no-op
+                    // in its check (slot not busy for us). Keep no-op.
+                }
+            }
+            for slot in slots {
+                if del {
+                    if s.cl_owner[slot] == me.to_i64() {
+                        slot_set(mut s.cl_nodes[me].slots, slot, false)
+                    }
+                } else {
+                    slot_set(mut s.cl_nodes[me].slots, slot, true)
+                    s.cl_importing[slot] = -1
+                    s.cl_migrating[slot] = -1
+                }
+            }
+            cl_rebuild_owners(mut s)
+            cl_mark_dirty(mut s)
+            cl_broadcast_pong(mut s)
+            r.ok()
+        },
+        "addslotsrange" | "delslotsrange" => {
+            if a.len() < 4 || a.len() % 2 != 0 { return .Err(cl_arity(sub.clone())) }
+            let del = sub == "delslotsrange"
+            let ranges: Vec<(u64, u64)> = []
+            for i in 1..a.len() / 2 {
+                let start = cl_slot_arg(a, i * 2)?
+                let end = cl_slot_arg(a, i * 2 + 1)?
+                if start > end {
+                    return .Err(.Msg("ERR start slot number $start is greater than end slot number $end"))
+                }
+                for slot in start..end + 1 {
+                    if !del && s.cl_owner[slot] >= 0 {
+                        return .Err(.Msg("ERR Slot $slot is already busy"))
+                    }
+                }
+                ranges.push((start, end))
+            }
+            for rg in ranges {
+                for slot in rg.0..rg.1 + 1 {
+                    if del {
+                        if s.cl_owner[slot] == me.to_i64() {
+                            slot_set(mut s.cl_nodes[me].slots, slot, false)
+                        }
+                    } else {
+                        slot_set(mut s.cl_nodes[me].slots, slot, true)
+                        s.cl_importing[slot] = -1
+                        s.cl_migrating[slot] = -1
+                    }
+                }
+            }
+            cl_rebuild_owners(mut s)
+            cl_mark_dirty(mut s)
+            cl_broadcast_pong(mut s)
+            r.ok()
+        },
+        "flushslots" => {
+            if a.len() != 2 { return .Err(cl_arity("flushslots")) }
+            if s.dbs[0].map.len() > 0 {
+                return .Err(.Msg("ERR DB must be empty to perform CLUSTER FLUSHSLOTS."))
+            }
+            s.cl_nodes[me].slots = Vec.filled(2048, 0)
+            for slot in 0..CL_SLOTS {
+                s.cl_migrating[slot] = -1
+                s.cl_importing[slot] = -1
+            }
+            cl_rebuild_owners(mut s)
+            cl_mark_dirty(mut s)
+            cl_broadcast_pong(mut s)
+            r.ok()
+        },
+        "setslot" => {
+            if a.len() < 4 { return .Err(cl_arity("setslot")) }
+            if cl_is_slave(s, me) {
+                return .Err(.Msg("ERR Please use SETSLOT only with masters."))
+            }
+            let slot = cl_slot_arg(a, 2)?
+            if a.is(3, "migrating") && a.len() == 5 {
+                if s.cl_owner[slot] != me.to_i64() {
+                    return .Err(.Msg("ERR I'm not the owner of hash slot $slot"))
+                }
+                let .Some(n) = cl_node(s, lossy(a.at(4))) else {
+                    return .Err(.Msg("ERR I don't know about node ${lossy(a.at(4))}"))
+                }
+                if cl_is_slave(s, n) { return .Err(.Msg("ERR Target node is not a master")) }
+                s.cl_migrating[slot] = n.to_i64()
+                s.cl_importing[slot] = -1
+            } else if a.is(3, "importing") && a.len() == 5 {
+                if s.cl_owner[slot] == me.to_i64() {
+                    return .Err(.Msg("ERR I'm already the owner of hash slot $slot"))
+                }
+                let .Some(n) = cl_node(s, lossy(a.at(4))) else {
+                    return .Err(.Msg("ERR I don't know about node ${lossy(a.at(4))}"))
+                }
+                if cl_is_slave(s, n) { return .Err(.Msg("ERR Target node is not a master")) }
+                s.cl_importing[slot] = n.to_i64()
+                s.cl_migrating[slot] = -1
+            } else if a.is(3, "stable") && a.len() == 4 {
+                s.cl_importing[slot] = -1
+                s.cl_migrating[slot] = -1
+            } else if a.is(3, "node") && a.len() == 5 {
+                let .Some(n) = cl_node(s, lossy(a.at(4))) else {
+                    return .Err(.Msg("ERR Unknown node ${lossy(a.at(4))}"))
+                }
+                if cl_is_slave(s, n) { return .Err(.Msg("ERR Target node is not a master")) }
+                let was_mine = s.cl_owner[slot] == me.to_i64()
+                if was_mine && n != me && cl_count_keys(s, slot) > 0 {
+                    return .Err(.Msg("ERR Can't assign hashslot $slot to a different node while I still hold keys for this hash slot."))
+                }
+                let owner = s.cl_owner[slot]
+                if owner >= 0 { slot_set(mut s.cl_nodes[owner.to_u64()].slots, slot, false) }
+                slot_set(mut s.cl_nodes[n].slots, slot, true)
+                slot_set(mut s.cl_not_claiming, slot, false)
+                if cl_count_keys(s, slot) == 0 { s.cl_migrating[slot] = -1 }
+                cl_rebuild_owners(mut s)
+                if n == me && s.cl_importing[slot] >= 0 {
+                    s.cl_importing[slot] = -1
+                    let _ = cl_bump_epoch(mut s)
+                    cl_broadcast_pong(mut s)
+                }
+                if was_mine && n != me && s.cl_nodes[me].numslots == 0
+                    && setting(s, "cluster-allow-replica-migration") == "yes" {
+                    cl_set_master(mut s, n)
+                }
+            } else {
+                return .Err(.Msg("ERR Invalid CLUSTER SETSLOT action or number of arguments. Try CLUSTER HELP"))
+            }
+            cl_rebuild_owners(mut s)
+            cl_mark_dirty(mut s)
+            r.ok()
+        },
+        "bumpepoch" => {
+            if a.len() != 2 { return .Err(cl_arity("bumpepoch")) }
+            if cl_bump_epoch(mut s) {
+                r.status("BUMPED ${s.cl_nodes[me].epoch}")
+            } else {
+                r.status("STILL ${s.cl_nodes[me].epoch}")
+            }
+        },
+        "set-config-epoch" => {
+            if a.len() != 3 { return .Err(cl_arity("set-config-epoch")) }
+            let epoch = a.int(2)?
+            if epoch < 0 {
+                return .Err(.Msg("ERR Invalid config epoch specified: $epoch"))
+            }
+            let known: u64 = 0
+            for n in s.cl_nodes { if !n.gone { known += 1 } }
+            if known > 1 {
+                return .Err(.Msg("ERR The user can assign a config epoch only when the node does not know any other node."))
+            }
+            if s.cl_nodes[me].epoch != 0 {
+                return .Err(.Msg("ERR Node config epoch is already non-zero"))
+            }
+            s.cl_nodes[me].epoch = epoch.to_u64()
+            if s.cl_current_epoch < epoch.to_u64() { s.cl_current_epoch = epoch.to_u64() }
+            cl_mark_dirty(mut s)
+            r.ok()
+        },
+        "saveconfig" => {
+            if a.len() != 2 { return .Err(cl_arity("saveconfig")) }
+            s.ask = .ClusterSave
+        },
+        "meet" => {
+            if a.len() < 4 || a.len() > 5 { return .Err(cl_arity("meet")) }
+            let ip = lossy(a.at(2))
+            let .Some(port) = parse_int(a.at(3)) else {
+                return .Err(.Msg("ERR Invalid TCP base port specified: ${lossy(a.at(3))}"))
+            }
+            if port < 1 || port > 65535 {
+                return .Err(.Msg("ERR Invalid TCP base port specified: ${lossy(a.at(3))}"))
+            }
+            let cport = port.to_u64() + 10000
+            if a.len() == 5 {
+                let .Some(bus) = parse_int(a.at(4)) else {
+                    return .Err(.Msg("ERR Invalid TCP cluster port specified: ${lossy(a.at(4))}"))
+                }
+                if bus < 1 || bus > 65535 {
+                    return .Err(.Msg("ERR Invalid TCP cluster port specified: ${lossy(a.at(4))}"))
+                }
+                cport = bus.to_u64()
+            }
+            if ipv4_bits(ip) is .None {
+                return .Err(.Msg("ERR Invalid node address specified: $ip:$port"))
+            }
+            let host = if ip == "localhost" { "127.0.0.1".clone() } else { ip.clone() }
+            // Already known?
+            let known = false
+            for i in 0..s.cl_nodes.len() {
+                if !s.cl_nodes[i].gone && s.cl_nodes[i].ip == host && s.cl_nodes[i].port == port.to_u64() {
+                    known = true
+                }
+            }
+            if !known {
+                // Handshake node with a placeholder id; the real id is
+                // learned from its PONG. The placeholder is the
+                // sha1 of the address, padded — never advertised.
+                let placeholder = std.enc.hex_str(std.crypto.sha1("$host:$port"))[0..40].clone()
+                let i = cl_add_node(mut s, placeholder, host, port.to_u64(), cport,
+                    CL_MASTER | CL_HANDSHAKE | CL_MEET)
+                s.cl_nodes[i].retry_at = 0
+                cl_mark_dirty(mut s)
+            }
+            r.ok()
+        },
+        "forget" => {
+            if a.len() != 3 { return .Err(cl_arity("forget")) }
+            let .Some(n) = cl_node(s, lossy(a.at(2))) else {
+                return .Err(.Msg("ERR Unknown node ${lossy(a.at(2))}"))
+            }
+            if n == me {
+                return .Err(.Msg("ERR I tried hard but I can't forget myself..."))
+            }
+            if cl_is_slave(s, me) && s.cl_nodes[me].slaveof == s.cl_nodes[n].id {
+                return .Err(.Msg("ERR Can't forget my master!"))
+            }
+            s.cl_blacklist.push((s.cl_nodes[n].id.clone(), s.now + 60000))
+            cl_del_node(mut s, n)
+            r.ok()
+        },
+        "replicate" => {
+            if a.len() != 3 { return .Err(cl_arity("replicate")) }
+            let .Some(n) = cl_node(s, lossy(a.at(2))) else {
+                return .Err(.Msg("ERR Unknown node ${lossy(a.at(2))}"))
+            }
+            if n == me { return .Err(.Msg("ERR Can't replicate myself")) }
+            if cl_is_slave(s, n) {
+                return .Err(.Msg("ERR I can only replicate a master, not a replica."))
+            }
+            if cl_is_master(s, me) && (s.cl_nodes[me].numslots > 0 || s.dbs[0].map.len() > 0) {
+                return .Err(.Msg("ERR To set a master the node must be empty and without assigned slots."))
+            }
+            cl_set_master(mut s, n)
+            cl_broadcast_pong(mut s)
+            r.ok()
+        },
+        "replicas" | "slaves" => {
+            if a.len() != 3 { return .Err(cl_arity("replicas")) }
+            let .Some(n) = cl_node(s, lossy(a.at(2))) else {
+                return .Err(.Msg("ERR Unknown node ${lossy(a.at(2))}"))
+            }
+            if cl_is_slave(s, n) {
+                return .Err(.Msg("ERR The specified node is not a master"))
+            }
+            let use_pport = setting(s, "tls-cluster") == "yes" && !s.clients[s.cid].tls
+            let reps = cl_replicas_of(s, n)
+            r.array(reps.len())
+            for rep in reps { r.text(cl_node_line(s, rep, use_pport)) }
+        },
+        "count-failure-reports" => {
+            if a.len() != 3 { return .Err(cl_arity("count-failure-reports")) }
+            let .Some(n) = cl_node(s, lossy(a.at(2))) else {
+                return .Err(.Msg("ERR Unknown node ${lossy(a.at(2))}"))
+            }
+            r.count(cl_report_count(mut s, n))
+        },
+        "failover" => {
+            if a.len() > 3 { return .Err(cl_arity("failover")) }
+            let force = false
+            let takeover = false
+            if a.len() == 3 {
+                if a.is(2, "force") { force = true }
+                else if a.is(2, "takeover") { takeover = true; force = true }
+                else { return .Err(.Syntax) }
+            }
+            if cl_is_master(s, me) {
+                return .Err(.Msg("ERR You should send CLUSTER FAILOVER to a replica"))
+            }
+            let .Some(mi) = cl_node(s, s.cl_nodes[me].slaveof) else {
+                return .Err(.Msg("ERR I'm a replica but my master is unknown to me"))
+            }
+            if !force && (s.cl_nodes[mi].flags & CL_FAIL != 0
+                || (s.cl_nodes[mi].link < 0 && s.cl_nodes[mi].inbound < 0)) {
+                return .Err(.Msg("ERR Master is down or failed, please use CLUSTER FAILOVER FORCE"))
+            }
+            s.cl_mf_end = s.now + 5000
+            s.cl_mf_offset = -1
+            s.cl_mf_can_start = false
+            s.cl_mf_force = force
+            s.cl_auth_sent = false
+            s.cl_auth_time = 0
+            if takeover {
+                let _ = cl_bump_epoch(mut s)
+                cl_replace_master(mut s)
+            } else if force {
+                s.cl_mf_can_start = true
+            } else {
+                let msg = cl_build(mut s, CL_MFSTART, 0, 0, [])
+                cl_send_node(mut s, mi, msg, CL_MFSTART)
+            }
+            r.ok()
+        },
+        "reset" => {
+            if a.len() > 3 { return .Err(cl_arity("reset")) }
+            let hard = false
+            if a.len() == 3 {
+                if a.is(2, "hard") { hard = true }
+                else if a.is(2, "soft") {}
+                else { return .Err(.Syntax) }
+            }
+            if cl_is_master(s, me) && s.dbs[0].map.len() > 0 {
+                return .Err(.Msg("ERR CLUSTER RESET can't be called with master nodes containing keys"))
+            }
+            cl_reset(mut s, hard)
+            r.ok()
+        },
+        _ => {
+            return .Err(.Msg("ERR unknown subcommand '${lossy(a.at(1))}'. Try CLUSTER HELP."))
+        },
+    }
+    .Ok(())
+}
+
+/// clusterBumpConfigEpochWithoutConsensus. Whether it bumped.
+priv fn cl_bump_epoch(mut s: State) -> bool {
+    let max_epoch = s.cl_current_epoch
+    for n in s.cl_nodes {
+        if !n.gone && n.epoch > max_epoch { max_epoch = n.epoch }
+    }
+    let me = s.cl_me
+    if s.cl_nodes[me].epoch == 0 || s.cl_nodes[me].epoch != max_epoch {
+        s.cl_current_epoch += 1
+        s.cl_nodes[me].epoch = s.cl_current_epoch
+        cl_mark_dirty(mut s)
+        return true
+    }
+    false
+}
+
+priv fn cl_reset(mut s: State, hard: bool) {
+    let me = s.cl_me
+    if cl_is_slave(s, me) {
+        cl_set_node_as_master(mut s)
+        flush_db(mut s, 0)
+    }
+    for slot in 0..CL_SLOTS {
+        s.cl_migrating[slot] = -1
+        s.cl_importing[slot] = -1
+    }
+    s.cl_mf_end = 0
+    s.cl_mf_can_start = false
+    for i in 0..s.cl_nodes.len() {
+        if i != me && !s.cl_nodes[i].gone { cl_del_node(mut s, i) }
+    }
+    s.cl_nodes[me].slots = Vec.filled(2048, 0)
+    s.cl_nodes[me].numslots = 0
+    s.cl_nodes[me].flags = CL_MASTER | CL_MYSELF
+        | (s.cl_nodes[me].flags & CL_NOFAILOVER)
+    s.cl_nodes[me].slaveof = ""
+    s.cl_not_claiming = Vec.filled(2048, 0)
+    if hard {
+        s.cl_current_epoch = 0
+        s.cl_last_vote_epoch = 0
+        s.cl_nodes[me].epoch = 0
+        s.cl_nodes[me].id = cl_random_id(mut s)
+    }
+    cl_update_myself(mut s)
+    cl_rebuild_owners(mut s)
+    cl_mark_dirty(mut s)
+}
+
+priv fn cl_random_id(mut s: State) -> str {
+    std.enc.hex_str(std.crypto.sha1("${s.run_id}:${s.now_us}:${s.rng.below(1 << 40)}:${s.stat_commands}"))[0..40].clone()
+}
+
+// ---------- nodes.conf ----------
+
+priv fn cl_config_path(s: State) -> str {
+    let file = setting(s, "cluster-config-file")
+    if file.starts_with("/") { file } else { in_dir(s, file) }
+}
+
+/// Writes nodes.conf in Redis's format (node lines + vars line).
+/// Whether it worked.
+priv fn cl_save_config(mut s: State) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !s.cl_enabled { return true }
+    s.cl_save_want = false
+    let text = cl_nodes_text(s, false)
+    text.push("vars currentEpoch ${s.cl_current_epoch} lastVoteEpoch ${s.cl_last_vote_epoch}\n")
+    try {
+        std.sys.Fs.write_durable(cl_config_path(s), text, .Ordered)?
+        true
+    } catch {
+        _ => {
+            say("can't save cluster config ${cl_config_path(s)}")
+            false
+        },
+    }
+}
+
+/// Parses one nodes.conf line into the node table. False when broken.
+priv fn cl_parse_node_line(mut s: State, line: str) -> bool {
+    let w = words_of(line)
+    if w.len() < 8 { return false }
+    let id = w[0].clone()
+    if id.len() != 40 { return false }
+    // ip:port@cport[,hostname]
+    let addr = w[1].clone()
+    let host_part = addr.split("@")[0].clone()
+    let bus_part = if addr.split("@").len() > 1 { addr.split("@")[1].clone() } else { "".clone() }
+    let hostname = ""
+    let cport: u64 = 0
+    if bus_part.len() > 0 {
+        let bits = bus_part.split(",")
+        cport = std.num.parse_u64(bits[0]) ?? 0
+        if bits.len() > 1 { hostname = bits[1].clone() }
+    }
+    let ip = ""
+    let port: u64 = 0
+    let colon = host_part.split(":")
+    if colon.len() >= 2 {
+        ip = colon[0].clone()
+        port = std.num.parse_u64(colon[colon.len() - 1]) ?? 0
+    }
+    let flags: u64 = 0
+    for f in w[2].split(",") {
+        match f {
+            "myself" => flags |= CL_MYSELF,
+            "master" => flags |= CL_MASTER,
+            "slave" => flags |= CL_SLAVE,
+            "fail?" => flags |= CL_PFAIL,
+            "fail" => flags |= CL_FAIL,
+            "handshake" => flags |= CL_HANDSHAKE,
+            "noaddr" => flags |= CL_NOADDR,
+            "nofailover" => flags |= CL_NOFAILOVER,
+            _ => {},
+        }
+    }
+    let i = cl_add_node(mut s, id, ip, port, cport, flags)
+    s.cl_nodes[i].hostname = hostname
+    s.cl_nodes[i].slaveof = if w[3] == "-" { "".clone() } else { w[3].clone() }
+    s.cl_nodes[i].ping_sent = (std.num.parse_u64(w[4]) ?? 0).to_i64()
+    s.cl_nodes[i].pong_received = (std.num.parse_u64(w[5]) ?? 0).to_i64()
+    s.cl_nodes[i].epoch = std.num.parse_u64(w[6]) ?? 0
+    s.cl_nodes[i].data_received = s.now
+    for j in 8..w.len() {
+        let tok = w[j].clone()
+        if tok.starts_with("[") && tok.contains("->-") {
+            // [slot->-id] migrating (only meaningful on myself)
+            let inner = tok[1..tok.len() - 1].clone()
+            let parts = inner.split("->-")
+            if parts.len() == 2 {
+                if parse_u64(bytes_of(parts[0])) is .Some(slot) {
+                    if slot < CL_SLOTS {
+                        s.cl_migrating[slot] = -2
+                        // Resolved after all nodes are known; stash id
+                        // in blacklist-shaped side list via reports.
+                        s.cl_nodes[i].reports.push(("migrating:$slot:${parts[1]}", 0))
+                    }
+                }
+            }
+        } else if tok.starts_with("[") && tok.contains("-<-") {
+            let inner = tok[1..tok.len() - 1].clone()
+            let parts = inner.split("-<-")
+            if parts.len() == 2 {
+                if parse_u64(bytes_of(parts[0])) is .Some(slot) {
+                    if slot < CL_SLOTS {
+                        s.cl_nodes[i].reports.push(("importing:$slot:${parts[1]}", 0))
+                    }
+                }
+            }
+        } else if tok.contains("-") && !tok.starts_with("[") {
+            let parts = tok.split("-")
+            if parts.len() == 2 {
+                let a0 = std.num.parse_u64(parts[0]) ?? 99999
+                let a1 = std.num.parse_u64(parts[1]) ?? 99999
+                if a0 < CL_SLOTS && a1 < CL_SLOTS {
+                    for slot in a0..a1 + 1 { slot_set(mut s.cl_nodes[i].slots, slot, true) }
+                }
+            }
+        } else {
+            if parse_u64(bytes_of(tok)) is .Some(slot) {
+                if slot < CL_SLOTS { slot_set(mut s.cl_nodes[i].slots, slot, true) }
+            }
+        }
+    }
+    if flags & CL_MYSELF != 0 { s.cl_me = i }
+    true
+}
+
+/// Initialises cluster state at startup: loads nodes.conf when it
+/// exists (same identity/slots/peers), else starts fresh with a new
+/// id. Returns an error string, or "" on success.
+priv fn cl_init(mut s: State) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    if setting(s, "cluster-enabled") != "yes" { return "" }
+    if s.sentinel_mode { return "--cluster-enabled cannot be used with --sentinel" }
+    s.cl_enabled = true
+    s.cl_started = s.now
+    s.cl_owner = Vec.filled(CL_SLOTS, -1)
+    s.cl_migrating = Vec.filled(CL_SLOTS, -1)
+    s.cl_importing = Vec.filled(CL_SLOTS, -1)
+    s.cl_not_claiming = Vec.filled(2048, 0)
+    s.cl_sent = Vec.filled(11, 0)
+    s.cl_received = Vec.filled(11, 0)
+    let path = cl_config_path(s)
+    let loaded = false
+    if try { std.sys.Fs.exists(path)? } catch { _ => false } {
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            _ => return "can't read cluster config file '$path'",
+        }
+        if text.len() > 0 {
+            for line in text.split("\n") {
+                if line.len() == 0 { continue }
+                if line.starts_with("vars ") {
+                    let w = words_of(line)
+                    for j in 1..w.len() {
+                        if w[j] == "currentEpoch" && j + 1 < w.len() {
+                            s.cl_current_epoch = std.num.parse_u64(w[j + 1]) ?? 0
+                        }
+                        if w[j] == "lastVoteEpoch" && j + 1 < w.len() {
+                            s.cl_last_vote_epoch = std.num.parse_u64(w[j + 1]) ?? 0
+                        }
+                    }
+                    continue
+                }
+                if !cl_parse_node_line(mut s, line.clone()) {
+                    return "cluster config file '$path' is broken: $line"
+                }
+            }
+            loaded = s.cl_nodes.len() > 0
+        }
+    }
+    if !loaded {
+        let id = cl_random_id(mut s)
+        let i = cl_add_node(mut s, id, "127.0.0.1", s.port, cl_bus_port(s), CL_MASTER | CL_MYSELF)
+        s.cl_me = i
+    }
+    // Resolve migrating/importing annotations stashed during parse.
+    for i in 0..s.cl_nodes.len() {
+        let stash = std.mem.take(mut s.cl_nodes[i].reports)
+        for entry in stash {
+            let parts = entry.0.split(":")
+            if parts.len() == 3 {
+                if parse_u64(bytes_of(parts[1])) is .Some(slot) {
+                    if cl_node(s, parts[2].clone()) is .Some(n) {
+                        if parts[0] == "migrating" { s.cl_migrating[slot] = n.to_i64() }
+                        if parts[0] == "importing" { s.cl_importing[slot] = n.to_i64() }
+                    }
+                }
+            }
+        }
+    }
+    // Handshake entries from a previous life are useless.
+    for i in 0..s.cl_nodes.len() {
+        if i != s.cl_me && s.cl_nodes[i].flags & CL_HANDSHAKE != 0 {
+            s.cl_nodes[i].gone = true
+        }
+        s.cl_nodes[i].link = -1
+        s.cl_nodes[i].inbound = -1
+        s.cl_nodes[i].retry_at = 0
+        s.cl_nodes[i].data_received = s.now
+        s.cl_nodes[i].pong_received = s.now
+        s.cl_nodes[i].ping_sent = 0
+    }
+    s.cl_nodes[s.cl_me].flags |= CL_MYSELF
+    cl_update_myself(mut s)
+    cl_rebuild_owners(mut s)
+    cl_update_state(mut s)
+    // If nodes.conf says we are a replica, replicate from our primary.
+    if cl_is_slave(s, s.cl_me) && s.cl_nodes[s.cl_me].slaveof.len() > 0 {
+        if cl_node(s, s.cl_nodes[s.cl_me].slaveof) is .Some(mi) {
+            set_replicaof(mut s, s.cl_nodes[mi].ip.clone(), s.cl_nodes[mi].port)
+        }
+    }
+    if !cl_save_config(mut s) {
+        return "can't write cluster config file '$path'"
+    }
+    ""
+}
