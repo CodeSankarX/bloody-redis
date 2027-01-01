@@ -51,6 +51,13 @@ priv fn script_call(mut s: State, args: [lua.Value]) -> lua.Value needs { lua.Ho
         if s.script_ro { return lua_error("ERR Write commands are not allowed from read-only scripts.") }
         if s.refuse.len() > 0 { return lua_error(s.refuse) }
     }
+    if s.cl_enabled && !s.cl_script_cross {
+        for p in cl_key_positions(s, a) {
+            if s.cl_script_slot < 0 || key_slot(a.at(p)).to_i64() != s.cl_script_slot {
+                return lua_error("ERR Script attempted to access a non local key in a cluster node")
+            }
+        }
+    }
     if s.monitors > 0 && flags & F_ADMIN == 0 { feed_monitors(mut s, a) }
     let r = Reply { buf: std.bytes.Bytes.new() }
     call(mut s, i, a, mut r)
@@ -235,7 +242,10 @@ priv fn eval(mut s: State, a: Args, by_sha: bool, read_only: bool, mut r: Reply)
     let logged = std.mem.take(mut s.aof)
     s.in_script = true
     s.script_ro = read_only
+    s.cl_script_slot = if keys > 0 { key_slot(a.at(3)).to_i64() } else { -1 }
+    s.cl_script_cross = false
     let out = run_script(mut s, a, sha, keys.to_u64())
+    s.cl_script_slot = -1
     s.in_script = was
     s.script_ro = false
     wrap_log(mut s, move logged)
@@ -464,6 +474,9 @@ priv fn cmd_fcall(mut s: State, a: Args, read_only: bool, mut r: Reply) -> Resul
     let .Some((li, fi)) = function_at(s, a.at(1)) else { return .Err(.Msg("ERR Function not found")) }
     if keys < 0 { return .Err(.Msg("ERR Number of keys can't be negative")) }
     if keys.to_u64() > a.len() - 3 { return .Err(.Msg("ERR Number of keys can't be greater than number of args")) }
+    if s.cl_enabled && s.libraries[li].funcs[fi].flags.contains(b"no-cluster".to_vec()) {
+        return .Err(.Msg("ERR Can not run script on cluster, 'no-cluster' flag is set."))
+    }
     let no_writes = s.libraries[li].funcs[fi].flags.contains(b"no-writes".to_vec())
     if read_only && !no_writes {
         return .Err(.Msg("ERR Can not execute a script with write flag using *_ro command."))
@@ -474,6 +487,8 @@ priv fn cmd_fcall(mut s: State, a: Args, read_only: bool, mut r: Reply) -> Resul
     let logged = std.mem.take(mut s.aof)
     s.in_script = true
     s.script_ro = read_only || no_writes
+    s.cl_script_slot = if keys > 0 { key_slot(a.at(3)).to_i64() } else { -1 }
+    s.cl_script_cross = s.libraries[li].funcs[fi].flags.contains(b"allow-cross-slot-keys".to_vec())
     // KEYS and ARGV are set as globals for the call, as they are for scripts.
     if s.vm is .None {
         let _ = run_lua(mut s, bytes_of("return __run(function() return true end)"), false, false)
@@ -487,6 +502,8 @@ priv fn cmd_fcall(mut s: State, a: Args, read_only: bool, mut r: Reply) -> Resul
         .None => {},
     }
     let out = run_lua(mut s, bytes_of("return __run(function() return __fn_call(\"${lossy(a.at(1))}\", KEYS, ARGV) end)"), false, true)
+    s.cl_script_slot = -1
+    s.cl_script_cross = false
     s.in_script = was
     s.script_ro = false
     wrap_log(mut s, move logged)

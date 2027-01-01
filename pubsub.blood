@@ -35,7 +35,17 @@ priv fn publish(mut s: State, channel: [u8], message: [u8]) -> u64 {
 }
 
 priv fn cmd_publish(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
-    r.count(publish(mut s, a.at(1), a.at(2)))
+    if s.sentinel_mode {
+        if !a.at(1).eq(b"__sentinel__:hello") {
+            return .Err(.Msg("ERR Only HELLO messages are accepted by Sentinel instances."))
+        }
+        sent_hello(mut s, lossy(a.at(2)))
+        r.count(1)
+        return .Ok(())
+    }
+    let n = publish(mut s, a.at(1), a.at(2))
+    cl_propagate_publish(mut s, a.at(1), a.at(2), false)
+    r.count(n)
     .Ok(())
 }
 
@@ -44,8 +54,8 @@ priv fn cmd_spublish(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         .Some(i) => s.shards.values_view()[i].clone(),
         .None => [],
     }
-    // Redis 7.0.0 says `message` here; 7.0.1 and later say `smessage`.
-    for c in to { push_to(mut s, c, [b"message", a.at(1), a.at(2)]) }
+    for c in to { push_to(mut s, c, [b"smessage", a.at(1), a.at(2)]) }
+    cl_propagate_publish(mut s, a.at(1), a.at(2), true)
     r.count(to.len())
     .Ok(())
 }
