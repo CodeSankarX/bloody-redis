@@ -66,7 +66,9 @@ def speed():
 
 
 def footprint(pid):
-    """Megabytes in use. Not the resident size: macOS compresses idle memory, which that leaves out."""
+    """Megabytes in use. On macOS not the resident size: it compresses idle memory, which that leaves out."""
+    if sys.platform == "linux":
+        return int(re.search(r"Rss: +(\d+) kB", open("/proc/%d/smaps_rollup" % pid).read()).group(1)) * 1024 / 1e6
     text = subprocess.run(["footprint", "-f", "bytes", "-p", str(pid)], capture_output=True, text=True, check=True).stdout
     return int(re.search(r"Footprint: (\d+) B", text).group(1)) / 1e6
 

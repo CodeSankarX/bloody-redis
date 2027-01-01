@@ -614,6 +614,7 @@ priv fn cmd_memory(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     } else if a.is(1, "doctor") && a.len() == 2 {
         r.text("Hi Sam, I can't find any memory issue in your instance. I can only account for what occurs on this base.\n")
     } else if a.is(1, "purge") && a.len() == 2 {
+        let _ = std.mem.trim_heap()
         r.ok()
     } else if a.is(1, "malloc-stats") && a.len() == 2 {
         r.text("Stats not supported for the current allocator")

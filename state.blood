@@ -142,6 +142,11 @@ pub struct State {
     /// When a save was last tried, in seconds.
     tried_save: i64 = 0
     ops_mark: u64 = 0
+    /// When freed memory may next go back to the system, how much had been done the last time, and
+    /// whether a load, save or rewrite has left some since; see [[give_back]].
+    trim_at: i64 = 0
+    trim_mark: u64 = 0
+    trim_due: bool = true
     aof_ok: bool = true
     /// Why writes are turned away, after a failure to reach the disk; empty when they aren't.
     refuse: str = ""

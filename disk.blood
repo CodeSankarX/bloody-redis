@@ -1,5 +1,7 @@
 namespace bredis
 
+priv const TRIM_MS: i64 = 10000
+
 /// The append-only log in use.
 pub linear struct Disk {
     log: Option<std.os.Fd>
@@ -266,6 +268,7 @@ priv fn later(mut s: State, mut d: Disk) needs { std.sys.Fs, std.sys.Stdio } {
     if s.rewrite_soon { rewrite_log(mut s, mut d) }
     s.save_soon = false
     s.rewrite_soon = false
+    s.trim_due = true
 }
 
 /// Ten times a second: expiry, idle clients, save points and the log's upkeep.
@@ -276,6 +279,7 @@ priv fn cron(mut s: State, mut d: Disk) needs { std.sys.Fs } {
     s.peak = std.num.max(std.perf.peak_rss_bytes() ?? 0, s.rss)
     s.ops = (s.stat_commands - s.ops_mark) * 10
     s.ops_mark = s.stat_commands
+    give_back(mut s)
     let idle = limit_of(s, "timeout").to_i64() * 1000
     if idle > 0 {
         for i in 0..s.clients.len() {
@@ -303,6 +307,17 @@ priv fn cron(mut s: State, mut d: Disk) needs { std.sys.Fs } {
     }
     let pct = limit_of(s, "auto-aof-rewrite-percentage")
     if pct > 0 && d.size > limit_of(s, "auto-aof-rewrite-min-size") && d.size - d.base >= d.base * pct / 100 { s.rewrite_soon = true }
+}
+
+/// Returns freed memory to the system, at most every ten seconds and only if something ran since:
+/// on Linux the allocator keeps it otherwise. Clients wait meanwhile, for milliseconds.
+priv fn give_back(mut s: State) {
+    let done = s.stat_commands + s.stat_expired
+    if s.now < s.trim_at || (done == s.trim_mark && !s.trim_due) { return }
+    s.trim_at = s.now + TRIM_MS
+    s.trim_mark = done
+    s.trim_due = false
+    let _ = std.mem.trim_heap()
 }
 
 /// Drops expired keys nobody asks for: looks at 20 keys with an expiry at a time in each
