@@ -67,7 +67,8 @@ priv fn settings() -> Vec<(str, str, str)> {
         ("io-threads", "1", "f"),
         ("hz", "10", "f"),
         ("proto-max-bulk-len", "536870912", "f"),
-        ("client-query-buffer-limit", "1073741824", "f"),
+        ("client-query-buffer-limit", "1073741824", "m"),
+        ("client-output-buffer-limit", "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60", "v"),
         ("rdbcompression", "no", "f"),
         ("rdbchecksum", "yes", "f"),
         ("daemonize", "no", "f"),
@@ -138,6 +139,7 @@ priv fn apply_config(mut s: State) {
     s.policy = setting(s, "maxmemory-policy")
     s.samples = std.num.max(limit_of(s, "maxmemory-samples"), 1)
     s.backlog_cap = memory(setting(s, "repl-backlog-size")) ?? 1048576
+    let _ = parse_ob_limits(setting(s, "client-output-buffer-limit"), mut s.ob_hard, mut s.ob_soft, mut s.ob_secs)
     sync_default_user(mut s)
     s.need_pass = !(s.users.len() > 0 && s.users[0].on && s.users[0].nopass)
 }
@@ -168,6 +170,110 @@ priv fn memory(v: str) -> Option<u64> {
     if x > 1 << 40 { .None } else { .Some(x * per) }
 }
 
+/// Parses `class hard soft seconds ...` buffer limits into the three
+/// class slots (0 normal, 1 replica, 2 pubsub), merging over whatever
+/// the slots already hold, as Redis's partial CONFIG SET does. Error
+/// text matches Redis's.
+priv fn parse_ob_limits(v: str, mut hard: Vec<u64>, mut soft: Vec<u64>, mut secs: Vec<u64>) -> Result<(), str> {
+    let words: Vec<str> = []
+    for w in v.split(" ") {
+        if w.len() > 0 { words.push(w.clone()) }
+    }
+    if words.len() % 4 != 0 {
+        return .Err("Wrong number of arguments in buffer limit configuration.")
+    }
+    for i in 0..words.len() / 4 {
+        let class = match std.text.ascii_lower_str(words[i * 4]) {
+            "normal" => 0,
+            "slave" | "replica" => 1,
+            "pubsub" => 2,
+            _ => return .Err("Invalid client class specified in buffer limit configuration."),
+        }
+        let bad = "Error in hard, soft or soft_seconds setting in buffer limit configuration."
+        let .Some(h) = memory(words[i * 4 + 1]) else { return .Err(bad) }
+        let .Some(so) = memory(words[i * 4 + 2]) else { return .Err(bad) }
+        let .Some(se) = parse_u64(words[i * 4 + 3]) else { return .Err(bad) }
+        hard[class] = h
+        soft[class] = so
+        secs[class] = se
+    }
+    .Ok(())
+}
+
+/// The limits as Redis prints them in CONFIG GET (`slave`, not `replica`).
+priv fn ob_canonical(hard: Vec<u64>, soft: Vec<u64>, secs: Vec<u64>) -> str {
+    "normal ${hard[0]} ${soft[0]} ${secs[0]} slave ${hard[1]} ${soft[1]} ${secs[1]} pubsub ${hard[2]} ${soft[2]} ${secs[2]}"
+}
+
+/// Merges a (possibly partial) client-output-buffer-limit value over the
+/// current setting and gives back the canonical stored form.
+priv fn merge_ob_limit(s: State, v: str) -> Result<str, str> {
+    let hard = s.ob_hard.clone()
+    let soft = s.ob_soft.clone()
+    let secs = s.ob_secs.clone()
+    // The stored value is the base (startup flags merge before apply_config).
+    let _ = parse_ob_limits(setting(s, "client-output-buffer-limit"), mut hard, mut soft, mut secs)
+    parse_ob_limits(v, mut hard, mut soft, mut secs)?
+    .Ok(ob_canonical(hard, soft, secs))
+}
+
+/// Which output-buffer-limit class client `c` is in right now, as Redis
+/// classifies: a replica (or one still syncing) first, then a subscriber,
+/// then normal (monitors and tracking clients are normal, as in Redis).
+/// Cluster bus and Sentinel outbound links are not clients and never
+/// pass through here; the bus has cluster-link-sendbuf-limit instead.
+priv fn ob_class(c: Client) -> u64 {
+    if c.is_replica || c.sync_pending { 1 }
+    else if subscribed(c) > 0 { 2 }
+    else { 0 }
+}
+
+/// Bytes buffered for client `c` that count against its limit: the
+/// outbox (less any exempt full-sync snapshot) plus stream bytes held
+/// back while its snapshot is written.
+priv fn client_out_bytes(c: Client) -> u64 {
+    let held = if c.outbox.len() > c.ob_exempt { c.outbox.len() - c.ob_exempt } else { 0 }
+    held + c.sync_buf.len()
+}
+
+/// Enforces client `i`'s output-buffer limit after bytes were queued for
+/// it (or from cron, for the soft timer). Hard limit, or soft limit held
+/// for its seconds, marks the client `drop`: the event loop disconnects
+/// it at once and discards the buffer. Whether it is marked.
+priv fn ob_check(mut s: State, i: u64) -> bool {
+    if i >= s.clients.len() || !s.clients[i].open { return false }
+    ob_check_n(mut s, i, client_out_bytes(s.clients[i]))
+}
+
+/// [[ob_check]] with the byte count given, for when the client's reply
+/// buffer is out of the client being written (dispatch's `process`).
+priv fn ob_check_n(mut s: State, i: u64, bytes: u64) -> bool {
+    if i >= s.clients.len() || !s.clients[i].open { return false }
+    if s.clients[i].drop { return true }
+    let class = ob_class(s.clients[i])
+    let hard = s.ob_hard[class]
+    if hard > 0 && bytes > hard {
+        s.clients[i].drop = true
+        s.flush.push(i)
+        return true
+    }
+    let soft = s.ob_soft[class]
+    if soft == 0 || bytes <= soft {
+        s.clients[i].ob_soft_since = 0
+        return false
+    }
+    if s.clients[i].ob_soft_since == 0 {
+        s.clients[i].ob_soft_since = s.now
+        if s.ob_secs[class] > 0 { return false }
+    }
+    if s.now - s.clients[i].ob_soft_since >= (s.ob_secs[class] * 1000).to_i64() {
+        s.clients[i].drop = true
+        s.flush.push(i)
+        return true
+    }
+    false
+}
+
 /// Keyspace event flags in the order Redis prints them, with `A` for all of them.
 priv fn event_flags(v: str) -> Option<str> {
     let on = ""
@@ -192,6 +298,12 @@ priv fn accept_setting(name: str, kind: str, v: str) -> Result<str, str> {
         return match event_flags(v) {
             .Some(x) => .Ok(move x),
             .None => .Err("Invalid event class character. Use 'Ag$$lshzxeKEtmdn'."),
+        }
+    }
+    if name == "client-query-buffer-limit" {
+        return match memory(v) {
+            .Some(n) => if n < 1048576 { .Err("argument must be between 1048576 and 9223372036854775807 inclusive") } else { .Ok("$n") },
+            .None => .Err("argument must be a memory value"),
         }
     }
     if name == "save" {
@@ -269,7 +381,11 @@ priv fn start_with(mut s: State, name: str, v: str) -> Result<(), str> {
             .Err(e) => .Err(move e),
         }
     }
-    let got = accept_setting(name, if can { "v" } else { kind }, v)
+    let got = if name == "client-output-buffer-limit" {
+        merge_ob_limit(s, v)
+    } else {
+        accept_setting(name, if can { "v" } else { kind }, v)
+    }
     match move got {
         .Ok(x) => {
             s.config.insert(name.clone(), move x)
@@ -305,7 +421,13 @@ priv fn cmd_config(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
             for j in 1..i {
                 if same_word(a.at(j * 2), name) { return .Err(.Msg("ERR CONFIG SET failed (possibly related to argument '$name') - duplicate parameter")) }
             }
-            match accept_setting(name, kind, lossy(a.at(i * 2 + 1))) {
+            // Buffer limits merge per class over the current value.
+            let got = if name == "client-output-buffer-limit" {
+                merge_ob_limit(s, lossy(a.at(i * 2 + 1)))
+            } else {
+                accept_setting(name, kind, lossy(a.at(i * 2 + 1)))
+            }
+            match move got {
                 .Ok(v) => next.push((name, v.clone())),
                 .Err(why) => return .Err(.Msg("ERR CONFIG SET failed (possibly related to argument '$name') - $why")),
             }

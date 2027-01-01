@@ -26,6 +26,13 @@ pub struct Client {
     outbox: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Close once `outbox` is written.
     closing: bool = false
+    /// Output-buffer limit exceeded: disconnect at once, discarding output.
+    drop: bool = false
+    /// When the output buffer first passed its soft limit (unix ms, 0 = under).
+    ob_soft_since: i64 = 0
+    /// Leading outbox bytes exempt from the output-buffer limit: a full-sync
+    /// snapshot, which Redis does not count against the replica limit.
+    ob_exempt: u64 = 0
     /// Waiting for the socket to take more.
     stuck: bool = false
     in_multi: bool = false
@@ -284,6 +291,15 @@ pub struct State {
     backlog_head: u64 = 0
     /// Cached repl-backlog-size (apply_config), read on every write.
     backlog_cap: u64 = 1048576
+    /// client-output-buffer-limit by class (0 normal, 1 replica, 2 pubsub),
+    /// cached by apply_config; see config.blood.
+    ob_hard: Vec<u64> = [0, 268435456, 33554432]
+    ob_soft: Vec<u64> = [0, 67108864, 8388608]
+    ob_secs: Vec<u64> = [0, 60, 60]
+    /// INFO clients recent maxima, refreshed by cron.
+    recent_max_in: u64 = 0
+    recent_max_out: u64 = 0
+    recent_at: i64 = 0
     /// True once a replica has connected (or we follow a primary): only then
     /// is the backlog fed, as in Redis, where it is created by the first
     /// replica. Before that, writes only advance the offset (counted
