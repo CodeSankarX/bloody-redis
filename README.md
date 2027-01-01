@@ -71,7 +71,7 @@ Small collections are packed in Redis's own listpack and intset layouts, up to t
 (`hash-max-listpack-entries` and the like). Keys, and the entries of larger collections, keep name and
 value together in one record, on a page of records of that size; a collection of up to about 1 kB is in
 its key's record too. Memory freed by deleting goes back to the system within about
-20 seconds on macOS and 10 seconds on Linux, or at once with `MEMORY PURGE`.
+20 seconds on macOS and 10 seconds on Linux, where `MEMORY PURGE` returns it at once.
 
 ## On Linux
 

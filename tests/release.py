@@ -7,6 +7,10 @@ The server is FLUSHED, so point it only at a throwaway one.
 import sys, time
 from compare import Conn
 
+# macOS takes freed memory back in its own time, whatever the server asks for.
+MAC = sys.platform == "darwin"
+WAIT = 20 if MAC else 11
+
 c = Conn(int(sys.argv[1]))
 bad = 0
 
@@ -51,9 +55,15 @@ def one_by_one():
         c.do(["del", "big:%d" % i])
 
 
+def purge():
+    c.do(["memory", "purge"])
+    if MAC:
+        time.sleep(WAIT)
+
+
 c.do(["flushall"])
 empty = used()
-check("deletes, then MEMORY PURGE", one_by_one, lambda: c.do(["memory", "purge"]))
-check("deletes, then waiting", one_by_one, lambda: time.sleep(11))
-check("FLUSHALL, then waiting", lambda: c.do(["flushall"]), lambda: time.sleep(11))
+check("deletes, then MEMORY PURGE", one_by_one, purge)
+check("deletes, then waiting", one_by_one, lambda: time.sleep(WAIT))
+check("FLUSHALL, then waiting", lambda: c.do(["flushall"]), lambda: time.sleep(WAIT))
 sys.exit(bad > 0)
