@@ -76,7 +76,7 @@ footer a{color:var(--muted)}
   <p class="lead">redis, rewritten in <a class="stamp" href="https://blood-lang.org">Blood</a>.<br>
   same protocol. <span class="stamp">all 240 commands</span>. same RDB and AOF files.<br>
   <span class="stamp">faster</span> than redis, and uses less memory.</p>
-  <p class="warn"><strong>honest status.</strong> no cluster, sentinel or TLS yet. not a production replacement. closing the gaps.</p>
+  <p class="warn"><strong>honest status.</strong> snapshots, TLS, sentinel and cluster are in, interop-tested against real redis. modules are not in this release. it is early and unaudited — test it before trusting it with anything you cannot rebuild.</p>
   <div class="cta">
     <a class="stamp" href="https://github.com/CodeSankarX/bloody-redis">view on github</a>
     <a href="https://github.com/CodeSankarX/bloody-redis/releases">releases →</a>
@@ -111,7 +111,7 @@ footer a{color:var(--muted)}
     <tr><td>100k small hashes</td><td>33 MB</td><td>30 MB</td><td class="win">0.9x</td></tr>
   </table>
   <p class="note">small collections are packed in redis's own listpack and intset layouts. that was the hard part.</p>
-  <p style="margin-top:22px">controlled re-benchmark on a linux VM, persistence off, maxmemory 0: 1.12–1.27x pipelined SET/GET, 22–32% less server CPU per request. kernel and network cost per request is identical. the whole gap is user-space command handling.</p>
+  <p style="margin-top:22px">controlled re-benchmark on a linux VM, persistence off, maxmemory 0, re-run after the production gaps landed: 1.16–1.29x pipelined SET/GET, 21–32% less server CPU per request. kernel and network cost per request is identical. the whole gap is user-space command handling. that re-run first caught SET collapsed to ~44k/s — trimming the replication backlog was shifting ~1 MiB per write. fixed, and re-measured.</p>
 </div></section>
 
 <section id="ohlc"><div class="wrap">
@@ -119,18 +119,18 @@ footer a{color:var(--muted)}
   <p>600,000 synthetic one-minute candles. 80 symbols × 20 days × 375 candles. identical command streams replayed to both servers.</p>
   <table>
     <tr><th>phase</th><th>bloody-redis</th><th>redis</th><th></th></tr>
-    <tr><td>ingest, hash schema</td><td>418,585 /s</td><td>185,609 /s</td><td class="win">2.26x</td></tr>
-    <tr><td>latest candle</td><td>772,947 /s</td><td>329,727 /s</td><td class="win">2.34x</td></tr>
-    <tr><td>day-chart range, 375 candles</td><td>2,904 /s</td><td>1,221 /s</td><td class="win">2.38x</td></tr>
-    <tr><td>day-chart range, compact schema</td><td>18,377 /s</td><td>4,727 /s</td><td class="win">3.89x</td></tr>
-    <tr><td>update forming candle, compact</td><td>264,901 /s</td><td>291,651 /s</td><td class="loss">0.91x</td></tr>
+    <tr><td>ingest, hash schema</td><td>340,812 /s</td><td>180,925 /s</td><td class="win">1.88x</td></tr>
+    <tr><td>latest candle</td><td>635,551 /s</td><td>342,246 /s</td><td class="win">1.86x</td></tr>
+    <tr><td>day-chart range, 375 candles</td><td>2,606 /s</td><td>1,267 /s</td><td class="win">2.06x</td></tr>
+    <tr><td>day-chart range, compact schema</td><td>20,050 /s</td><td>5,204 /s</td><td class="win">3.85x</td></tr>
+    <tr><td>update forming candle, compact</td><td>427,579 /s</td><td>324,412 /s</td><td class="win">1.32x</td></tr>
   </table>
-  <p class="note">the loss is real. updating the forming candle in compact form is a path redis wins. schema choice mattered as much as server choice.</p>
+  <p class="note">post-gaps re-run on the same VM. the lead narrowed on ingest and latest after the production-gap work; chart ranges held. updating the forming candle in compact form used to lose 0.91x — a sorted-set fix flipped it to 1.32x. schema choice mattered as much as server choice.</p>
 </div></section>
 
 <section id="gaps"><div class="wrap">
   <h2>production gaps</h2>
-  <p>closing them one batch at a time. replication interop with real redis is verified in both directions.</p>
+  <p>closed one batch at a time, each interop-tested against real redis 7.0.15. the partial notes are part of the claim.</p>
   <ul class="list">
     <li class="done">all 240 top-level commands, incl. FUNCTION / FCALL</li>
     <li class="done">replication: PSYNC, partial resync, WAIT, coordinated FAILOVER</li>
@@ -140,11 +140,12 @@ footer a{color:var(--muted)}
     <li class="done">CLIENT PAUSE / TRACKING</li>
     <li class="done">COMMAND DOCS, MIGRATE</li>
     <li class="done">RDB + AOF compatibility, both directions</li>
-    <li class="todo">cluster</li>
-    <li class="todo">sentinel</li>
-    <li class="todo">TLS</li>
-    <li class="todo">modules</li>
-    <li class="todo">non-blocking snapshots</li>
+    <li class="done">cluster: hash slots, MOVED/ASK, gossip bus speaking redis's binary protocol, replica election, manual reshard + failover, TLS bus; mixed cluster with real redis verified. no replica migration to orphaned primaries yet</li>
+    <li class="done">sentinel: monitoring, quorum election, failover, interop with real redis both ways. the config file is never rewritten, so a restarted sentinel re-reads the configured primary</li>
+    <li class="done">TLS: tls-port, client-cert auth, replication over TLS. a replica also verifies the primary's hostname — stricter than redis, the certificate needs a SAN for the dialled host</li>
+    <li class="done">non-blocking snapshots: fork-based BGSAVE / BGREWRITEAOF / full sync. the child serialises the snapshot in memory before writing, where redis streams</li>
+    <li class="todo">modules: not supported in this release, parked for a later one</li>
+    <li class="todo">script gaps: no cmsgpack / struct / loadstring / RESP3 in scripts; pre-7.0 ziplist RDB refused</li>
   </ul>
 </div></section>
 

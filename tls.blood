@@ -1,0 +1,432 @@
+namespace bredis
+
+// TLS via OpenSSL (libssl/libcrypto), the same library Redis uses with
+// BUILD_TLS=yes. Blood's std has no TLS server, so this is a thin FFI
+// wrapper: contexts are built from the tls-* settings, and each TLS
+// connection is an SSL object driven nonblocking from the poll loop in
+// main.blood (accept/connect/read/write all report WANT_READ/WANT_WRITE
+// instead of blocking).
+//
+// Semantics follow Redis 7.0's tls.c where they are observable:
+//   * tls-auth-clients yes/optional/no maps to SSL_VERIFY_PEER |
+//     FAIL_IF_NO_PEER_CERT / PEER / NONE, decided per connection.
+//   * The outbound (replica) context always verifies the primary's
+//     certificate against tls-ca-cert-file/dir and presents
+//     tls-client-cert-file (falling back to tls-cert-file).
+//   * Protocols default to TLSv1.2+TLSv1.3; tls-protocols selects with
+//     SSL_OP_NO_* bits, as Redis does.
+// One deliberate difference: the replica also checks the primary's
+// hostname (SSL_set1_host, plus SNI for non-IP hosts), which Redis does
+// not. A primary certificate therefore needs a SAN for the host/IP the
+// replica dials, as any properly issued certificate has.
+
+@repr(transparent)
+pub struct SslMethod { priv raw: u64 }
+
+@repr(transparent)
+pub struct SslCtx { priv raw: u64 }
+
+@repr(transparent)
+pub struct Ssl { priv raw: u64 }
+
+@repr(transparent)
+pub struct Bio { priv raw: u64 }
+
+@repr(transparent)
+pub struct EvpPkey { priv raw: u64 }
+
+@repr(transparent)
+pub struct DhParams { priv raw: u64 }
+
+@repr(transparent)
+pub struct CaList { priv raw: u64 }
+
+extern service SslSys {
+    fn server_method() -> Option<SslMethod> = "TLS_server_method";
+    fn client_method() -> Option<SslMethod> = "TLS_client_method";
+    fn ctx_new(m: SslMethod) -> Option<SslCtx> = "SSL_CTX_new";
+    fn ctx_free(ctx: SslCtx) = "SSL_CTX_free";
+    fn ssl_new(ctx: SslCtx) -> Option<Ssl> = "SSL_new";
+    fn ssl_free(ssl: Ssl) = "SSL_free";
+    fn use_chain(ctx: SslCtx, file: std.ffi.CStr) -> i32 = "SSL_CTX_use_certificate_chain_file";
+    fn use_key(ctx: SslCtx, key: EvpPkey) -> i32 = "SSL_CTX_use_PrivateKey";
+    fn check_key(ctx: SslCtx) -> i32 = "SSL_CTX_check_private_key";
+    fn load_verify(ctx: SslCtx, file: Option<std.ffi.CStr>, dir: Option<std.ffi.CStr>) -> i32 = "SSL_CTX_load_verify_locations";
+    fn ctx_set_verify(ctx: SslCtx, mode: i32, cb: Option<std.ffi.Ptr<u8>>) = "SSL_CTX_set_verify";
+    fn ssl_set_verify(ssl: Ssl, mode: i32, cb: Option<std.ffi.Ptr<u8>>) = "SSL_set_verify";
+    fn ctx_set_options(ctx: SslCtx, op: u64) -> u64 = "SSL_CTX_set_options";
+    fn ctx_ctrl(ctx: SslCtx, cmd: i32, larg: i64, parg: Option<std.ffi.Ptr<u8>>) -> i64 = "SSL_CTX_ctrl";
+    fn ctx_ctrl_dh(ctx: SslCtx, cmd: i32, larg: i64, parg: DhParams) -> i64 = "SSL_CTX_ctrl";
+    fn ssl_ctrl_str(ssl: Ssl, cmd: i32, larg: i64, parg: std.ffi.CStr) -> i64 = "SSL_ctrl";
+    fn set_ciphers(ctx: SslCtx, list: std.ffi.CStr) -> i32 = "SSL_CTX_set_cipher_list";
+    fn set_ciphersuites(ctx: SslCtx, list: std.ffi.CStr) -> i32 = "SSL_CTX_set_ciphersuites";
+    fn ctx_set_timeout(ctx: SslCtx, t: i64) -> i64 = "SSL_CTX_set_timeout";
+    fn set_client_ca_list(ctx: SslCtx, list: CaList) = "SSL_CTX_set_client_CA_list";
+    fn load_client_ca(file: std.ffi.CStr) -> Option<CaList> = "SSL_load_client_CA_file";
+    fn set_fd(ssl: Ssl, fd: i32) -> i32 = "SSL_set_fd";
+    fn accept(ssl: Ssl) -> i32 = "SSL_accept";
+    fn connect(ssl: Ssl) -> i32 = "SSL_connect";
+    fn read(ssl: Ssl, @ptr mut buf: [u8], num: i32) -> i32 = "SSL_read";
+    fn write(ssl: Ssl, @ptr buf: [u8], num: i32) -> i32 = "SSL_write";
+    fn pending(ssl: Ssl) -> i32 = "SSL_pending";
+    fn shutdown(ssl: Ssl) -> i32 = "SSL_shutdown";
+    fn get_error(ssl: Ssl, ret: i32) -> i32 = "SSL_get_error";
+    fn set1_host(ssl: Ssl, host: std.ffi.CStr) -> i32 = "SSL_set1_host";
+    fn bio_new_file(file: std.ffi.CStr, mode: std.ffi.CStr) -> Option<Bio> = "BIO_new_file";
+    fn bio_free(bio: Bio) -> i32 = "BIO_free";
+    fn read_private_key(bio: Bio, out: Option<std.ffi.Ptr<u8>>, cb: Option<std.ffi.Ptr<u8>>, pass: Option<std.ffi.CStr>) -> Option<EvpPkey> = "PEM_read_bio_PrivateKey";
+    fn read_dh(bio: Bio, out: Option<std.ffi.Ptr<u8>>, cb: Option<std.ffi.Ptr<u8>>, u: Option<std.ffi.Ptr<u8>>) -> Option<DhParams> = "PEM_read_bio_DHparams";
+    fn dh_free(dh: DhParams) = "DH_free";
+    fn pkey_free(key: EvpPkey) = "EVP_PKEY_free";
+    fn err_get() -> u64 = "ERR_get_error";
+    fn err_string(code: u64, mut buf: [u8]) = "ERR_error_string_n";
+    fn err_clear() = "ERR_clear_error";
+}
+
+/// SSL_get_error codes we act on.
+priv const SSL_WANT_READ: i32 = 2
+priv const SSL_WANT_WRITE: i32 = 3
+
+/// How long a TLS handshake may take before the connection is dropped,
+/// so a silent or garbage peer cannot hold a slot forever.
+priv const TLS_HS_TIMEOUT_MS: i64 = 10000
+
+/// The tls-* settings that shape a context pair, as plain values so a
+/// CONFIG SET can be validated before it is committed.
+pub struct TlsCfg {
+    cert: str = ""
+    key: str = ""
+    key_pass: str = ""
+    client_cert: str = ""
+    client_key: str = ""
+    client_key_pass: str = ""
+    ca_file: str = ""
+    ca_dir: str = ""
+    dh_file: str = ""
+    protocols: str = ""
+    ciphers: str = ""
+    ciphersuites: str = ""
+    prefer_server: bool = false
+    session_caching: bool = true
+    session_size: u64 = 20480
+    session_timeout: u64 = 300
+    auth_clients: str = "yes"
+    replication: bool = false
+    cluster: bool = false
+    port: u64 = 0
+}
+
+/// The current tls-* settings.
+priv fn tls_cfg(s: State) -> TlsCfg {
+    TlsCfg {
+        cert: setting(s, "tls-cert-file"),
+        key: setting(s, "tls-key-file"),
+        key_pass: setting(s, "tls-key-file-pass"),
+        client_cert: setting(s, "tls-client-cert-file"),
+        client_key: setting(s, "tls-client-key-file"),
+        client_key_pass: setting(s, "tls-client-key-file-pass"),
+        ca_file: setting(s, "tls-ca-cert-file"),
+        ca_dir: setting(s, "tls-ca-cert-dir"),
+        dh_file: setting(s, "tls-dh-params-file"),
+        protocols: setting(s, "tls-protocols"),
+        ciphers: setting(s, "tls-ciphers"),
+        ciphersuites: setting(s, "tls-ciphersuites"),
+        prefer_server: setting(s, "tls-prefer-server-ciphers") == "yes",
+        session_caching: setting(s, "tls-session-caching") == "yes",
+        session_size: limit_of(s, "tls-session-cache-size"),
+        session_timeout: limit_of(s, "tls-session-cache-timeout"),
+        auth_clients: setting(s, "tls-auth-clients"),
+        replication: setting(s, "tls-replication") == "yes",
+        cluster: setting(s, "tls-cluster") == "yes",
+        port: limit_of(s, "tls-port"),
+    }
+}
+
+/// Whether TLS must be configured at all (Redis's condition).
+priv fn tls_wanted(c: TlsCfg) -> bool {
+    c.port > 0 || c.replication || c.cluster
+}
+
+/// The oldest OpenSSL error, drained, for a log line or startup failure.
+priv fn tls_err() -> str needs { SslSys } {
+    let code = SslSys.err_get()
+    if code == 0 { return "unknown error" }
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    SslSys.err_string(code, mut buf)
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    // Drain the rest so a later failure reports its own error.
+    while SslSys.err_get() != 0 {}
+    lossy(buf[0..n])
+}
+
+/// `v` as a C string in the current arena; `.None` when it holds a NUL.
+priv fn cstr(v: str) -> Option<std.ffi.CStr> needs { std.mem.Arena } {
+    try { .Some(std.ffi.CStr.from_str(v)?) } catch { _ => .None }
+}
+
+/// SSL_OP_NO_* bits for the protocols `v` does not name. Empty means
+/// Redis's default (TLSv1.2 and TLSv1.3). `.None` for a bad token.
+priv fn protocol_options(v: str) -> Option<u64> {
+    let want1 = false
+    let want11 = false
+    let want12 = false
+    let want13 = false
+    let seen = false
+    for w in words_of(std.text.ascii_lower_str(v)) {
+        seen = true
+        match w {
+            "tlsv1" => want1 = true,
+            "tlsv1.1" => want11 = true,
+            "tlsv1.2" => want12 = true,
+            "tlsv1.3" => want13 = true,
+            _ => return .None,
+        }
+    }
+    if !seen { want12 = true; want13 = true }
+    // SSL_OP_NO_SSLv3 | SSL_OP_NO_COMPRESSION | DONT_INSERT_EMPTY_FRAGMENTS
+    let op: u64 = (1 << 25) | (1 << 17) | (1 << 11)
+    if !want1 { op |= 1 << 26 }
+    if !want11 { op |= 1 << 28 }
+    if !want12 { op |= 1 << 27 }
+    if !want13 { op |= 1 << 29 }
+    .Some(op)
+}
+
+/// Loads `key_file` (decrypting with `pass` when given) into `ctx`.
+/// Reading the key ourselves, rather than SSL_CTX_use_PrivateKey_file,
+/// is what makes tls-key-file-pass work without a C password callback.
+priv fn load_key(ctx: SslCtx, key_file: str, pass: str) -> Result<(), str> needs { SslSys, std.mem.Arena } {
+    let .Some(path) = cstr(key_file) else { return .Err("tls-key-file contains a NUL byte") }
+    let .Some(bio) = SslSys.bio_new_file(path, c"r") else {
+        return .Err("failed to open private key file '$key_file': ${tls_err()}")
+    }
+    let pw: Option<std.ffi.CStr> = if pass.len() > 0 { cstr(pass) } else { .None }
+    let key = SslSys.read_private_key(bio, .None, .None, pw)
+    let _ = SslSys.bio_free(bio)
+    let .Some(k) = key else {
+        return .Err("failed to load private key '$key_file': ${tls_err()}")
+    }
+    let ok = SslSys.use_key(ctx, k)
+    SslSys.pkey_free(k)
+    if ok <= 0 { return .Err("failed to use private key '$key_file': ${tls_err()}") }
+    .Ok(())
+}
+
+/// One context (server or client side) from `c`. `client` selects the
+/// client certificate/key when configured, as Redis's client context.
+priv fn build_ctx(c: TlsCfg, client: bool, op: u64) -> Result<SslCtx, str> needs { SslSys, std.mem.Arena } {
+    let method = if client { SslSys.client_method() } else { SslSys.server_method() }
+    let .Some(m) = method else { return .Err("OpenSSL has no TLS method") }
+    let .Some(ctx) = SslSys.ctx_new(m) else { return .Err("SSL_CTX_new failed: ${tls_err()}") }
+    // From here every failure frees ctx before returning.
+    let cert = if client && c.client_cert.len() > 0 { c.client_cert } else { c.cert }
+    let key = if client && c.client_key.len() > 0 { c.client_key } else { c.key }
+    let pass = if client && c.client_key.len() > 0 { c.client_key_pass } else { c.key_pass }
+    let fail = ""
+    let .Some(cert_c) = cstr(cert) else { fail = "certificate file path contains a NUL byte"; SslSys.ctx_free(ctx); return .Err(fail) }
+    if SslSys.use_chain(ctx, cert_c) <= 0 {
+        fail = "failed to load certificate '$cert': ${tls_err()}"
+        SslSys.ctx_free(ctx)
+        return .Err(fail)
+    }
+    match load_key(ctx, key, pass) {
+        .Err(why) => { SslSys.ctx_free(ctx); return .Err(why) },
+        .Ok(_) => {},
+    }
+    if SslSys.check_key(ctx) <= 0 {
+        fail = "private key '$key' does not match certificate '$cert': ${tls_err()}"
+        SslSys.ctx_free(ctx)
+        return .Err(fail)
+    }
+    if c.ca_file.len() > 0 || c.ca_dir.len() > 0 {
+        let f: Option<std.ffi.CStr> = if c.ca_file.len() > 0 { cstr(c.ca_file) } else { .None }
+        let d: Option<std.ffi.CStr> = if c.ca_dir.len() > 0 { cstr(c.ca_dir) } else { .None }
+        if (c.ca_file.len() > 0 && f is .None) || (c.ca_dir.len() > 0 && d is .None) || SslSys.load_verify(ctx, f, d) <= 0 {
+            fail = "failed to load CA certificate(s) '${c.ca_file}${c.ca_dir}': ${tls_err()}"
+            SslSys.ctx_free(ctx)
+            return .Err(fail)
+        }
+        // Name the CA in the CertificateRequest so clients can pick a
+        // certificate; takes ownership of the list.
+        if !client && c.ca_file.len() > 0 {
+            if cstr(c.ca_file) is .Some(ca_c) {
+                if SslSys.load_client_ca(ca_c) is .Some(list) { SslSys.set_client_ca_list(ctx, list) }
+            }
+        }
+    }
+    if c.ciphers.len() > 0 {
+        let ok = match cstr(c.ciphers) {
+            .Some(list) => SslSys.set_ciphers(ctx, list),
+            .None => 0,
+        }
+        if ok <= 0 {
+            fail = "failed to configure ciphers '${c.ciphers}': ${tls_err()}"
+            SslSys.ctx_free(ctx)
+            return .Err(fail)
+        }
+    }
+    if c.ciphersuites.len() > 0 {
+        let ok = match cstr(c.ciphersuites) {
+            .Some(list) => SslSys.set_ciphersuites(ctx, list),
+            .None => 0,
+        }
+        if ok <= 0 {
+            fail = "failed to configure ciphersuites '${c.ciphersuites}': ${tls_err()}"
+            SslSys.ctx_free(ctx)
+            return .Err(fail)
+        }
+    }
+    let _ = SslSys.ctx_set_options(ctx, op)
+    // Partial writes with a moving buffer: the outbox is consumed from
+    // the front as bytes go out, exactly what these modes allow.
+    // SSL_CTRL_MODE = 33, ENABLE_PARTIAL_WRITE|ACCEPT_MOVING_WRITE_BUFFER = 3.
+    let _ = SslSys.ctx_ctrl(ctx, 33, 3, .None)
+    // Verify the peer by default; the server side relaxes this per
+    // connection for tls-auth-clients optional/no.
+    SslSys.ctx_set_verify(ctx, 1 | 2, .None)
+    if !client {
+        if c.session_caching {
+            // SSL_CTRL_SET_SESS_CACHE_MODE = 44, SERVER = 2;
+            // SSL_CTRL_SET_SESS_CACHE_SIZE = 42.
+            let _ = SslSys.ctx_ctrl(ctx, 44, 2, .None)
+            let _ = SslSys.ctx_ctrl(ctx, 42, c.session_size.to_i64(), .None)
+            let _ = SslSys.ctx_set_timeout(ctx, c.session_timeout.to_i64())
+        } else {
+            let _ = SslSys.ctx_ctrl(ctx, 44, 0, .None)
+        }
+        if c.prefer_server {
+            // SSL_OP_CIPHER_SERVER_PREFERENCE
+            let _ = SslSys.ctx_set_options(ctx, 1 << 22)
+        }
+        if c.dh_file.len() > 0 {
+            match load_dh(ctx, c.dh_file) {
+                .Err(why) => { SslSys.ctx_free(ctx); return .Err(why) },
+                .Ok(_) => {},
+            }
+        } else {
+            // SSL_CTRL_SET_DH_AUTO = 118: OpenSSL picks DH parameters.
+            let _ = SslSys.ctx_ctrl(ctx, 118, 1, .None)
+        }
+    }
+    .Ok(ctx)
+}
+
+/// tls-dh-params-file into the server context.
+priv fn load_dh(ctx: SslCtx, file: str) -> Result<(), str> needs { SslSys, std.mem.Arena } {
+    let .Some(path) = cstr(file) else { return .Err("tls-dh-params-file contains a NUL byte") }
+    let .Some(bio) = SslSys.bio_new_file(path, c"r") else {
+        return .Err("failed to open DH params file '$file': ${tls_err()}")
+    }
+    let dh = SslSys.read_dh(bio, .None, .None, .None)
+    let _ = SslSys.bio_free(bio)
+    let .Some(params) = dh else {
+        return .Err("failed to load DH params file '$file': ${tls_err()}")
+    }
+    // SSL_CTRL_SET_TMP_DH = 3; the context keeps its own reference.
+    let ok = SslSys.ctx_ctrl_dh(ctx, 3, 0, params)
+    SslSys.dh_free(params)
+    if ok <= 0 { return .Err("failed to use DH params file '$file': ${tls_err()}") }
+    .Ok(())
+}
+
+/// Builds the (server, client) context pair for `c`, or explains why
+/// not. Validation mirrors Redis's tlsConfigure. The caller owns both
+/// contexts and frees them with [[tls_free_ctx]]; existing connections
+/// keep the context they were created from (OpenSSL refcounts it), so
+/// swapping contexts on CONFIG SET never disturbs live clients.
+priv fn tls_build(c: TlsCfg) -> Result<(SslCtx, SslCtx), str> needs { SslSys } {
+    if c.cert.len() == 0 { return .Err("no tls-cert-file configured") }
+    if c.key.len() == 0 { return .Err("no tls-key-file configured") }
+    if (c.auth_clients != "no" || c.cluster || c.replication) && c.ca_file.len() == 0 && c.ca_dir.len() == 0 {
+        return .Err("either tls-ca-cert-file or tls-ca-cert-dir must be specified when tls-cluster, tls-replication or tls-auth-clients are enabled")
+    }
+    let .Some(op) = protocol_options(c.protocols) else {
+        return .Err("invalid tls-protocols '${c.protocols}': use a combination of 'TLSv1', 'TLSv1.1', 'TLSv1.2' and 'TLSv1.3'")
+    }
+    provide { std.mem.Arena } {
+        let server = match build_ctx(c, false, op) {
+            .Ok(ctx) => ctx,
+            .Err(why) => return .Err(why),
+        }
+        match build_ctx(c, true, op) {
+            .Ok(client) => .Ok((server, client)),
+            .Err(why) => {
+                SslSys.ctx_free(server)
+                .Err(why)
+            },
+        }
+    }
+}
+
+priv fn tls_free_ctx(move ctx: Option<SslCtx>) needs { SslSys } {
+    if ctx is .Some(c) { SslSys.ctx_free(c) }
+}
+
+priv fn tls_free_ssl(move ssl: Option<Ssl>, shutdown: bool) needs { SslSys } {
+    if ssl is .Some(s) {
+        // Best-effort close_notify: one nonblocking attempt, never wait
+        // for the peer's reply (Redis does the same on close).
+        if shutdown { let _ = SslSys.shutdown(s) }
+        SslSys.ssl_free(s)
+    }
+}
+
+/// A server-side SSL for an accepted fd, with the verify mode
+/// tls-auth-clients asks for. `.None` when OpenSSL refuses.
+priv fn tls_accept_ssl(ctx: SslCtx, fd: i32, auth_clients: str) -> Option<Ssl> needs { SslSys } {
+    SslSys.err_clear()
+    let .Some(ssl) = SslSys.ssl_new(ctx) else { return .None }
+    let mode: i32 = match auth_clients {
+        "no" => 0,
+        "optional" => 1,
+        _ => 1 | 2,
+    }
+    SslSys.ssl_set_verify(ssl, mode, .None)
+    if SslSys.set_fd(ssl, fd) <= 0 {
+        SslSys.ssl_free(ssl)
+        return .None
+    }
+    .Some(ssl)
+}
+
+/// A client-side SSL for dialling the primary: verify the certificate
+/// chain (context default) and the hostname, SNI for named hosts.
+priv fn tls_connect_ssl(ctx: SslCtx, fd: i32, host: str) -> Option<Ssl> needs { SslSys } {
+    SslSys.err_clear()
+    let .Some(ssl) = SslSys.ssl_new(ctx) else { return .None }
+    if SslSys.set_fd(ssl, fd) <= 0 {
+        SslSys.ssl_free(ssl)
+        return .None
+    }
+    provide { std.mem.Arena } {
+        if cstr(host) is .Some(h) {
+            let _ = SslSys.set1_host(ssl, h)
+            if ipv4_bits(host) is .None {
+                // SSL_CTRL_SET_TLSEXT_HOSTNAME = 55, host_name = 0.
+                let _ = SslSys.ssl_ctrl_str(ssl, 55, 0, h)
+            }
+        }
+    }
+    .Some(ssl)
+}
+
+/// One handshake step. 1 = done, 0 = wants `want` (1 read, 2 write),
+/// -1 = failed (garbage, bad certificate, plain HTTP, ...).
+priv fn tls_handshake(ssl: Ssl, server: bool, mut want: u8) -> i32 needs { SslSys } {
+    SslSys.err_clear()
+    let ret = if server { SslSys.accept(ssl) } else { SslSys.connect(ssl) }
+    if ret == 1 { return 1 }
+    match SslSys.get_error(ssl, ret) {
+        SSL_WANT_READ => { want = 1; 0 },
+        SSL_WANT_WRITE => { want = 2; 0 },
+        _ => -1,
+    }
+}
+
+test "tls protocols parse" {
+    assert protocol_options("") == protocol_options("TLSv1.2 TLSv1.3")
+    assert protocol_options("tlsv1.3") is .Some(_)
+    assert protocol_options("TLSv9") is .None
+    assert protocol_options("TLSv1.2 bogus") is .None
+}
