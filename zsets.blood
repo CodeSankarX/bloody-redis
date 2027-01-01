@@ -1,0 +1,710 @@
+namespace bredis
+
+/// `ZADD`'s conditions.
+@derive(Copy)
+pub struct AddRule {
+    nx: bool = false
+    xx: bool = false
+    gt: bool = false
+    lt: bool = false
+    incr: bool = false
+}
+
+@derive(Copy)
+pub enum Added {
+    New(f64)
+    Changed(f64)
+    Same(f64)
+    /// The conditions ruled it out.
+    Skipped
+    Nan
+}
+
+priv fn add_score(mut z: ZSet, m: [u8], by: f64, rule: AddRule) -> Added {
+    let .Some(old) = z.score(m) else {
+        if rule.xx { return .Skipped }
+        let _ = z.put(m, by)
+        return .New(by)
+    }
+    if rule.nx { return .Skipped }
+    let x = if rule.incr { old + by } else { by }
+    if x.is_nan() { return .Nan }
+    if (rule.gt && x <= old) || (rule.lt && x >= old) { return .Skipped }
+    if x == old { return .Same(x) }
+    let _ = z.put(m, x)
+    .Changed(x)
+}
+
+/// Applies score and member words from `at` to the end.
+priv fn zadd(mut s: State, a: Args, at: u64, rule: AddRule, ch: bool, mut r: Reply) -> Result<(), Fail> {
+    if at >= a.len() || (a.len() - at) % 2 != 0 { return .Err(.Syntax) }
+    if rule.nx && rule.xx { return .Err(.Msg("ERR XX and NX options at the same time are not compatible")) }
+    if (rule.gt && rule.nx) || (rule.lt && rule.nx) || (rule.gt && rule.lt) { return .Err(.Msg("ERR GT, LT, and/or NX options at the same time are not compatible")) }
+    if rule.incr && a.len() - at != 2 { return .Err(.Msg("ERR INCR option supports a single increment-element pair")) }
+    let n = (a.len() - at) / 2
+    let scores: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { scores.push(a.float(at + i * 2)?) }
+    let k = a.at(1)
+    if rule.xx && slot_of(mut s, k, .ZSet)? is .None {
+        if rule.incr { r.null() } else { r.int(0) }
+        return .Ok(())
+    }
+    let slot = slot_for(mut s, k, .ZSet)?
+    let added: i64 = 0
+    let updated: i64 = 0
+    let last: Option<f64> = .None
+    for i in 0..n {
+        match add_score(mut s.zsets[slot], a.at(at + i * 2 + 1), scores[i], rule) {
+            .New(x) => {
+                added += 1
+                last = .Some(x)
+            },
+            .Changed(x) => {
+                updated += 1
+                last = .Some(x)
+            },
+            .Same(x) => last = .Some(x),
+            .Skipped => last = .None,
+            .Nan => return .Err(.Msg("ERR resulting score is not a number (NaN)")),
+        }
+    }
+    if added + updated > 0 {
+        changed(mut s, k)
+        signal(mut s, k)
+        notify(mut s, 'z', if rule.incr { "zincr" } else { "zadd" }, k)
+    }
+    if rule.incr {
+        match last {
+            .Some(x) => r.double(x),
+            .None => r.null(),
+        }
+    } else {
+        r.int(if ch { added + updated } else { added })
+    }
+    .Ok(())
+}
+
+priv fn cmd_zadd(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let rule = AddRule {}
+    let ch = false
+    let i: u64 = 2
+    while i < a.len() {
+        if a.is(i, "nx") {
+            rule.nx = true
+        } else if a.is(i, "xx") {
+            rule.xx = true
+        } else if a.is(i, "gt") {
+            rule.gt = true
+        } else if a.is(i, "lt") {
+            rule.lt = true
+        } else if a.is(i, "ch") {
+            ch = true
+        } else if a.is(i, "incr") {
+            rule.incr = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    zadd(mut s, a, i, rule, ch, mut r)
+}
+
+priv fn cmd_zincrby(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { zadd(mut s, a, 2, AddRule { incr: true }, false, mut r) }
+
+priv fn cmd_zscore(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if slot_of(mut s, a.at(1), .ZSet)? is .Some(slot) {
+        if s.zsets[slot].score(a.at(2)) is .Some(x) {
+            r.double(x)
+            return .Ok(())
+        }
+    }
+    r.null()
+    .Ok(())
+}
+
+priv fn cmd_zmscore(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let slot = slot_of(mut s, a.at(1), .ZSet)?
+    r.array(a.len() - 2)
+    for i in 2..a.len() {
+        let x: Option<f64> = match slot {
+            .Some(z) => s.zsets[z].score(a.at(i)),
+            .None => .None,
+        }
+        match x {
+            .Some(v) => r.double(v),
+            .None => r.null(),
+        }
+    }
+    .Ok(())
+}
+
+priv fn cmd_zcard(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    r.count(match slot_of(mut s, a.at(1), .ZSet)? {
+        .Some(slot) => s.zsets[slot].len(),
+        .None => 0,
+    })
+    .Ok(())
+}
+
+/// After members left the sorted set at `k`.
+priv fn zset_shrunk(mut s: State, k: [u8], slot: u64, event: str) {
+    changed(mut s, k)
+    notify(mut s, 'z', event, k)
+    drop_if(mut s, k, s.zsets[slot].len() == 0)
+}
+
+priv fn cmd_zrem(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let n: i64 = 0
+    if slot_of(mut s, a.at(1), .ZSet)? is .Some(slot) {
+        for i in 2..a.len() {
+            if s.zsets[slot].remove(a.at(i)) { n += 1 }
+        }
+        if n > 0 { zset_shrunk(mut s, a.at(1), slot, "zrem") }
+    }
+    r.int(n)
+    .Ok(())
+}
+
+priv fn zrank(mut s: State, a: Args, rev: bool, mut r: Reply) -> Result<(), Fail> {
+    if slot_of(mut s, a.at(1), .ZSet)? is .Some(slot) {
+        if s.zsets[slot].score(a.at(2)) is .Some(x) {
+            let at = s.zsets[slot].rank(x, a.at(2))
+            r.count(if rev { s.zsets[slot].len() - 1 - at } else { at })
+            return .Ok(())
+        }
+    }
+    r.null()
+    .Ok(())
+}
+
+priv fn cmd_zrank(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { zrank(mut s, a, false, mut r) }
+
+priv fn cmd_zrevrank(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { zrank(mut s, a, true, mut r) }
+
+pub enum By {
+    Rank { from: i64, to: i64 }
+    Score { min: f64, min_open: bool, max: f64, max_open: bool }
+    Lex { min: LexBound, max: LexBound }
+}
+
+pub enum LexBound {
+    Lowest
+    Highest
+    At { m: Vec<u8>, open: bool }
+}
+
+priv fn score_bound(w: [u8]) -> Result<(f64, bool), Fail> {
+    let open = w.len() > 0 && w[0] == '('
+    match parse_float(if open { w[1..] } else { w }) {
+        .Some(x) => .Ok((x, open)),
+        .None => .Err(.Msg("ERR min or max is not a float")),
+    }
+}
+
+priv fn lex_bound(w: [u8]) -> Result<LexBound, Fail> {
+    if w.len() == 1 && w[0] == '-' { return .Ok(.Lowest) }
+    if w.len() == 1 && w[0] == '+' { return .Ok(.Highest) }
+    if w.len() > 0 && (w[0] == '[' || w[0] == '(') { return .Ok(.At { m: w[1..].to_vec(), open: w[0] == '(' }) }
+    .Err(.Msg("ERR min or max not valid string range item"))
+}
+
+priv fn by_score(min: [u8], max: [u8]) -> Result<By, Fail> {
+    let a = score_bound(min)?
+    let b = score_bound(max)?
+    .Ok(.Score { min: a.0, min_open: a.1, max: b.0, max_open: b.1 })
+}
+
+priv fn by_lex(min: [u8], max: [u8]) -> Result<By, Fail> { .Ok(.Lex { min: lex_bound(min)?, max: lex_bound(max)? }) }
+
+/// Whether `m` comes before the members bound `b` lets in, as a lower bound or (`upper`) is still
+/// within it as an upper one.
+priv fn lex_before(m: [u8], b: LexBound, upper: bool) -> bool {
+    match b {
+        .Lowest => false,
+        .Highest => true,
+        .At { m: x, open } => match std.bytes.cmp(m, x) {
+            .Less => true,
+            .Equal => open != upper,
+            .Greater => false,
+        },
+    }
+}
+
+/// The ranks `from..to` that `by` selects, counting from the top for `rev` rank ranges.
+priv fn select(z: ZSet, by: By, rev: bool) -> (u64, u64) {
+    match by {
+        .Rank { from, to } => {
+            let (x, y) = bounds(z.len(), from, to)
+            if rev { (z.len() - y, z.len() - x) } else { (x, y) }
+        },
+        .Score { min, min_open, max, max_open } => {
+            let x = z.count { v, _ => v < min || (min_open && v == min) }
+            let y = z.count { v, _ => v < max || (!max_open && v == max) }
+            (x, std.num.max(x, y))
+        },
+        .Lex { min, max } => {
+            let x = z.count { _, m => lex_before(m, min, false) }
+            let y = z.count { _, m => lex_before(m, max, true) }
+            (x, std.num.max(x, y))
+        },
+    }
+}
+
+/// A `ZRANGE` in any spelling.
+pub struct Range {
+    by: By
+    rev: bool = false
+    scores: bool = false
+    offset: i64 = 0
+    count: i64 = -1
+}
+
+priv fn collect(z: ZSet, q: Range) -> Vec<(Vec<u8>, f64)> {
+    let out: Vec<(Vec<u8>, f64)> = []
+    let (x, y) = window(z, q)
+    if y > x { z.walk(if q.rev { y - 1 } else { x }, y - x, q.rev) { m, v => out.push((m.to_vec(), v)) } }
+    out
+}
+
+/// The ranks `q` covers once its `LIMIT` is applied.
+priv fn window(z: ZSet, q: Range) -> (u64, u64) {
+    let (x, y) = select(z, q.by, q.rev)
+    if q.offset < 0 { return (x, x) }
+    let skip = std.num.min(q.offset.to_u64(), y - x)
+    let take = if q.count < 0 { y - x - skip } else { std.num.min(q.count.to_u64(), y - x - skip) }
+    if q.rev { (y - skip - take, y - skip) } else { (x + skip, x + skip + take) }
+}
+
+priv fn show_range(mut s: State, k: [u8], q: Range, mut r: Reply) -> Result<(), Fail> {
+    let .Some(slot) = slot_of(mut s, k, .ZSet)? else {
+        r.array(0)
+        return .Ok(())
+    }
+    let (x, y) = window(s.zsets[slot], q)
+    let n = y - x
+    let nested = q.scores && r.resp3
+    r.array(if q.scores && !nested { n * 2 } else { n })
+    if n > 0 {
+        s.zsets[slot].walk(if q.rev { y - 1 } else { x }, n, q.rev) { m, v =>
+            if nested { r.array(2) }
+            r.bulk(m)
+            if q.scores { r.double(v) }
+        }
+    }
+    .Ok(())
+}
+
+/// Reads `ZRANGE`'s words from `at`, where the minimum is.
+priv fn range_args(a: Args, at: u64, store: bool) -> Result<Range, Fail> {
+    let score = false
+    let lex = false
+    let rev = false
+    let scores = false
+    let limit: Option<(i64, i64)> = .None
+    let i = at + 2
+    while i < a.len() {
+        if a.is(i, "byscore") {
+            score = true
+        } else if a.is(i, "bylex") {
+            lex = true
+        } else if a.is(i, "rev") {
+            rev = true
+        } else if !store && a.is(i, "withscores") {
+            scores = true
+        } else if a.is(i, "limit") && i + 2 < a.len() {
+            limit = .Some((a.int(i + 1)?, a.int(i + 2)?))
+            i += 2
+        } else {
+            return .Err(.Syntax)
+        }
+        i += 1
+    }
+    if limit is .Some(_) && !score && !lex { return .Err(.Msg("ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX")) }
+    if scores && lex { return .Err(.Msg("ERR syntax error, WITHSCORES not supported in combination with BYLEX")) }
+    // A reversed range names its maximum first.
+    let (lo, hi) = if rev && (score || lex) { (at + 1, at) } else { (at, at + 1) }
+    let by = if score { by_score(a.at(lo), a.at(hi))? } else if lex { by_lex(a.at(lo), a.at(hi))? } else { By.Rank { from: a.int(at)?, to: a.int(at + 1)? } }
+    let l = limit ?? (0, -1)
+    .Ok(Range { by: move by, rev, scores, offset: l.0, count: l.1 })
+}
+
+priv fn cmd_zrange(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { show_range(mut s, a.at(1), range_args(a, 2, false)?, mut r) }
+
+/// The older spellings: bounds at words 2 and 3, then `WITHSCORES` and `LIMIT`.
+priv fn old_range(mut s: State, a: Args, move by: By, rev: bool, lex: bool, mut r: Reply) -> Result<(), Fail> {
+    let q = Range { by: move by, rev }
+    let i: u64 = 4
+    while i < a.len() {
+        if a.is(i, "withscores") && !lex {
+            q.scores = true
+        } else if a.is(i, "limit") && i + 2 < a.len() && !(q.by is .Rank { .. }) {
+            q.offset = a.int(i + 1)?
+            q.count = a.int(i + 2)?
+            i += 2
+        } else {
+            return .Err(.Syntax)
+        }
+        i += 1
+    }
+    show_range(mut s, a.at(1), q, mut r)
+}
+
+priv fn cmd_zrevrange(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { old_range(mut s, a, .Rank { from: a.int(2)?, to: a.int(3)? }, true, false, mut r) }
+
+priv fn cmd_zrangebyscore(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { old_range(mut s, a, by_score(a.at(2), a.at(3))?, false, false, mut r) }
+
+priv fn cmd_zrevrangebyscore(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { old_range(mut s, a, by_score(a.at(3), a.at(2))?, true, false, mut r) }
+
+priv fn cmd_zrangebylex(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { old_range(mut s, a, by_lex(a.at(2), a.at(3))?, false, true, mut r) }
+
+priv fn cmd_zrevrangebylex(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { old_range(mut s, a, by_lex(a.at(3), a.at(2))?, true, true, mut r) }
+
+/// Replaces `k` with a sorted set of `items`, or deletes it when there are none.
+priv fn store_zset(mut s: State, k: [u8], items: Vec<(Vec<u8>, f64)>, event: str, mut r: Reply) -> Result<(), Fail> {
+    let gone = find(mut s, k) is .Some(_) && remove_key(mut s, k)
+    if items.len() > 0 {
+        let slot = slot_for(mut s, k, .ZSet)?
+        for it in items { let _ = s.zsets[slot].put(it.0, it.1) }
+        signal(mut s, k)
+        notify(mut s, 'z', event, k)
+    } else if gone {
+        notify(mut s, 'g', "del", k)
+    }
+    if gone || items.len() > 0 { changed(mut s, k) }
+    r.count(items.len())
+    .Ok(())
+}
+
+priv fn cmd_zrangestore(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let q = range_args(a, 3, true)?
+    let items: Vec<(Vec<u8>, f64)> = match slot_of(mut s, a.at(2), .ZSet)? {
+        .Some(slot) => collect(s.zsets[slot], q),
+        .None => [],
+    }
+    store_zset(mut s, a.at(1), items, "zrangestore", mut r)
+}
+
+priv fn count_in(mut s: State, a: Args, move by: By, mut r: Reply) -> Result<(), Fail> {
+    r.count(match slot_of(mut s, a.at(1), .ZSet)? {
+        .Some(slot) => {
+            let (x, y) = select(s.zsets[slot], by, false)
+            y - x
+        },
+        .None => 0,
+    })
+    .Ok(())
+}
+
+priv fn cmd_zcount(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { count_in(mut s, a, by_score(a.at(2), a.at(3))?, mut r) }
+
+priv fn cmd_zlexcount(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { count_in(mut s, a, by_lex(a.at(2), a.at(3))?, mut r) }
+
+priv fn remove_range(mut s: State, a: Args, move by: By, event: str, mut r: Reply) -> Result<(), Fail> {
+    let .Some(slot) = slot_of(mut s, a.at(1), .ZSet)? else {
+        r.int(0)
+        return .Ok(())
+    }
+    let items = collect(s.zsets[slot], Range { by: move by })
+    for it in items { let _ = s.zsets[slot].remove(it.0) }
+    if items.len() > 0 { zset_shrunk(mut s, a.at(1), slot, event) }
+    r.count(items.len())
+    .Ok(())
+}
+
+priv fn cmd_zremrangebyrank(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { remove_range(mut s, a, .Rank { from: a.int(2)?, to: a.int(3)? }, "zremrangebyrank", mut r) }
+
+priv fn cmd_zremrangebyscore(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { remove_range(mut s, a, by_score(a.at(2), a.at(3))?, "zremrangebyscore", mut r) }
+
+priv fn cmd_zremrangebylex(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { remove_range(mut s, a, by_lex(a.at(2), a.at(3))?, "zremrangebylex", mut r) }
+
+/// Takes up to `n` members off the low or high end of the sorted set at `k`.
+priv fn take_members(mut s: State, k: [u8], slot: u64, n: u64, high: bool) -> Vec<(Vec<u8>, f64)> {
+    let items = collect(s.zsets[slot], Range { by: .Rank { from: 0, to: -1 }, rev: high, count: n.to_i64() })
+    for it in items { let _ = s.zsets[slot].remove(it.0) }
+    if items.len() > 0 { zset_shrunk(mut s, k, slot, if high { "zpopmax" } else { "zpopmin" }) }
+    items
+}
+
+priv fn zpop(mut s: State, a: Args, high: bool, mut r: Reply) -> Result<(), Fail> {
+    if a.len() > 3 { return .Err(.Syntax) }
+    let n: i64 = 1
+    if a.len() == 3 {
+        n = a.int_or(2, -1)
+        if n < 0 { return .Err(.Msg("ERR value is out of range, must be positive")) }
+    }
+    let .Some(slot) = slot_of(mut s, a.at(1), .ZSet)? else {
+        r.array(0)
+        return .Ok(())
+    }
+    let items = take_members(mut s, a.at(1), slot, n.to_u64(), high)
+    let nested = r.resp3 && a.len() == 3
+    r.array(if nested { items.len() } else { items.len() * 2 })
+    for it in items {
+        if nested { r.array(2) }
+        r.bulk(it.0)
+        r.double(it.1)
+    }
+    .Ok(())
+}
+
+priv fn cmd_zpopmin(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { zpop(mut s, a, false, mut r) }
+
+priv fn cmd_zpopmax(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { zpop(mut s, a, true, mut r) }
+
+priv fn bzpop(mut s: State, a: Args, high: bool, mut r: Reply) -> Result<(), Fail> {
+    let last = a.len() - 1
+    let wait = timeout(a, last)?
+    for i in 1..last {
+        if slot_of(mut s, a.at(i), .ZSet)? is .Some(slot) {
+            let items = take_members(mut s, a.at(i), slot, 1, high)
+            r.array(3)
+            r.bulk(a.at(i))
+            r.bulk(items[0].0)
+            r.double(items[0].1)
+            rewrite(mut s, if high { "ZPOPMAX" } else { "ZPOPMIN" }, [a.at(i)])
+            return .Ok(())
+        }
+    }
+    .Err(.Block(wait))
+}
+
+priv fn cmd_bzpopmin(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { bzpop(mut s, a, false, mut r) }
+
+priv fn cmd_bzpopmax(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { bzpop(mut s, a, true, mut r) }
+
+priv fn zmpop(mut s: State, a: Args, at: u64, mut r: Reply) -> Result<bool, Fail> {
+    let n = key_count(a, at, "numkeys")?
+    let end = at + 1 + n
+    if end >= a.len() || (!a.is(end, "min") && !a.is(end, "max")) { return .Err(.Syntax) }
+    let high = a.is(end, "max")
+    let count = tail_count(a, end + 1)?
+    for i in at + 1..end {
+        if slot_of(mut s, a.at(i), .ZSet)? is .Some(slot) {
+            let items = take_members(mut s, a.at(i), slot, count, high)
+            r.array(2)
+            r.bulk(a.at(i))
+            r.array(items.len())
+            for it in items {
+                r.array(2)
+                r.bulk(it.0)
+                r.double(it.1)
+            }
+            rewrite(mut s, if high { "ZPOPMAX" } else { "ZPOPMIN" }, [a.at(i), int_bytes(items.len().to_i64())])
+            return .Ok(true)
+        }
+    }
+    .Ok(false)
+}
+
+priv fn cmd_zmpop(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !zmpop(mut s, a, 1, mut r)? { r.null_array() }
+    .Ok(())
+}
+
+priv fn cmd_bzmpop(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let wait = timeout(a, 1)?
+    if !zmpop(mut s, a, 2, mut r)? { return .Err(.Block(wait)) }
+    .Ok(())
+}
+
+/// The sorted sets, or plain sets with every score 1, at words `from..to`.
+priv fn inputs(mut s: State, a: Args, from: u64, to: u64) -> Result<Vec<Option<(Kind, u64)>>, Fail> {
+    let out: Vec<Option<(Kind, u64)>> = []
+    for i in from..to {
+        let .Some(at) = look(mut s, a.at(i)) else {
+            out.push(.None)
+            continue
+        }
+        let es = s.dbs[s.cur].map.values_view()
+        if es[at].kind != .ZSet && es[at].kind != .Set { return .Err(.WrongType) }
+        out.push(.Some((es[at].kind, es[at].slot)))
+    }
+    .Ok(move out)
+}
+
+priv fn input_score(s: State, from: Option<(Kind, u64)>, m: [u8]) -> Option<f64> {
+    let .Some(i) = from else { return .None }
+    if i.0 == .ZSet { return s.zsets[i.1].score(m) }
+    if s.sets[i.1].index_of_slice_opt(m) is .Some(_) { .Some(1.0) } else { .None }
+}
+
+priv fn input_members(s: State, from: Option<(Kind, u64)>) -> [Vec<u8>] from { s } {
+    match from {
+        .Some(i) => if i.0 == .ZSet { s.zsets[i.1].map.keys_view() } else { s.sets[i.1].keys_view() },
+        .None => s.sets_none.view_of(),
+    }
+}
+
+@derive(Copy)
+pub enum Merge {
+    Sum
+    Min
+    Max
+}
+
+priv fn merge(how: Merge, x: f64, y: f64) -> f64 {
+    match how {
+        .Sum => if (x + y).is_nan() { 0.0 } else { x + y },
+        .Min => if y < x { y } else { x },
+        .Max => if y > x { y } else { x },
+    }
+}
+
+/// `ZUNION` and its relatives over the `n` keys from word `at`; options follow them.
+priv fn zcombine(mut s: State, a: Args, at: u64, op: Algebra, store: bool) -> Result<(Vec<(Vec<u8>, f64)>, bool), Fail> {
+    let n = a.int(at - 1)?
+    if n < 1 { return .Err(.Msg("ERR at least 1 input key is needed for '${lower_str(a.at(0))}' command")) }
+    if n.to_u64() > a.len() - at { return .Err(.Syntax) }
+    let end = at + n.to_u64()
+    let from = inputs(mut s, a, at, end)?
+    let weights: Vec<f64> = Vec.filled(from.len(), 1.0)
+    let how: Merge = .Sum
+    let scores = false
+    let i = end
+    while i < a.len() {
+        if !(op is .Diff) && a.is(i, "weights") && i + from.len() < a.len() {
+            for j in 0..from.len() {
+                let .Some(x) = parse_float(a.at(i + 1 + j)) else { return .Err(.Msg("ERR weight value is not a float")) }
+                weights[j] = x
+            }
+            i += from.len() + 1
+        } else if !(op is .Diff) && a.is(i, "aggregate") && i + 1 < a.len() {
+            if a.is(i + 1, "sum") {
+                how = .Sum
+            } else if a.is(i + 1, "min") {
+                how = .Min
+            } else if a.is(i + 1, "max") {
+                how = .Max
+            } else {
+                return .Err(.Syntax)
+            }
+            i += 2
+        } else if !store && a.is(i, "withscores") {
+            scores = true
+            i += 1
+        } else {
+            return .Err(.Syntax)
+        }
+    }
+    let z = ZSet.new(s.key)
+    let walk: u64 = if op is .Union { from.len() } else { 1 }
+    for j in 0..walk {
+        for m in input_members(s, from[j]) {
+            if z.map.index_of_slice_opt(m) is .Some(_) { continue }
+            let total: Option<f64> = .None
+            let keep = true
+            for x in 0..from.len() {
+                let .Some(v) = input_score(s, from[x], m) else {
+                    if op is .Inter { keep = false }
+                    continue
+                }
+                if op is .Diff {
+                    if x == 0 { total = .Some(v) } else { keep = false }
+                    continue
+                }
+                let w = if (v * weights[x]).is_nan() { 0.0 } else { v * weights[x] }
+                total = .Some(match total {
+                    .Some(t) => merge(how, t, w),
+                    .None => w,
+                })
+            }
+            if keep && total is .Some(t) { let _ = z.put(m, t) }
+        }
+    }
+    .Ok((collect(z, Range { by: .Rank { from: 0, to: -1 } }), scores))
+}
+
+priv fn show_combined(mut s: State, a: Args, op: Algebra, mut r: Reply) -> Result<(), Fail> {
+    let got = zcombine(mut s, a, 2, op, false)?
+    let nested = got.1 && r.resp3
+    r.array(if got.1 && !nested { got.0.len() * 2 } else { got.0.len() })
+    for it in got.0 {
+        if nested { r.array(2) }
+        r.bulk(it.0)
+        if got.1 { r.double(it.1) }
+    }
+    .Ok(())
+}
+
+priv fn cmd_zunion(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { show_combined(mut s, a, .Union, mut r) }
+
+priv fn cmd_zinter(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { show_combined(mut s, a, .Inter, mut r) }
+
+priv fn cmd_zdiff(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { show_combined(mut s, a, .Diff, mut r) }
+
+priv fn store_combined(mut s: State, a: Args, op: Algebra, event: str, mut r: Reply) -> Result<(), Fail> {
+    let got = zcombine(mut s, a, 3, op, true)?
+    store_zset(mut s, a.at(1), got.0, event, mut r)
+}
+
+priv fn cmd_zunionstore(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { store_combined(mut s, a, .Union, "zunionstore", mut r) }
+
+priv fn cmd_zinterstore(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { store_combined(mut s, a, .Inter, "zinterstore", mut r) }
+
+priv fn cmd_zdiffstore(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { store_combined(mut s, a, .Diff, "zdiffstore", mut r) }
+
+priv fn cmd_zintercard(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let n = inter_keys(a)?
+    let limit = card_limit(a, 2 + n)?
+    let from = inputs(mut s, a, 2, 2 + n)?
+    let hits: u64 = 0
+    for m in input_members(s, from[0]) {
+        let all = true
+        for f in from { all = all && input_score(s, f, m) is .Some(_) }
+        if all { hits += 1 }
+        if limit > 0 && hits == limit { break }
+    }
+    r.count(hits)
+    .Ok(())
+}
+
+priv fn cmd_zrandmember(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.len() > 4 || (a.len() == 4 && !a.is(3, "withscores")) { return .Err(.Syntax) }
+    let count: i64 = if a.len() > 2 { pick_count(a, 2)? } else { 1 }
+    let .Some(slot) = slot_of(mut s, a.at(1), .ZSet)? else {
+        if a.len() > 2 { r.array(0) } else { r.null() }
+        return .Ok(())
+    }
+    let hits = picks(mut s.rng, s.zsets[slot].len(), count)
+    if a.len() == 2 {
+        r.bulk(s.zsets[slot].map.keys_view()[hits[0]])
+        return .Ok(())
+    }
+    let scores = a.len() == 4
+    r.array(if scores && !r.resp3 { hits.len() * 2 } else { hits.len() })
+    for i in hits {
+        if scores && r.resp3 { r.array(2) }
+        r.bulk(s.zsets[slot].map.keys_view()[i])
+        if scores { r.double(s.zsets[slot].map.values_view()[i]) }
+    }
+    .Ok(())
+}
+
+priv fn cmd_zscan(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let o = scan_opts(a, 2, false)?
+    let hits: Vec<(Vec<u8>, f64)> = []
+    let next: u64 = 0
+    if slot_of(mut s, a.at(1), .ZSet)? is .Some(slot) {
+        let n = s.zsets[slot].len()
+        let (from, to) = scan_small(o, n)
+        next = from
+        if n <= 128 {
+            s.zsets[slot].walk(0, n, false) { m, x => if fits(o, m) { hits.push((m.to_vec(), x)) } }
+        } else {
+            for i in from..to {
+                let m = s.zsets[slot].map.keys_view()[i].view_of()
+                if fits(o, m) { hits.push((m.to_vec(), s.zsets[slot].map.values_view()[i])) }
+            }
+        }
+    }
+    r.array(2)
+    r.text("$next")
+    r.array(hits.len() * 2)
+    for h in hits {
+        r.bulk(h.0)
+        let b = std.bytes.Bytes.new()
+        push_g17(mut b, h.1)
+        r.bulk(b.view_of())
+    }
+    .Ok(())
+}

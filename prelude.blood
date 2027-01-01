@@ -1,0 +1,209 @@
+namespace bredis
+
+/// What every script finds in its globals beyond Lua's own: `redis` and `cjson`.
+const PRELUDE: str = r##"local call, sha1hex = __call, __sha1hex
+__call, __sha1hex = nil, nil
+local pairs, type, tostring, tonumber, error, pcall, setmetatable, next = pairs, type, tostring, tonumber, error, pcall, setmetatable, next
+local floor, huge, format, concat = math.floor, math.huge, string.format, table.concat
+local unpack = unpack
+local sub, byte, char, find, gsub = string.sub, string.byte, string.char, string.find, string.gsub
+
+redis = {
+  LOG_DEBUG = 0, LOG_VERBOSE = 1, LOG_NOTICE = 2, LOG_WARNING = 3,
+  REPL_NONE = 0, REPL_AOF = 1, REPL_SLAVE = 2, REPL_REPLICA = 2, REPL_ALL = 3,
+  REDIS_VERSION = "7.0.0", REDIS_VERSION_NUM = 0x00070000,
+  pcall = call, sha1hex = sha1hex,
+}
+function redis.call(...)
+  local r = call(...)
+  if type(r) == "table" and r.err then error(r) end
+  return r
+end
+function redis.error_reply(s) return {err = s} end
+function redis.status_reply(s) return {ok = s} end
+function redis.log() end
+function redis.replicate_commands() return true end
+function redis.set_repl() end
+function redis.acl_check_cmd() return true end
+function redis.setresp(n)
+  if n ~= 2 then error({err = "ERR only RESP2 is supported in scripts by this server"}) end
+end
+
+local null = setmetatable({}, {__tostring = function() return "null" end})
+local escapes = {['"'] = '\\"', ['\\'] = '\\\\', ['/'] = '\\/', ['\b'] = '\\b', ['\f'] = '\\f', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t'}
+local function quote(s)
+  return '"' .. gsub(s, '[%c"\\/\127]', function(c) return escapes[c] or format("\\u%04x", byte(c)) end) .. '"'
+end
+local function encode(v, out, depth)
+  local t = type(v)
+  if depth > 1000 then error("Cannot serialise, excessive depth (1001)") end
+  if v == null or v == nil then out[#out + 1] = "null"
+  elseif t == "string" then out[#out + 1] = quote(v)
+  elseif t == "boolean" then out[#out + 1] = tostring(v)
+  elseif t == "number" then
+    if v ~= v or v == huge or v == -huge then error("Cannot serialise number: must not be NaN or Inf") end
+    out[#out + 1] = format("%.14g", v)
+  elseif t == "table" then
+    local n, max = 0, 0
+    for k in pairs(v) do
+      if type(k) ~= "number" or k < 1 or floor(k) ~= k then max = -1 break end
+      n = n + 1
+      if k > max then max = k end
+    end
+    if max > 10 and max > n * 2 then error("Cannot serialise table: excessively sparse array") end
+    if max > 0 then
+      out[#out + 1] = "["
+      for i = 1, max do
+        if i > 1 then out[#out + 1] = "," end
+        encode(v[i], out, depth + 1)
+      end
+      out[#out + 1] = "]"
+    else
+      out[#out + 1] = "{"
+      local first = true
+      for k, x in pairs(v) do
+        if not first then out[#out + 1] = "," end
+        first = false
+        if type(k) ~= "string" and type(k) ~= "number" then error("Cannot serialise table: table key must be a number or string") end
+        out[#out + 1] = quote(tostring(k)) .. ":"
+        encode(x, out, depth + 1)
+      end
+      out[#out + 1] = "}"
+    end
+  else error("Cannot serialise " .. t .. ": type not supported") end
+end
+
+local function utf8(c)
+  if c < 0x80 then return char(c) end
+  if c < 0x800 then return char(0xC0 + floor(c / 64), 0x80 + c % 64) end
+  if c < 0x10000 then return char(0xE0 + floor(c / 4096), 0x80 + floor(c / 64) % 64, 0x80 + c % 64) end
+  return char(0xF0 + floor(c / 262144), 0x80 + floor(c / 4096) % 64, 0x80 + floor(c / 64) % 64, 0x80 + c % 64)
+end
+local plain = {b = "\b", f = "\f", n = "\n", r = "\r", t = "\t", ['"'] = '"', ["\\"] = "\\", ["/"] = "/"}
+local function bad(i) error("Expected value but found invalid token at character " .. i) end
+local function skip(s, i) return find(s, "[^ \t\r\n]", i) or #s + 1 end
+local function text(s, i)
+  local out, from = {}, i + 1
+  while true do
+    local at = find(s, '["\\]', from)
+    if not at then bad(i) end
+    out[#out + 1] = sub(s, from, at - 1)
+    if byte(s, at) == 34 then return concat(out), at + 1 end
+    local c = sub(s, at + 1, at + 1)
+    if c == "u" then
+      local code = tonumber(sub(s, at + 2, at + 5), 16)
+      if not code then bad(at) end
+      from = at + 6
+      if code >= 0xD800 and code < 0xDC00 and sub(s, from, from + 1) == "\\u" then
+        local low = tonumber(sub(s, from + 2, from + 5), 16)
+        if not low then bad(from) end
+        code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)
+        from = from + 6
+      end
+      out[#out + 1] = utf8(code)
+    else
+      if not plain[c] then bad(at) end
+      out[#out + 1] = plain[c]
+      from = at + 2
+    end
+  end
+end
+local value
+local function items(s, i, close, one)
+  i = skip(s, i + 1)
+  if sub(s, i, i) == close then return i + 1 end
+  while true do
+    i = skip(s, one(i))
+    local c = sub(s, i, i)
+    if c == close then return i + 1 end
+    if c ~= "," then bad(i) end
+    i = skip(s, i + 1)
+  end
+end
+function value(s, i, depth)
+  if depth > 1000 then error("Found too many nested data structures (1001)") end
+  i = skip(s, i)
+  local c = sub(s, i, i)
+  if c == '"' then return text(s, i) end
+  if c == "{" then
+    local t = {}
+    return t, items(s, i, "}", function(at)
+      if sub(s, at, at) ~= '"' then bad(at) end
+      local k, v
+      k, at = text(s, at)
+      at = skip(s, at)
+      if sub(s, at, at) ~= ":" then bad(at) end
+      v, at = value(s, at + 1, depth + 1)
+      t[k] = v
+      return at
+    end)
+  end
+  if c == "[" then
+    local t, n = {}, 0
+    return t, items(s, i, "]", function(at)
+      local v
+      v, at = value(s, at, depth + 1)
+      n = n + 1
+      t[n] = v
+      return at
+    end)
+  end
+  if sub(s, i, i + 3) == "true" then return true, i + 4 end
+  if sub(s, i, i + 4) == "false" then return false, i + 5 end
+  if sub(s, i, i + 3) == "null" then return null, i + 4 end
+  local _, last = find(s, "^-?%d+%.?%d*[eE]?[+-]?%d*", i)
+  local n = last and tonumber(sub(s, i, last))
+  if not n then bad(i) end
+  return n, last + 1
+end
+cjson = {null = null}
+function cjson.encode(v)
+  local out = {}
+  encode(v, out, 0)
+  return concat(out)
+end
+function cjson.decode(s)
+  s = tostring(s)
+  local v, i = value(s, 1, 0)
+  if skip(s, i) <= #s then bad(i) end
+  return v
+end
+
+function __run(f)
+  local ok, r = pcall(f)
+  if ok then return {true, r} end
+  if type(r) == "table" then return {false, tostring(r.err), true} end
+  return {false, tostring(r)}
+end
+
+-- Scripts share these globals, so none may change them: every global and library is moved behind
+-- an empty table that refuses writes.
+local run, rawset, readonly = __run, rawset, {}
+local function refuse() error("Attempt to modify a readonly table") end
+local function lock(t)
+  local p = setmetatable({}, {__index = t, __newindex = refuse, __metatable = false})
+  readonly[p] = true
+  return p
+end
+local base = setmetatable({}, {__index = function(_, k)
+  error("Script attempted to access nonexistent global variable '" .. tostring(k) .. "'")
+end})
+for k, v in pairs(_G) do
+  if k ~= "_G" and k ~= "print" and k ~= "__run" then base[k] = type(v) == "table" and lock(v) or v end
+end
+for k in pairs(base) do _G[k] = nil end
+_G.print, _G.__run = nil, nil
+base._G, base.__run = _G, run
+function base.rawset(t, k, v)
+  if readonly[t] then refuse() end
+  return rawset(t, k, v)
+end
+function base.pcall(...)
+  local r = {pcall(...)}
+  -- As in Redis 7.0.0, a command's error is caught as its text.
+  if r[1] == false and type(r[2]) == "table" and r[2].err then r[2] = r[2].err end
+  return unpack(r)
+end
+readonly[_G] = true
+setmetatable(_G, {__index = base, __newindex = refuse, __metatable = false})
+"##

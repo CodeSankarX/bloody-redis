@@ -1,0 +1,450 @@
+namespace bredis
+
+pub const MAX_STRING: u64 = 536870912
+
+/// The string at `k`.
+priv fn string_at(mut s: State, k: [u8]) -> Result<Option<[u8]>, Fail> from { s } {
+    let .Some(i) = look(mut s, k) else { return .Ok(.None) }
+    let es = s.dbs[s.cur].map.values_view()
+    if es[i].kind != .Str { return .Err(.WrongType) }
+    .Ok(.Some(es[i].data.view_of()))
+}
+
+/// Sets `k` to the string `v`, whatever it held. Keeps its expiry only when `keep`.
+priv fn set_string(mut s: State, k: [u8], v: [u8], keep: bool) {
+    let cur = s.cur
+    let used = s.now / 1000
+    if s.dbs[cur].expires.len() > 0 {
+        drop_expired(mut s, k)
+        if !keep { let _ = persist(mut s, k) }
+    }
+    if s.dbs[cur].map.index_of_slice_opt(k) is .Some(i) {
+        let es = s.dbs[cur].map.values_view_mut()
+        let kind = es[i].kind
+        let slot = es[i].slot
+        es[i].data.clear()
+        es[i].data.push_bytes(v)
+        es[i].kind = .Str
+        es[i].raw = false
+        es[i].used = used
+        if kind != .Str { free_slot(mut s, kind, slot) }
+    } else {
+        s.dbs[cur].map.insert(k.to_vec(), Entry { kind: .Str, used, data: v.to_vec() })
+        notify(mut s, 'n', "new", k)
+    }
+    changed(mut s, k)
+}
+
+/// The string at `k` to edit in place, made empty when missing: its index in the database.
+priv fn string_for(mut s: State, k: [u8]) -> Result<u64, Fail> {
+    if look(mut s, k) is .Some(i) {
+        let es = s.dbs[s.cur].map.values_view_mut()
+        if es[i].kind != .Str { return .Err(.WrongType) }
+        es[i].raw = true
+        return .Ok(i)
+    }
+    s.dbs[s.cur].map.insert(k.to_vec(), Entry { kind: .Str, used: s.now / 1000 })
+    .Ok(s.dbs[s.cur].map.len() - 1)
+}
+
+/// The moment named by option `word` (`EX`, `PX`, `EXAT`, `PXAT`) with value word `i`.
+priv fn when(s: State, a: Args, word: [u8], i: u64) -> Result<i64, Fail> {
+    let n = a.int(i)?
+    let secs = same_word(word, "ex") || same_word(word, "exat")
+    let relative = same_word(word, "ex") || same_word(word, "px")
+    moment(s, n, secs, relative, lower_str(a.at(0)))
+}
+
+priv fn moment(s: State, n: i64, secs: bool, relative: bool, cmd: str) -> Result<i64, Fail> {
+    let bad = "ERR invalid expire time in '$cmd' command"
+    if n <= 0 || (secs && n > 9223372036854775) { return .Err(.Msg(bad)) }
+    let ms = if secs { n * 1000 } else { n }
+    if relative && ms > 9223372036854775807 - s.now { return .Err(.Msg(bad)) }
+    .Ok(if relative { ms + s.now } else { ms })
+}
+
+priv fn is_when(w: [u8]) -> bool { same_word(w, "ex") || same_word(w, "px") || same_word(w, "exat") || same_word(w, "pxat") }
+
+priv fn cmd_get(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    match string_at(mut s, a.at(1))? {
+        .Some(v) => r.bulk(v),
+        .None => r.null(),
+    }
+    .Ok(())
+}
+
+priv fn cmd_set(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let k = a.at(1)
+    if a.len() == 3 {
+        set_string(mut s, k, a.at(2), false)
+        notify(mut s, '$', "set", k)
+        r.ok()
+        return .Ok(())
+    }
+    let nx = false
+    let xx = false
+    let get = false
+    let keep = false
+    let at: i64 = 0
+    let i: u64 = 3
+    while i < a.len() {
+        let w = a.at(i)
+        if same_word(w, "nx") && !xx {
+            nx = true
+        } else if same_word(w, "xx") && !nx {
+            xx = true
+        } else if same_word(w, "get") {
+            get = true
+        } else if same_word(w, "keepttl") && at == 0 {
+            keep = true
+        } else if is_when(w) && at == 0 && !keep && i + 1 < a.len() {
+            at = when(s, a, w, i + 1)?
+            i += 1
+        } else {
+            return .Err(.Syntax)
+        }
+        i += 1
+    }
+    if get {
+        match string_at(mut s, k)? {
+            .Some(v) => r.bulk(v),
+            .None => r.null(),
+        }
+    }
+    let there = find(mut s, k) is .Some(_)
+    if (nx && there) || (xx && !there) {
+        if !get { r.null() }
+        return .Ok(())
+    }
+    set_string(mut s, k, a.at(2), keep)
+    notify(mut s, '$', "set", k)
+    if at > 0 {
+        set_expiry(mut s, k, at)
+        notify(mut s, 'g', "expire", k)
+        rewrite(mut s, "SET", [k, a.at(2), b"PXAT", int_bytes(at)])
+    }
+    if !get { r.ok() }
+    .Ok(())
+}
+
+priv fn cmd_setnx(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let free = find(mut s, a.at(1)) is .None
+    if free {
+        set_string(mut s, a.at(1), a.at(2), false)
+        notify(mut s, '$', "set", a.at(1))
+    }
+    r.flag(free)
+    .Ok(())
+}
+
+priv fn set_for(mut s: State, a: Args, secs: bool, mut r: Reply) -> Result<(), Fail> {
+    let at = moment(s, a.int(2)?, secs, true, lower_str(a.at(0)))?
+    set_string(mut s, a.at(1), a.at(3), false)
+    set_expiry(mut s, a.at(1), at)
+    notify(mut s, '$', "set", a.at(1))
+    notify(mut s, 'g', "expire", a.at(1))
+    rewrite(mut s, "SET", [a.at(1), a.at(3), b"PXAT", int_bytes(at)])
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_setex(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { set_for(mut s, a, true, mut r) }
+
+priv fn cmd_psetex(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { set_for(mut s, a, false, mut r) }
+
+priv fn cmd_getset(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    cmd_get(mut s, a, mut r)?
+    set_string(mut s, a.at(1), a.at(2), false)
+    notify(mut s, '$', "set", a.at(1))
+    .Ok(())
+}
+
+priv fn cmd_getdel(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    cmd_get(mut s, a, mut r)?
+    if remove_key(mut s, a.at(1)) {
+        s.dirty += 1
+        notify(mut s, 'g', "del", a.at(1))
+        rewrite(mut s, "DEL", [a.at(1)])
+    }
+    .Ok(())
+}
+
+priv fn cmd_getex(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let k = a.at(1)
+    let at: i64 = 0
+    let drop = false
+    if a.len() == 3 && a.is(2, "persist") {
+        drop = true
+    } else if a.len() == 4 && is_when(a.at(2)) {
+        at = when(s, a, a.at(2), 3)?
+    } else if a.len() > 2 {
+        return .Err(.Syntax)
+    }
+    cmd_get(mut s, a, mut r)?
+    if find(mut s, k) is .None { return .Ok(()) }
+    if at > 0 && at <= s.now {
+        let _ = remove_key(mut s, k)
+        s.dirty += 1
+        notify(mut s, 'g', "del", k)
+        rewrite(mut s, "DEL", [k])
+    } else if at > 0 {
+        set_expiry(mut s, k, at)
+        changed(mut s, k)
+        notify(mut s, 'g', "expire", k)
+        rewrite(mut s, "PEXPIREAT", [k, int_bytes(at)])
+    } else if drop && persist(mut s, k) {
+        changed(mut s, k)
+        notify(mut s, 'g', "persist", k)
+        rewrite(mut s, "PERSIST", [k])
+    }
+    .Ok(())
+}
+
+priv fn cmd_mget(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    r.array(a.len() - 1)
+    for i in 1..a.len() {
+        match string_at(mut s, a.at(i)) {
+            .Ok(.Some(v)) => r.bulk(v),
+            _ => r.null(),
+        }
+    }
+    .Ok(())
+}
+
+priv fn cmd_mset(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.len() % 2 == 0 { return .Err(.Msg(bad_arity(lower_str(a.at(0))))) }
+    for i in 0..a.len() / 2 {
+        set_string(mut s, a.at(i * 2 + 1), a.at(i * 2 + 2), false)
+        notify(mut s, '$', "set", a.at(i * 2 + 1))
+    }
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_msetnx(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.len() % 2 == 0 { return .Err(.Msg(bad_arity("msetnx"))) }
+    for i in 0..a.len() / 2 {
+        if find(mut s, a.at(i * 2 + 1)) is .Some(_) {
+            r.int(0)
+            return .Ok(())
+        }
+    }
+    for i in 0..a.len() / 2 {
+        set_string(mut s, a.at(i * 2 + 1), a.at(i * 2 + 2), false)
+        notify(mut s, '$', "set", a.at(i * 2 + 1))
+    }
+    r.int(1)
+    .Ok(())
+}
+
+priv fn cmd_strlen(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    r.count(match string_at(mut s, a.at(1))? {
+        .Some(v) => v.len(),
+        .None => 0,
+    })
+    .Ok(())
+}
+
+priv fn too_long() -> Fail { .Msg("ERR string exceeds maximum allowed size (proto-max-bulk-len)") }
+
+priv fn cmd_append(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let i = string_for(mut s, a.at(1))?
+    let es = s.dbs[s.cur].map.values_view_mut()
+    if es[i].data.len() + a.at(2).len() > MAX_STRING { return .Err(too_long()) }
+    es[i].data.push_bytes(a.at(2))
+    r.count(es[i].data.len())
+    changed(mut s, a.at(1))
+    notify(mut s, '$', "append", a.at(1))
+    .Ok(())
+}
+
+priv fn add_to(mut s: State, k: [u8], by: i64, mut r: Reply) -> Result<(), Fail> {
+    let old: i64 = match string_at(mut s, k)? {
+        .Some(v) => match parse_int(v) {
+            .Some(n) => n,
+            .None => return .Err(.NotInt),
+        },
+        .None => 0,
+    }
+    let n = try { old.checked_add(by)? } catch { _ => return .Err(.Msg("ERR increment or decrement would overflow")) }
+    let i = string_for(mut s, k)?
+    let es = s.dbs[s.cur].map.values_view_mut()
+    es[i].data.clear()
+    es[i].data.push_i64(n)
+    es[i].raw = false
+    changed(mut s, k)
+    notify(mut s, '$', "incrby", k)
+    r.int(n)
+    .Ok(())
+}
+
+priv fn cmd_incr(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { add_to(mut s, a.at(1), 1, mut r) }
+
+priv fn cmd_decr(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { add_to(mut s, a.at(1), -1, mut r) }
+
+priv fn cmd_incrby(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { add_to(mut s, a.at(1), a.int(2)?, mut r) }
+
+priv fn cmd_decrby(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let by = a.int(2)?
+    if by == -9223372036854775808 { return .Err(.Msg("ERR decrement would overflow")) }
+    add_to(mut s, a.at(1), -by, mut r)
+}
+
+priv fn cmd_incrbyfloat(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let k = a.at(1)
+    let old: f64 = match string_at(mut s, k)? {
+        .Some(v) => match parse_float(v) {
+            .Some(x) => x,
+            .None => return .Err(.NotFloat),
+        },
+        .None => 0.0,
+    }
+    let x = old + a.float(2)?
+    if x.is_nan() || x.is_infinite() { return .Err(.Msg("ERR increment would produce NaN or Infinity")) }
+    let v = human_float(x)
+    set_string(mut s, k, v, true)
+    notify(mut s, '$', "incrbyfloat", k)
+    rewrite(mut s, "SET", [k, v, b"KEEPTTL"])
+    r.bulk(v)
+    .Ok(())
+}
+
+/// The bytes of `n` that Redis's inclusive, end-relative `from` and `to` name.
+priv fn clip(n: u64, from: i64, to: i64) -> (u64, u64) {
+    let len = n.to_i64()
+    if from < 0 && to < 0 && from > to { return (0, 0) }
+    let a = if from < 0 { std.num.max(from + len, 0) } else { from }
+    let b = if to < 0 { std.num.max(to + len, 0) } else { std.num.min(to, len - 1) }
+    if a > b || len == 0 { (0, 0) } else { (a.to_u64(), b.to_u64() + 1) }
+}
+
+priv fn cmd_getrange(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let from = a.int(2)?
+    let to = a.int(3)?
+    match string_at(mut s, a.at(1))? {
+        .Some(v) => {
+            let (x, y) = clip(v.len(), from, to)
+            r.bulk(v[x..y])
+        },
+        .None => r.text(""),
+    }
+    .Ok(())
+}
+
+priv fn cmd_setrange(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let k = a.at(1)
+    let off = a.int(2)?
+    let v = a.at(3)
+    if off < 0 { return .Err(.Msg("ERR offset is out of range")) }
+    let len: u64 = match string_at(mut s, k)? {
+        .Some(x) => x.len(),
+        .None => 0,
+    }
+    if v.len() == 0 {
+        r.count(len)
+        return .Ok(())
+    }
+    if off > MAX_STRING.to_i64() || off.to_u64() + v.len() > MAX_STRING { return .Err(too_long()) }
+    let i = string_for(mut s, k)?
+    let es = s.dbs[s.cur].map.values_view_mut()
+    let end = off.to_u64() + v.len()
+    if end > len { es[i].data.resize_u8(end, 0) }
+    es[i].data.copy_from_slice(off.to_u64(), v, 0, v.len())
+    r.count(es[i].data.len())
+    changed(mut s, k)
+    notify(mut s, '$', "setrange", k)
+    .Ok(())
+}
+
+priv fn cmd_lcs(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let want_len = false
+    let want_idx = false
+    let with_len = false
+    let min: i64 = 0
+    let i: u64 = 3
+    while i < a.len() {
+        if a.is(i, "len") {
+            want_len = true
+        } else if a.is(i, "idx") {
+            want_idx = true
+        } else if a.is(i, "withmatchlen") {
+            with_len = true
+        } else if a.is(i, "minmatchlen") && i + 1 < a.len() {
+            min = std.num.max(a.int(i + 1)?, 0)
+            i += 1
+        } else {
+            return .Err(.Syntax)
+        }
+        i += 1
+    }
+    if want_len && want_idx { return .Err(.Msg("ERR If you want both the length and indexes, please just use IDX.")) }
+    let x = lcs_word(mut s, a.at(1))?
+    let y = lcs_word(mut s, a.at(2))?
+    let n = x.len()
+    let m = y.len()
+    if n * m > 268435456 { return .Err(.Msg("ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len")) }
+    let w = m + 1
+    let t: Vec<u32> = Vec.filled((n + 1) * w, 0)
+    for p in 1..n + 1 {
+        for q in 1..w {
+            t[p * w + q] = if x[p - 1] == y[q - 1] { t[(p - 1) * w + q - 1] + 1 } else { std.num.max(t[(p - 1) * w + q], t[p * w + q - 1]) }
+        }
+    }
+    let total = t[n * w + m].to_u64()
+    if want_len {
+        r.count(total)
+        return .Ok(())
+    }
+    let out: Vec<u8> = []
+    // Matching stretches as (end in x, end in y, length), last first.
+    let hits: Vec<(u64, u64, u64)> = []
+    let p = n
+    let q = m
+    while p > 0 && q > 0 {
+        if x[p - 1] == y[q - 1] {
+            out.push(x[p - 1])
+            let h = hits.len()
+            if h > 0 && hits[h - 1].0 == p - 1 + hits[h - 1].2 && hits[h - 1].1 == q - 1 + hits[h - 1].2 {
+                hits[h - 1].2 += 1
+            } else {
+                hits.push((p - 1, q - 1, 1))
+            }
+            p -= 1
+            q -= 1
+        } else if t[(p - 1) * w + q] > t[p * w + q - 1] {
+            p -= 1
+        } else {
+            q -= 1
+        }
+    }
+    if !want_idx {
+        out.reverse()
+        r.bulk(out)
+        return .Ok(())
+    }
+    hits.retain { h => h.2.to_i64() >= min }
+    r.map(2)
+    r.text("matches")
+    r.array(hits.len())
+    for h in hits {
+        r.array(if with_len { 3 } else { 2 })
+        r.array(2)
+        r.count(h.0 + 1 - h.2)
+        r.count(h.0)
+        r.array(2)
+        r.count(h.1 + 1 - h.2)
+        r.count(h.1)
+        if with_len { r.count(h.2) }
+    }
+    r.text("len")
+    r.count(total)
+    .Ok(())
+}
+
+priv fn lcs_word(mut s: State, k: [u8]) -> Result<Vec<u8>, Fail> {
+    match string_at(mut s, k) {
+        .Ok(.Some(v)) => .Ok(v.to_vec()),
+        .Ok(.None) => .Ok([]),
+        .Err(_) => .Err(.Msg("ERR The specified keys must contain string values")),
+    }
+}

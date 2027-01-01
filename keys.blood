@@ -1,0 +1,656 @@
+namespace bredis
+
+priv fn cmd_del(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let n: i64 = 0
+    for i in 1..a.len() {
+        if find(mut s, a.at(i)) is .Some(_) && remove_key(mut s, a.at(i)) {
+            s.dirty += 1
+            notify(mut s, 'g', "del", a.at(i))
+            n += 1
+        }
+    }
+    r.int(n)
+    .Ok(())
+}
+
+priv fn cmd_exists(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let n: i64 = 0
+    for i in 1..a.len() {
+        if find(mut s, a.at(i)) is .Some(_) { n += 1 }
+    }
+    r.int(n)
+    .Ok(())
+}
+
+priv fn cmd_touch(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let n: i64 = 0
+    for i in 1..a.len() {
+        if look(mut s, a.at(i)) is .Some(_) { n += 1 }
+    }
+    r.int(n)
+    .Ok(())
+}
+
+priv fn kind_at(mut s: State, k: [u8]) -> Option<Kind> {
+    let .Some(i) = find(mut s, k) else { return .None }
+    .Some(s.dbs[s.cur].map.values_view()[i].kind)
+}
+
+priv fn cmd_type(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    match kind_at(mut s, a.at(1)) {
+        .Some(k) => r.status(k.name()),
+        .None => r.status("none"),
+    }
+    .Ok(())
+}
+
+priv fn expire_to(mut s: State, a: Args, secs: bool, relative: bool, mut r: Reply) -> Result<(), Fail> {
+    let k = a.at(1)
+    let n = a.int(2)?
+    let bad = "ERR invalid expire time in '${lower_str(a.at(0))}' command"
+    if secs && (n > 9223372036854775 || n < -9223372036854775) { return .Err(.Msg(bad)) }
+    let at = if secs { n * 1000 } else { n }
+    if relative {
+        if at > 9223372036854775807 - s.now { return .Err(.Msg(bad)) }
+        at += s.now
+    }
+    let nx = false
+    let xx = false
+    let gt = false
+    let lt = false
+    for i in 3..a.len() {
+        if a.is(i, "nx") {
+            nx = true
+        } else if a.is(i, "xx") {
+            xx = true
+        } else if a.is(i, "gt") {
+            gt = true
+        } else if a.is(i, "lt") {
+            lt = true
+        } else {
+            return .Err(.Msg("ERR Unsupported option ${lossy(a.at(i))}"))
+        }
+    }
+    if nx && (xx || gt || lt) { return .Err(.Msg("ERR NX and XX, GT or LT options at the same time are not compatible")) }
+    if gt && lt { return .Err(.Msg("ERR GT and LT options at the same time are not compatible")) }
+    if find(mut s, k) is .None {
+        r.int(0)
+        return .Ok(())
+    }
+    let old = expiry(s, k)
+    let skip = match old {
+        .Some(t) => nx || (gt && at <= t) || (lt && at >= t),
+        .None => xx || gt,
+    }
+    if skip {
+        r.int(0)
+        return .Ok(())
+    }
+    if at <= s.now {
+        let _ = remove_key(mut s, k)
+        s.dirty += 1
+        notify(mut s, 'g', "del", k)
+        rewrite(mut s, "DEL", [k])
+    } else {
+        set_expiry(mut s, k, at)
+        changed(mut s, k)
+        notify(mut s, 'g', "expire", k)
+        rewrite(mut s, "PEXPIREAT", [k, int_bytes(at)])
+    }
+    r.int(1)
+    .Ok(())
+}
+
+priv fn cmd_expire(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { expire_to(mut s, a, true, true, mut r) }
+
+priv fn cmd_pexpire(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { expire_to(mut s, a, false, true, mut r) }
+
+priv fn cmd_expireat(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { expire_to(mut s, a, true, false, mut r) }
+
+priv fn cmd_pexpireat(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { expire_to(mut s, a, false, false, mut r) }
+
+/// The expiry as `f` shows it: -2 without the key, -1 without an expiry.
+priv fn left(mut s: State, k: [u8]) -> Option<i64> {
+    if find(mut s, k) is .None { return .Some(-2) }
+    if expiry(s, k) is .None { .Some(-1) } else { .None }
+}
+
+priv fn show_expiry(mut s: State, a: Args, secs: bool, relative: bool, mut r: Reply) -> Result<(), Fail> {
+    if left(mut s, a.at(1)) is .Some(n) {
+        r.int(n)
+        return .Ok(())
+    }
+    let at = expiry(s, a.at(1)) ?? 0
+    let ms = if relative { std.num.max(at - s.now, 0) } else { at }
+    r.int(if !secs { ms } else if relative { (ms + 500) / 1000 } else { ms / 1000 })
+    .Ok(())
+}
+
+priv fn cmd_ttl(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { show_expiry(mut s, a, true, true, mut r) }
+
+priv fn cmd_pttl(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { show_expiry(mut s, a, false, true, mut r) }
+
+priv fn cmd_expiretime(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { show_expiry(mut s, a, true, false, mut r) }
+
+priv fn cmd_pexpiretime(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { show_expiry(mut s, a, false, false, mut r) }
+
+priv fn cmd_persist(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let hit = find(mut s, a.at(1)) is .Some(_) && persist(mut s, a.at(1))
+    if hit {
+        changed(mut s, a.at(1))
+        notify(mut s, 'g', "persist", a.at(1))
+    }
+    r.flag(hit)
+    .Ok(())
+}
+
+priv fn rename(mut s: State, a: Args, nx: bool, mut r: Reply) -> Result<(), Fail> {
+    let from = a.at(1)
+    let to = a.at(2)
+    if find(mut s, from) is .None { return .Err(.NoKey) }
+    if from.eq(to) {
+        if nx { r.int(0) } else { r.ok() }
+        return .Ok(())
+    }
+    if find(mut s, to) is .Some(_) {
+        if nx {
+            r.int(0)
+            return .Ok(())
+        }
+        let _ = remove_key(mut s, to)
+    }
+    let at = expiry(s, from)
+    if detach(mut s, from) is .Some(e) { s.dbs[s.cur].map.insert(to.to_vec(), move e) }
+    if at is .Some(t) { set_expiry(mut s, to, t) }
+    changed(mut s, from)
+    touch(mut s, to)
+    signal(mut s, to)
+    notify(mut s, 'g', "rename_from", from)
+    notify(mut s, 'g', "rename_to", to)
+    if nx { r.int(1) } else { r.ok() }
+    .Ok(())
+}
+
+priv fn cmd_rename(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { rename(mut s, a, false, mut r) }
+
+priv fn cmd_renamenx(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { rename(mut s, a, true, mut r) }
+
+priv fn db_index(s: State, a: Args, i: u64) -> Result<u64, Fail> {
+    let .Some(n) = parse_int(a.at(i)) else { return .Err(.Msg("ERR value is not an integer or out of range")) }
+    if n < 0 || n >= s.dbs.len().to_i64() { return .Err(.Msg("ERR DB index is out of range")) }
+    .Ok(n.to_u64())
+}
+
+priv fn cmd_move(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let to = db_index(s, a, 2)?
+    let from = s.cur
+    let k = a.at(1)
+    if to == from { return .Err(.Msg("ERR source and destination objects are the same")) }
+    s.cur = to
+    let taken = find(mut s, k) is .Some(_)
+    s.cur = from
+    if taken || find(mut s, k) is .None {
+        r.int(0)
+        return .Ok(())
+    }
+    let at = expiry(s, k)
+    if detach(mut s, k) is .Some(e) {
+        s.dbs[to].map.insert(k.to_vec(), move e)
+        if at is .Some(t) { s.dbs[to].expires.insert(k.to_vec(), t) }
+    }
+    changed(mut s, k)
+    notify(mut s, 'g', "move_from", k)
+    s.cur = to
+    touch(mut s, k)
+    signal(mut s, k)
+    notify(mut s, 'g', "move_to", k)
+    s.cur = from
+    r.int(1)
+    .Ok(())
+}
+
+/// A deep copy of the value in `slot`, in a slot of its own.
+priv fn clone_slot(mut s: State, kind: Kind, slot: u64) -> u64 {
+    let to = new_slot(mut s, kind)
+    match kind {
+        .Str => {},
+        .List => s.lists[to] = s.lists[slot].clone(),
+        .Hash => s.hashes[to] = s.hashes[slot].clone(),
+        .Set => s.sets[to] = s.sets[slot].clone(),
+        .ZSet => s.zsets[to] = s.zsets[slot].clone(),
+        .Stream => s.streams[to] = s.streams[slot].clone(),
+    }
+    to
+}
+
+priv fn cmd_copy(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let from = s.cur
+    let to = from
+    let replace = false
+    let i: u64 = 3
+    while i < a.len() {
+        if a.is(i, "replace") {
+            replace = true
+        } else if a.is(i, "db") && i + 1 < a.len() {
+            to = db_index(s, a, i + 1)?
+            i += 1
+        } else {
+            return .Err(.Syntax)
+        }
+        i += 1
+    }
+    if to == from && a.at(1).eq(a.at(2)) { return .Err(.Msg("ERR source and destination objects are the same")) }
+    let .Some(at) = look(mut s, a.at(1)) else {
+        r.int(0)
+        return .Ok(())
+    }
+    let es = s.dbs[from].map.values_view()
+    let kind = es[at].kind
+    let old = es[at].slot
+    let data = es[at].data.clone()
+    let ttl = expiry(s, a.at(1))
+    s.cur = to
+    if find(mut s, a.at(2)) is .Some(_) {
+        if !replace {
+            s.cur = from
+            r.int(0)
+            return .Ok(())
+        }
+        let _ = remove_key(mut s, a.at(2))
+    }
+    let slot = clone_slot(mut s, kind, old)
+    s.dbs[to].map.insert(a.at(2).to_vec(), Entry { kind, slot, used: s.now / 1000, data: move data })
+    if ttl is .Some(t) { set_expiry(mut s, a.at(2), t) }
+    changed(mut s, a.at(2))
+    signal(mut s, a.at(2))
+    notify(mut s, 'g', "copy_to", a.at(2))
+    s.cur = from
+    r.int(1)
+    .Ok(())
+}
+
+/// Whether the key at index `i` of database `db` has expired.
+priv fn stale(s: State, db: u64, k: [u8]) -> bool {
+    if s.dbs[db].expires.len() == 0 { return false }
+    let .Some(i) = s.dbs[db].expires.index_of_slice_opt(k) else { return false }
+    s.dbs[db].expires.values_view()[i] <= s.now
+}
+
+priv fn cmd_keys(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let hits: Vec<u64> = []
+    let keys = s.dbs[s.cur].map.keys_view()
+    let all = a.at(1).len() == 1 && a.at(1)[0] == '*'
+    for i in 0..keys.len() {
+        if (all || glob(a.at(1), keys[i], false)) && !stale(s, s.cur, keys[i]) { hits.push(i) }
+    }
+    r.array(hits.len())
+    for i in hits { r.bulk(keys[i]) }
+    .Ok(())
+}
+
+priv fn cmd_randomkey(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    for _ in 0..100 {
+        let n = s.dbs[s.cur].map.len()
+        if n == 0 { break }
+        let k = s.dbs[s.cur].map.keys_view()[s.rng.below(n)].clone()
+        if find(mut s, k) is .Some(_) {
+            r.bulk(k)
+            return .Ok(())
+        }
+    }
+    r.null()
+    .Ok(())
+}
+
+priv fn cmd_dbsize(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    r.count(s.dbs[s.cur].map.len())
+    .Ok(())
+}
+
+/// Empties database `i`.
+priv fn flush_db(mut s: State, i: u64) {
+    let n = s.dbs[i].map.len()
+    let cur = s.cur
+    s.cur = i
+    if s.watched > 0 {
+        for c in 0..s.clients.len() {
+            let hit = false
+            for w in s.clients[c].watching {
+                if w.0 == i && s.dbs[i].map.index_of_slice_opt(w.1) is .Some(_) { hit = true }
+            }
+            if hit { s.clients[c].cas_lost = true }
+        }
+    }
+    let db = std.mem.replace(mut s.dbs[i], Db { map: std.SecureMap.with_key(s.key), expires: std.SecureMap.with_key(s.key) })
+    for e in db.map.values_view() { free_slot(mut s, e.kind, e.slot) }
+    s.dirty += n
+    s.cur = cur
+}
+
+priv fn flush_mode(a: Args) -> Result<(), Fail> {
+    if a.len() > 2 || (a.len() == 2 && !a.is(1, "sync") && !a.is(1, "async")) { .Err(.Syntax) } else { .Ok(()) }
+}
+
+priv fn cmd_flushdb(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    flush_mode(a)?
+    flush_db(mut s, s.cur)
+    s.dirty += 1
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_flushall(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    flush_mode(a)?
+    for i in 0..s.dbs.len() { flush_db(mut s, i) }
+    s.dirty += 1
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_swapdb(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let x = parse_int(a.at(1))
+    let y = parse_int(a.at(2))
+    if x is .None { return .Err(.Msg("ERR invalid first DB index")) }
+    if y is .None { return .Err(.Msg("ERR invalid second DB index")) }
+    let i = db_index(s, a, 1)?
+    let j = db_index(s, a, 2)?
+    if i != j { s.dbs.swap(i, j) }
+    s.dirty += 1
+    for c in 0..s.clients.len() {
+        let hit = false
+        for w in s.clients[c].watching {
+            if w.0 == i || w.0 == j { hit = true }
+        }
+        if hit { s.clients[c].cas_lost = true }
+    }
+    if s.blocked > 0 {
+        for k in s.dbs[i].map.keys() { s.ready.push((i, k.clone())) }
+        for k in s.dbs[j].map.keys() { s.ready.push((j, k.clone())) }
+    }
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_select(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let i = db_index(s, a, 1)?
+    s.clients[s.cid].db = i
+    s.cur = i
+    r.ok()
+    .Ok(())
+}
+
+/// The options shared by the `SCAN` family.
+pub struct ScanOpts {
+    cursor: u64 = 0
+    count: u64 = 10
+    pattern: Option<Vec<u8>> = .None
+    kind: Option<Vec<u8>> = .None
+}
+
+priv fn scan_opts(a: Args, at: u64, types: bool) -> Result<ScanOpts, Fail> {
+    let o = ScanOpts {}
+    let cursor = try { std.num.parse_u64_bytes(a.at(at))? } catch { _ => return .Err(.Msg("ERR invalid cursor")) }
+    o.cursor = cursor
+    let i = at + 1
+    while i < a.len() {
+        if i + 1 == a.len() { return .Err(.Syntax) }
+        if a.is(i, "count") {
+            let n = a.int(i + 1)?
+            if n < 1 { return .Err(.Syntax) }
+            o.count = n.to_u64()
+        } else if a.is(i, "match") {
+            o.pattern = .Some(a.at(i + 1).to_vec())
+        } else if types && a.is(i, "type") {
+            o.kind = .Some(a.at(i + 1).to_vec())
+        } else {
+            return .Err(.Syntax)
+        }
+        i += 2
+    }
+    .Ok(move o)
+}
+
+/// Indexes to visit for a scan over `n` entries, and the next cursor.
+///
+/// A scan walks the dense entry array downwards and the cursor is how many entries are left.
+/// Deleting an entry moves the last one into its place, so entries not yet visited never jump
+/// into the visited part: a key present throughout is always returned.
+priv fn scan_span(o: ScanOpts, n: u64) -> (u64, u64) {
+    let top = if o.cursor == 0 { n } else { std.num.min(o.cursor, n) }
+    (top - std.num.min(top, o.count), top)
+}
+
+priv fn fits(o: ScanOpts, k: [u8]) -> bool {
+    match o.pattern {
+        .Some(p) => glob(p, k, false),
+        .None => true,
+    }
+}
+
+priv fn cmd_scan(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let o = scan_opts(a, 1, true)?
+    let (from, to) = scan_span(o, s.dbs[s.cur].map.len())
+    let hits: Vec<u64> = []
+    let keys = s.dbs[s.cur].map.keys_view()
+    let es = s.dbs[s.cur].map.values_view()
+    for i in from..to {
+        let typed = match o.kind {
+            .Some(t) => same_word(t, es[i].kind.name()),
+            .None => true,
+        }
+        if typed && fits(o, keys[i]) && !stale(s, s.cur, keys[i]) { hits.push(i) }
+    }
+    r.array(2)
+    r.text("$from")
+    r.array(hits.len())
+    for i in hits { r.bulk(keys[i]) }
+    .Ok(())
+}
+
+priv fn is_int(v: [u8]) -> bool { parse_int(v) is .Some(_) }
+
+/// The encoding Redis would report. bredis stores each kind one way; this answers from the same
+/// size limits Redis converts at.
+priv fn encoding(s: State, kind: Kind, slot: u64, data: [u8]) -> str {
+    match kind {
+        .Str => if data.len() <= 20 && is_int(data) { "int" } else if data.len() <= 44 { "embstr" } else { "raw" },
+        .List => "quicklist",
+        .Hash => {
+            let small = s.hashes[slot].len() <= limit_of(s, "hash-max-listpack-entries")
+            let most = limit_of(s, "hash-max-listpack-value")
+            for k in s.hashes[slot].keys_view() { small = small && k.len() <= most }
+            for v in s.hashes[slot].values_view() { small = small && v.len() <= most }
+            if small { "listpack" } else { "hashtable" }
+        },
+        .Set => {
+            let small = s.sets[slot].len() <= limit_of(s, "set-max-intset-entries")
+            for k in s.sets[slot].keys_view() { small = small && is_int(k) }
+            if small { "intset" } else { "hashtable" }
+        },
+        .ZSet => {
+            let small = s.zsets[slot].len() <= limit_of(s, "zset-max-listpack-entries")
+            let most = limit_of(s, "zset-max-listpack-value")
+            for k in s.zsets[slot].map.keys_view() { small = small && k.len() <= most }
+            if small { "listpack" } else { "skiplist" }
+        },
+        .Stream => "stream",
+    }
+}
+
+priv fn limit_of(s: State, name: str) -> u64 {
+    match s.config.get_view_str(name) {
+        .Some(v) => std.num.parse_u64(v) ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn cmd_object(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.is(1, "help") && a.len() == 2 {
+        help(mut r, "OBJECT", ["ENCODING <key>", "    Return the kind of internal representation used in order to store the value", "    associated with a <key>.", "FREQ <key>", "    Return the access frequency index of the <key>. The returned integer is", "    proportional to the logarithm of the recent access frequency of the key.", "IDLETIME <key>", "    Return the idle time of the <key>, that is the approximated number of", "    seconds elapsed since the last access to the key.", "REFCOUNT <key>", "    Return the number of references of the value associated with the specified", "    <key>."])
+        return .Ok(())
+    }
+    if a.len() != 3 || !(a.is(1, "encoding") || a.is(1, "freq") || a.is(1, "idletime") || a.is(1, "refcount")) { return sub_error(a, "OBJECT", ["encoding", "freq", "idletime", "refcount"]) }
+    let .Some(i) = find(mut s, a.at(2)) else {
+        r.null()
+        return .Ok(())
+    }
+    let es = s.dbs[s.cur].map.values_view()
+    if a.is(1, "encoding") {
+        r.text(if es[i].raw { "raw" } else { encoding(s, es[i].kind, es[i].slot, es[i].data) })
+    } else if a.is(1, "refcount") {
+        // Redis shares small integers, and says so with this count.
+        let n = if es[i].kind == .Str { parse_int(es[i].data) ?? -1 } else { -1 }
+        r.int(if n >= 0 && n < 10000 { 2147483647 } else { 1 })
+    } else if a.is(1, "idletime") {
+        r.int(std.num.max(s.now / 1000 - es[i].used, 0))
+    } else {
+        return .Err(.Msg("ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust."))
+    }
+    .Ok(())
+}
+
+/// The error for a container command whose subcommand is unknown or has the wrong word count.
+priv fn sub_error(a: Args, name: str, subs: Vec<str>) -> Result<(), Fail> {
+    for w in subs {
+        if a.is(1, w) { return .Err(.Msg(bad_arity("${lower_str(name)}|$w"))) }
+    }
+    .Err(.Msg("ERR unknown subcommand '${lossy(a.at(1))}'. Try $name HELP."))
+}
+
+priv fn help(mut r: Reply, name: str, lines: Vec<str>) {
+    r.array(lines.len() + 3)
+    r.status("$name <subcommand> [<arg> [value] [opt] ...]. Subcommands are:")
+    for l in lines { r.status(l) }
+    r.status("HELP")
+    r.status("    Prints this help.")
+}
+
+/// `SORT` and `SORT_RO`.
+priv fn cmd_sort(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let desc = false
+    let alpha = false
+    let limit: Option<(i64, i64)> = .None
+    let by: Option<Vec<u8>> = .None
+    let store: Option<Vec<u8>> = .None
+    let gets: Vec<Vec<u8>> = []
+    let i: u64 = 2
+    while i < a.len() {
+        if a.is(i, "asc") {
+            desc = false
+        } else if a.is(i, "desc") {
+            desc = true
+        } else if a.is(i, "alpha") {
+            alpha = true
+        } else if a.is(i, "limit") && i + 2 < a.len() {
+            limit = .Some((a.int(i + 1)?, a.int(i + 2)?))
+            i += 2
+        } else if a.is(i, "by") && i + 1 < a.len() {
+            by = .Some(a.at(i + 1).to_vec())
+            i += 1
+        } else if a.is(i, "get") && i + 1 < a.len() {
+            gets.push(a.at(i + 1).to_vec())
+            i += 1
+        } else if a.is(i, "store") && i + 1 < a.len() && a.is(0, "sort") {
+            store = .Some(a.at(i + 1).to_vec())
+            i += 1
+        } else {
+            return .Err(.Syntax)
+        }
+        i += 1
+    }
+    let items: Vec<Vec<u8>> = []
+    if look(mut s, a.at(1)) is .Some(at) {
+        let es = s.dbs[s.cur].map.values_view()
+        let slot = es[at].slot
+        match es[at].kind {
+            .List => for j in 0..s.lists[slot].len() { items.push(s.lists[slot].at(j).to_vec()) },
+            .Set => for m in s.sets[slot].keys_view() { items.push(m.clone()) },
+            .ZSet => s.zsets[slot].walk(0, s.zsets[slot].len(), false) { m, _ => items.push(m.to_vec()) },
+            _ => return .Err(.WrongType),
+        }
+    }
+    let plain = match by {
+        .Some(p) => std.bytes.find_byte(p, 0, p.len(), '*') == p.len(),
+        .None => false,
+    }
+    let order: Vec<(f64, Vec<u8>, u64)> = []
+    for j in 0..items.len() {
+        let weight: Vec<u8> = []
+        if !plain { weight = weight_of(mut s, by, items[j].clone()) }
+        let score: f64 = if alpha || plain || weight.len() == 0 { 0.0 } else {
+            match parse_float(weight) {
+                .Some(x) => x,
+                .None => return .Err(.Msg("ERR One or more scores can't be converted into double")),
+            }
+        }
+        order.push((score, if alpha { move weight } else { [] }, j))
+    }
+    if !plain {
+        order.sort_by { x, y =>
+            let c = if x.0 < y.0 { Ordering.Less } else if x.0 > y.0 { Ordering.Greater } else { std.bytes.cmp(x.1, y.1) }
+            // Equal weights fall back to the element itself, as Redis's comparison does.
+            let d = if c == .Equal { std.bytes.cmp(items[x.2], items[y.2]) } else { c }
+            if desc { d.reverse() } else { d }
+        }
+    }
+    let from: u64 = 0
+    let to = order.len()
+    if limit is .Some(l) {
+        from = std.num.min(std.num.max(l.0, 0).to_u64(), to)
+        if l.1 >= 0 { to = std.num.min(from + l.1.to_u64(), to) }
+    }
+    let out: Vec<Option<Vec<u8>>> = []
+    for j in from..to {
+        let item = items[order[j].2].clone()
+        if gets.len() == 0 { out.push(.Some(item.clone())) }
+        for g in gets { out.push(pattern_value(mut s, g, item)) }
+    }
+    let .Some(dest) = store else {
+        r.array(out.len())
+        for v in out {
+            match v {
+                .Some(x) => r.bulk(x),
+                .None => r.null(),
+            }
+        }
+        return .Ok(())
+    }
+    let gone = remove_key(mut s, dest)
+    if out.len() > 0 {
+        let slot = slot_for(mut s, dest, .List)?
+        for v in out { s.lists[slot].push(false, v.clone() ?? []) }
+        signal(mut s, dest)
+        notify(mut s, 'l', "sortstore", dest)
+    } else if gone {
+        notify(mut s, 'g', "del", dest)
+    }
+    if gone || out.len() > 0 { changed(mut s, dest) }
+    r.count(out.len())
+    .Ok(())
+}
+
+priv fn weight_of(mut s: State, by: Option<Vec<u8>>, item: [u8]) -> Vec<u8> {
+    let .Some(p) = by else { return item.to_vec() }
+    pattern_value(mut s, p, item) ?? []
+}
+
+/// What `SORT`'s `BY` or `GET` pattern names for `item`: a string key, or a field after `->`.
+priv fn pattern_value(mut s: State, p: [u8], item: [u8]) -> Option<Vec<u8>> {
+    if p.len() == 1 && p[0] == '#' { return .Some(item.to_vec()) }
+    let star = std.bytes.find_byte(p, 0, p.len(), '*')
+    if star == p.len() { return .None }
+    let arrow = std.bytes.find(p, star, p.len(), b"->")
+    let field = arrow + 2 < p.len()
+    let k = p[0..star].to_vec()
+    k.push_bytes(item)
+    k.push_bytes(p[star + 1..if field { arrow } else { p.len() }])
+    if field {
+        let .Ok(.Some(slot)) = slot_of(mut s, k, .Hash) else { return .None }
+        let .Some(i) = s.hashes[slot].index_of_slice_opt(p[arrow + 2..]) else { return .None }
+        return .Some(s.hashes[slot].values_view()[i].clone())
+    }
+    match string_at(mut s, k) {
+        .Ok(.Some(v)) => .Some(v.to_vec()),
+        _ => .None,
+    }
+}

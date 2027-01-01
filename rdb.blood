@@ -1,0 +1,719 @@
+namespace bredis
+
+// Redis's snapshot format, version 10. Values are written in its plainest encodings; every
+// encoding Redis 7.0 writes is read.
+
+const RDB_VERSION: u64 = 10
+
+/// A snapshot or `RESTORE` payload that can't be read.
+pub struct Corrupt {
+    why: str
+}
+
+@overflow(wrap)
+priv fn crc64_table() -> Vec<u64> {
+    let t: Vec<u64> = []
+    for i in 0..256u64 {
+        let c = i
+        for _ in 0..8 { c = if c & 1 == 1 { (c >> 1) ^ 0x95ac9329ac4bc9b5 } else { c >> 1 } }
+        t.push(c)
+    }
+    t
+}
+
+/// The CRC-64 (Jones) Redis ends snapshots with.
+priv fn crc64(d: [u8]) -> u64 {
+    let t = crc64_table()
+    let c: u64 = 0
+    for b in d { c = t[(c ^ b.to_u64()) & 255] ^ (c >> 8) }
+    c
+}
+
+priv fn put_len(mut b: std.bytes.Bytes, n: u64) {
+    if n < 64 {
+        b.push_byte(n.to_u8())
+    } else if n < 16384 {
+        b.push_byte((64 | (n >> 8)).to_u8())
+        b.push_byte((n & 255).to_u8())
+    } else if n <= 4294967295 {
+        b.push_byte(128)
+        b.push_u32_be(n.to_u32())
+    } else {
+        b.push_byte(129)
+        b.push_u64_be(n)
+    }
+}
+
+priv fn put_str(mut b: std.bytes.Bytes, v: [u8]) {
+    put_len(mut b, v.len())
+    b.push_bytes(v)
+}
+
+priv fn put_sid(mut b: std.bytes.Bytes, id: Sid) {
+    put_len(mut b, id.ms)
+    put_len(mut b, id.seq)
+}
+
+priv fn raw_sid(mut b: std.bytes.Bytes, id: Sid) {
+    b.push_u64_be(id.ms)
+    b.push_u64_be(id.seq)
+}
+
+/// A listpack being written.
+pub struct Pack {
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    n: u64 = 0
+}
+
+/// Ends an element of `size` bytes with its length, so the list can be read backwards.
+priv fn pack_back(mut p: Pack, size: u64) {
+    if size < 128 {
+        p.body.push_byte(size.to_u8())
+    } else {
+        let parts: Vec<u8> = []
+        let x = size
+        while x > 0 {
+            parts.push((x & 127).to_u8())
+            x >>= 7
+        }
+        let i = parts.len()
+        while i > 0 {
+            i -= 1
+            p.body.push_byte(if i + 1 == parts.len() { parts[i] } else { parts[i] | 128 })
+        }
+    }
+    p.n += 1
+}
+
+priv fn pack_str(mut p: Pack, v: [u8]) {
+    let mark = p.body.len()
+    if v.len() < 64 {
+        p.body.push_byte((128 | v.len()).to_u8())
+    } else if v.len() < 4096 {
+        p.body.push_byte((224 | (v.len() >> 8)).to_u8())
+        p.body.push_byte((v.len() & 255).to_u8())
+    } else {
+        p.body.push_byte(240)
+        p.body.push_u32_le(v.len().to_u32())
+    }
+    p.body.push_bytes(v)
+    pack_back(mut p, p.body.len() - mark)
+}
+
+priv fn pack_int(mut p: Pack, x: i64) {
+    if x >= 0 && x < 128 {
+        p.body.push_byte(x.to_u8())
+        return pack_back(mut p, 1)
+    }
+    p.body.push_byte(244)
+    p.body.push_u64_le(x.to_u64())
+    pack_back(mut p, 9)
+}
+
+priv fn put_pack(mut b: std.bytes.Bytes, p: Pack) {
+    put_len(mut b, p.body.len() + 7)
+    b.push_u32_le((p.body.len() + 7).to_u32())
+    b.push_u16_le(std.num.min(p.n, 65535).to_u16())
+    b.push_bytes(p.body.view_of())
+    b.push_byte(255)
+}
+
+/// The type byte for `kind`, as [[put_value]] writes it.
+priv fn type_byte(kind: Kind) -> u8 {
+    match kind {
+        .Str => 0,
+        .List => 1,
+        .Set => 2,
+        .Hash => 4,
+        .ZSet => 5,
+        .Stream => 19,
+    }
+}
+
+priv fn put_value(s: State, mut b: std.bytes.Bytes, kind: Kind, slot: u64, data: [u8]) {
+    match kind {
+        .Str => put_str(mut b, data),
+        .List => {
+            let n = s.lists[slot].len()
+            put_len(mut b, n)
+            for i in 0..n { put_str(mut b, s.lists[slot].at(i)) }
+        },
+        .Set => {
+            put_len(mut b, s.sets[slot].len())
+            for m in s.sets[slot].keys_view() { put_str(mut b, m) }
+        },
+        .Hash => {
+            let ks = s.hashes[slot].keys_view()
+            let vs = s.hashes[slot].values_view()
+            put_len(mut b, ks.len())
+            for i in 0..ks.len() {
+                put_str(mut b, ks[i])
+                put_str(mut b, vs[i])
+            }
+        },
+        .ZSet => {
+            let ks = s.zsets[slot].map.keys_view()
+            let vs = s.zsets[slot].map.values_view()
+            put_len(mut b, ks.len())
+            for i in 0..ks.len() {
+                put_str(mut b, ks[i])
+                b.push_u64_le(vs[i].to_bits())
+            }
+        },
+        .Stream => put_stream(mut b, s.streams[slot]),
+    }
+}
+
+/// Entries of one node: at most this many, in at most about 4 kB.
+const NODE_ENTRIES: u64 = 100
+
+priv fn put_stream(mut b: std.bytes.Bytes, st: Stream) {
+    let starts: Vec<u64> = []
+    let size: u64 = 0
+    for i in 0..st.len() {
+        if starts.len() == 0 || i - starts[starts.len() - 1] >= NODE_ENTRIES || size > 4096 {
+            starts.push(i)
+            size = 0
+        }
+        size += st.at(i).words.buf.len() + 16
+    }
+    put_len(mut b, starts.len())
+    for j in 0..starts.len() {
+        let end = if j + 1 < starts.len() { starts[j + 1] } else { st.len() }
+        put_node(mut b, st, starts[j], end)
+    }
+    put_len(mut b, st.len())
+    put_sid(mut b, st.last)
+    put_sid(mut b, if st.len() > 0 { st.at(0).id } else { Sid {} })
+    put_sid(mut b, st.max_deleted)
+    put_len(mut b, st.added)
+    put_len(mut b, st.groups.len())
+    st.groups.for_each { name, g =>
+        put_str(mut b, name)
+        put_sid(mut b, g.last)
+        put_len(mut b, g.read.to_u64())
+        put_len(mut b, g.pending.len())
+        g.pending.for_each { id, p =>
+            raw_sid(mut b, id)
+            b.push_u64_le(p.at.to_u64())
+            put_len(mut b, p.times)
+        }
+        put_len(mut b, g.consumers.len())
+        g.consumers.for_each { who, at =>
+            put_str(mut b, who)
+            b.push_u64_le(at.to_u64())
+            put_len(mut b, pending_of(g, who))
+            g.pending.for_each { id, p => if p.who == who { raw_sid(mut b, id) } }
+        }
+    }
+}
+
+/// Entries `from..to` as one node: a master entry naming the first entry's fields, then each
+/// entry, which leaves its field names out when they match.
+priv fn put_node(mut b: std.bytes.Bytes, st: Stream, from: u64, to: u64) {
+    let base = st.at(from).id
+    let p = Pack {}
+    let head = st.at(from).words.args()
+    let fields = head.len() / 2
+    pack_int(mut p, (to - from).to_i64())
+    pack_int(mut p, 0)
+    pack_int(mut p, fields.to_i64())
+    for f in 0..fields { pack_str(mut p, head.at(f * 2)) }
+    pack_int(mut p, 0)
+    for i in from..to {
+        let id = st.at(i).id
+        let a = st.at(i).words.args()
+        let same = a.len() == head.len()
+        if same {
+            for f in 0..fields { same = same && a.at(f * 2).eq(head.at(f * 2)) }
+        }
+        pack_int(mut p, if same { 2 } else { 0 })
+        pack_int(mut p, sid_gap(id.ms, base.ms))
+        pack_int(mut p, sid_gap(id.seq, base.seq))
+        if !same { pack_int(mut p, (a.len() / 2).to_i64()) }
+        for w in 0..a.len() {
+            if !same || w % 2 == 1 { pack_str(mut p, a.at(w)) }
+        }
+        pack_int(mut p, if same { fields.to_i64() + 3 } else { a.len().to_i64() + 4 })
+    }
+    b.push_byte(16)
+    raw_sid(mut b, base)
+    put_pack(mut b, p)
+}
+
+@overflow(wrap)
+priv fn sid_gap(x: u64, base: u64) -> i64 { (x - base).to_i64() }
+
+@overflow(wrap)
+priv fn sid_plus(base: u64, gap: i64) -> u64 { base + gap.to_u64() }
+
+/// The whole dataset as a snapshot file.
+priv fn snapshot(s: State) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("REDIS0010")
+    for aux in [("redis-ver", VERSION), ("redis-bits", "64"), ("ctime", "${s.now / 1000}")] {
+        b.push_byte(250)
+        put_str(mut b, aux.0)
+        put_str(mut b, aux.1)
+    }
+    for i in 0..s.dbs.len() {
+        let ks = s.dbs[i].map.keys_view()
+        let es = s.dbs[i].map.values_view()
+        if ks.len() == 0 { continue }
+        b.push_byte(254)
+        put_len(mut b, i)
+        b.push_byte(251)
+        put_len(mut b, ks.len())
+        put_len(mut b, s.dbs[i].expires.len())
+        for j in 0..ks.len() {
+            if s.dbs[i].expires.index_of_slice_opt(ks[j]) is .Some(x) {
+                b.push_byte(252)
+                b.push_u64_le(s.dbs[i].expires.values_view()[x].to_u64())
+            }
+            b.push_byte(type_byte(es[j].kind))
+            put_str(mut b, ks[j])
+            put_value(s, mut b, es[j].kind, es[j].slot, es[j].data)
+        }
+    }
+    b.push_byte(255)
+    b.push_u64_le(crc64(b.view_of()))
+    b
+}
+
+/// A place in bytes being read; every step checks that they are there.
+pub struct Cursor {
+    b: [u8]
+    i: u64 = 0
+}
+
+priv fn take(mut c: Cursor, n: u64) -> [u8] from { c } fails { Corrupt } {
+    if n > c.b.len() - c.i { fail Corrupt { why: "it ends too soon" } }
+    c.i += n
+    c.b[c.i - n..c.i]
+}
+
+priv fn take_byte(mut c: Cursor) -> u8 fails { Corrupt } { take(mut c, 1)?[0] }
+
+priv fn take_u64(mut c: Cursor) -> u64 fails { Corrupt } { std.bytes.load_u64_le(take(mut c, 8)?, 0) }
+
+priv fn take_len(mut c: Cursor) -> u64 fails { Corrupt } {
+    let x = take_byte(mut c)?.to_u64()
+    if x < 64 { return x }
+    if x < 128 { return ((x & 63) << 8) | take_byte(mut c)?.to_u64() }
+    if x == 128 { return std.bytes.load_u32_be(take(mut c, 4)?, 0).to_u64() }
+    if x == 129 { return std.bytes.load_u64_be(take(mut c, 8)?, 0) }
+    fail Corrupt { why: "it has a bad length" }
+}
+
+/// How many items follow. Each takes a byte at least, so a count past the end is refused here.
+priv fn take_count(mut c: Cursor) -> u64 fails { Corrupt } {
+    let n = take_len(mut c)?
+    if n > c.b.len() - c.i { fail Corrupt { why: "it has a bad count" } }
+    n
+}
+
+priv fn take_str(mut c: Cursor) -> Vec<u8> fails { Corrupt } {
+    let x = c.b.len() > c.i && c.b[c.i] >= 192
+    if !x {
+        let n = take_len(mut c)?
+        return take(mut c, n)?.to_vec()
+    }
+    match take_byte(mut c)? {
+        192 => int_bytes(take_byte(mut c)?.to_i8().to_i64()),
+        193 => int_bytes(std.bytes.load_u16_le(take(mut c, 2)?, 0).to_i16().to_i64()),
+        194 => int_bytes(std.bytes.load_u32_le(take(mut c, 4)?, 0).to_i32().to_i64()),
+        195 => {
+            let packed = take_len(mut c)?
+            let full = take_len(mut c)?
+            unlzf(take(mut c, packed)?, full)?
+        },
+        _ => fail Corrupt { why: "it has a string encoding this server doesn't know" },
+    }
+}
+
+priv fn unlzf(d: [u8], full: u64) -> Vec<u8> fails { Corrupt } {
+    let out: Vec<u8> = []
+    let c = Cursor { b: d }
+    while c.i < d.len() {
+        let x = take_byte(mut c)?.to_u64()
+        if x < 32 {
+            out.push_bytes(take(mut c, x + 1)?)
+        } else {
+            let n = x >> 5
+            if n == 7 { n += take_byte(mut c)?.to_u64() }
+            let back = (((x & 31) << 8) | take_byte(mut c)?.to_u64()) + 1
+            if back > out.len() { fail Corrupt { why: "its compressed data is broken" } }
+            for _ in 0..n + 2 { out.push(out[out.len() - back]) }
+        }
+        if out.len() > full { break }
+    }
+    if out.len() != full { fail Corrupt { why: "its compressed data is broken" } }
+    out
+}
+
+/// The elements of a listpack, numbers as text.
+priv fn unpack(d: [u8]) -> Vec<Vec<u8>> fails { Corrupt } {
+    let out: Vec<Vec<u8>> = []
+    let c = Cursor { b: d }
+    let _ = take(mut c, 6)?
+    loop {
+        let from = c.i
+        let x = take_byte(mut c)?.to_u64()
+        if x == 255 { return out }
+        if x < 128 {
+            out.push(int_bytes(x.to_i64()))
+        } else if x < 192 {
+            out.push(take(mut c, x & 63)?.to_vec())
+        } else if x < 224 {
+            let v = (((x & 31) << 8) | take_byte(mut c)?.to_u64()).to_i64()
+            out.push(int_bytes(if v >= 4096 { v - 8192 } else { v }))
+        } else if x < 240 {
+            let n = ((x & 15) << 8) | take_byte(mut c)?.to_u64()
+            out.push(take(mut c, n)?.to_vec())
+        } else if x == 240 {
+            let n = std.bytes.load_u32_le(take(mut c, 4)?, 0).to_u64()
+            out.push(take(mut c, n)?.to_vec())
+        } else if x == 241 {
+            out.push(int_bytes(std.bytes.load_u16_le(take(mut c, 2)?, 0).to_i16().to_i64()))
+        } else if x == 242 {
+            let v = std.bytes.load_u24_le(take(mut c, 3)?, 0).to_i64()
+            out.push(int_bytes(if v >= 8388608 { v - 16777216 } else { v }))
+        } else if x == 243 {
+            out.push(int_bytes(std.bytes.load_u32_le(take(mut c, 4)?, 0).to_i32().to_i64()))
+        } else if x == 244 {
+            out.push(int_bytes(take_u64(mut c)?.to_i64()))
+        } else {
+            fail Corrupt { why: "it has a bad listpack" }
+        }
+        let size = c.i - from
+        let _ = take(mut c, if size < 128 { 1 } else if size < 16384 { 2 } else if size < 2097152 { 3 } else if size < 268435456 { 4 } else { 5 })?
+    }
+}
+
+priv fn to_score(w: [u8]) -> f64 fails { Corrupt } {
+    match parse_float(w) {
+        .Some(x) => x,
+        .None => fail Corrupt { why: "it has a bad score" },
+    }
+}
+
+/// Reads a value of type byte `kind` into the arenas.
+priv fn take_value(mut s: State, mut c: Cursor, kind: u8) -> Entry fails { Corrupt } {
+    let used = s.now / 1000
+    match kind {
+        0 => Entry { kind: .Str, used, data: take_str(mut c)? },
+        1 | 18 => {
+            let slot = new_slot(mut s, .List)
+            for _ in 0..take_count(mut c)? {
+                let packed = if kind == 18 { take_len(mut c)? == 2 } else { false }
+                let v = take_str(mut c)?
+                if packed {
+                    for x in unpack(v)? { s.lists[slot].push(false, x.clone()) }
+                } else {
+                    s.lists[slot].push(false, move v)
+                }
+            }
+            Entry { kind: .List, slot, used }
+        },
+        2 | 11 => {
+            let slot = new_slot(mut s, .Set)
+            if kind == 2 {
+                for _ in 0..take_count(mut c)? { s.sets[slot].insert(take_str(mut c)?, ()) }
+            } else {
+                let v = take_str(mut c)?
+                let d = Cursor { b: v.view_of() }
+                let size = std.bytes.load_u32_le(take(mut d, 4)?, 0)
+                for _ in 0..std.bytes.load_u32_le(take(mut d, 4)?, 0).to_u64() {
+                    let x = match size {
+                        2 => std.bytes.load_u16_le(take(mut d, 2)?, 0).to_i16().to_i64(),
+                        4 => std.bytes.load_u32_le(take(mut d, 4)?, 0).to_i32().to_i64(),
+                        8 => take_u64(mut d)?.to_i64(),
+                        _ => fail Corrupt { why: "it has a bad intset" },
+                    }
+                    s.sets[slot].insert(int_bytes(x), ())
+                }
+            }
+            Entry { kind: .Set, slot, used }
+        },
+        4 | 16 => {
+            let slot = new_slot(mut s, .Hash)
+            if kind == 4 {
+                for _ in 0..take_count(mut c)? {
+                    let k = take_str(mut c)?
+                    s.hashes[slot].insert(move k, take_str(mut c)?)
+                }
+            } else {
+                let v = unpack(take_str(mut c)?)?
+                if v.len() % 2 != 0 { fail Corrupt { why: "it has a bad hash" } }
+                for i in 0..v.len() / 2 { s.hashes[slot].insert(v[i * 2].clone(), v[i * 2 + 1].clone()) }
+            }
+            Entry { kind: .Hash, slot, used }
+        },
+        5 | 17 => {
+            let slot = new_slot(mut s, .ZSet)
+            if kind == 5 {
+                for _ in 0..take_count(mut c)? {
+                    let m = take_str(mut c)?
+                    let x = f64.from_bits(take_u64(mut c)?)
+                    if x.is_nan() { fail Corrupt { why: "it has a bad score" } }
+                    let _ = s.zsets[slot].put(m, x)
+                }
+            } else {
+                let v = unpack(take_str(mut c)?)?
+                if v.len() % 2 != 0 { fail Corrupt { why: "it has a bad sorted set" } }
+                for i in 0..v.len() / 2 { let _ = s.zsets[slot].put(v[i * 2], to_score(v[i * 2 + 1])?) }
+            }
+            Entry { kind: .ZSet, slot, used }
+        },
+        15 | 19 => {
+            let slot = new_slot(mut s, .Stream)
+            s.streams[slot] = take_stream(mut c, kind == 19)?
+            Entry { kind: .Stream, slot, used }
+        },
+        _ => fail Corrupt { why: "it has a value of type $kind, which this server can't read" },
+    }
+}
+
+priv fn take_sid(mut c: Cursor) -> Sid fails { Corrupt } {
+    let ms = take_len(mut c)?
+    Sid { ms, seq: take_len(mut c)? }
+}
+
+priv fn take_raw_sid(mut c: Cursor) -> Sid fails { Corrupt } {
+    let b = take(mut c, 16)?
+    Sid { ms: std.bytes.load_u64_be(b, 0), seq: std.bytes.load_u64_be(b, 8) }
+}
+
+priv fn number(v: Vec<Vec<u8>>, mut i: u64) -> i64 fails { Corrupt } {
+    i += 1
+    if i > v.len() { fail Corrupt { why: "it has a bad stream" } }
+    parse_int(v[i - 1]) ?? 0
+}
+
+priv fn take_node(mut st: Stream, base: Sid, v: Vec<Vec<u8>>) fails { Corrupt } {
+    let bad = "it has a bad stream"
+    let i: u64 = 0
+    let total = number(v, mut i)? + number(v, mut i)?
+    let fields = number(v, mut i)?
+    if fields < 0 || fields.to_u64() > v.len() - i { fail Corrupt { why: bad } }
+    let names = i
+    i += fields.to_u64() + 1
+    for _ in 0..std.num.max(total, 0).to_u64() {
+        let flags = number(v, mut i)?
+        let ms = sid_plus(base.ms, number(v, mut i)?)
+        let id = Sid { ms, seq: sid_plus(base.seq, number(v, mut i)?) }
+        let same = flags & 2 != 0
+        let n = if same { fields } else { number(v, mut i)? }
+        if n < 0 || n.to_u64() * (if same { 1 } else { 2 }) > v.len() - i { fail Corrupt { why: bad } }
+        let words = Owned {}
+        for f in 0..n.to_u64() {
+            if same { words.push(v[names + f]) } else {
+                words.push(v[i])
+                i += 1
+            }
+            words.push(v[i])
+            i += 1
+        }
+        i += 1
+        if flags & 1 == 0 {
+            if st.len() > 0 && id <= st.at(st.len() - 1).id { fail Corrupt { why: bad } }
+            st.entries.push(StreamEntry { id, words: move words })
+        }
+    }
+}
+
+priv fn take_stream(mut c: Cursor, v2: bool) -> Stream fails { Corrupt } {
+    let st = Stream {}
+    for _ in 0..take_count(mut c)? {
+        let k = take_str(mut c)?
+        let kc = Cursor { b: k.view_of() }
+        let base = take_raw_sid(mut kc)?
+        take_node(mut st, base, unpack(take_str(mut c)?)?)?
+    }
+    let n = take_len(mut c)?
+    if n != st.len() { fail Corrupt { why: "it has a bad stream" } }
+    st.last = take_sid(mut c)?
+    st.added = n
+    if v2 {
+        let _ = take_sid(mut c)?
+        st.max_deleted = take_sid(mut c)?
+        st.added = take_len(mut c)?
+    }
+    for _ in 0..take_count(mut c)? {
+        let name = take_str(mut c)?
+        let g = Group { last: take_sid(mut c)?, read: -1 }
+        if v2 { g.read = take_len(mut c)?.to_i64() }
+        for _ in 0..take_count(mut c)? {
+            let id = take_raw_sid(mut c)?
+            let at = take_u64(mut c)?.to_i64()
+            g.pending.insert(id, Pending { who: [], at, times: take_len(mut c)? })
+        }
+        for _ in 0..take_count(mut c)? {
+            let who = take_str(mut c)?
+            g.consumers.insert(who.clone(), take_u64(mut c)?.to_i64())
+            for _ in 0..take_count(mut c)? {
+                let id = take_raw_sid(mut c)?
+                let .Some(p) = g.pending.remove(id) else { fail Corrupt { why: "it has a bad stream" } }
+                p.who = who.clone()
+                g.pending.insert(id, move p)
+            }
+        }
+        st.groups.insert(move name, move g)
+    }
+    st
+}
+
+/// Adds everything in snapshot `d` to the databases, leaving out keys that have expired.
+priv fn load_snapshot(mut s: State, d: [u8]) -> u64 fails { Corrupt } {
+    let c = Cursor { b: d }
+    if d.len() < 10 || !d[0..5].eq(b"REDIS") { fail Corrupt { why: "it isn't a Redis snapshot" } }
+    let version = parse_u64(d[5..9]) ?? 0
+    if version < 1 || version > RDB_VERSION { fail Corrupt { why: "it has format version $version, and this server reads up to $RDB_VERSION" } }
+    c.i = 9
+    let db: u64 = 0
+    let until: Option<i64> = .None
+    loop {
+        match take_byte(mut c)? {
+            255 => {
+                let sum = if version >= 5 { crc64(d[0..c.i]) } else { 0 }
+                if version >= 5 {
+                    let want = take_u64(mut c)?
+                    // Zero means the writer had checksums off.
+                    if want != 0 && want != sum { fail Corrupt { why: "its checksum is wrong" } }
+                }
+                return c.i
+            },
+            254 => {
+                db = take_len(mut c)?
+                if db >= s.dbs.len() { fail Corrupt { why: "it has more databases than this server" } }
+            },
+            253 => until = .Some(std.bytes.load_u32_le(take(mut c, 4)?, 0).to_i64() * 1000),
+            252 => until = .Some(take_u64(mut c)?.to_i64()),
+            251 => {
+                let _ = take_len(mut c)?
+                let _ = take_len(mut c)?
+            },
+            250 => {
+                let _ = take_str(mut c)?
+                let _ = take_str(mut c)?
+            },
+            249 => { let _ = take_byte(mut c)? },
+            248 => { let _ = take_len(mut c)? },
+            245 => { let _ = take_str(mut c)? },
+            kind => {
+                let k = take_str(mut c)?
+                let e = take_value(mut s, mut c, kind)?
+                let dead = match until {
+                    .Some(t) => t <= s.now,
+                    .None => false,
+                }
+                if dead {
+                    free_slot(mut s, e.kind, e.slot)
+                } else {
+                    if until is .Some(t) { s.dbs[db].expires.insert(k.clone(), t) }
+                    s.dbs[db].map.insert(move k, move e)
+                }
+                until = .None
+            },
+        }
+    }
+}
+
+priv fn cmd_dump(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let .Some(i) = find(mut s, a.at(1)) else {
+        r.null()
+        return .Ok(())
+    }
+    let e = s.dbs[s.cur].map.values_view()[i]
+    let b = std.bytes.Bytes.new()
+    b.push_byte(type_byte(e.kind))
+    put_value(s, mut b, e.kind, e.slot, e.data)
+    b.push_u16_le(RDB_VERSION.to_u16())
+    b.push_u64_le(crc64(b.view_of()))
+    r.bulk(b.view_of())
+    .Ok(())
+}
+
+priv fn restored(mut s: State, d: [u8]) -> Option<Entry> {
+    let c = Cursor { b: d, i: 1 }
+    let e = try { take_value(mut s, mut c, d[0])? } catch { _ => return .None }
+    // Nothing may be left over, and Redis keeps no empty collections.
+    let empty = match e.kind {
+        .List => s.lists[e.slot].len() == 0,
+        .Hash => s.hashes[e.slot].len() == 0,
+        .Set => s.sets[e.slot].len() == 0,
+        .ZSet => s.zsets[e.slot].len() == 0,
+        _ => false,
+    }
+    if c.i != d.len() || empty {
+        free_slot(mut s, e.kind, e.slot)
+        return .None
+    }
+    .Some(move e)
+}
+
+priv fn cmd_restore(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let k = a.at(1)
+    let replace = false
+    let exact = false
+    let i: u64 = 4
+    while i < a.len() {
+        if a.is(i, "replace") {
+            replace = true
+        } else if a.is(i, "absttl") {
+            exact = true
+        } else if (a.is(i, "idletime") || a.is(i, "freq")) && i + 1 < a.len() {
+            if a.int(i + 1)? < 0 { return .Err(.Msg("ERR Invalid ${std.text.ascii_upper_str(lossy(a.at(i)))} value, must be >= 0")) }
+            i += 1
+        } else {
+            return .Err(.Syntax)
+        }
+        i += 1
+    }
+    let ttl = a.int(2)?
+    if ttl < 0 { return .Err(.Msg("ERR Invalid TTL value, must be >= 0")) }
+    if !replace && find(mut s, k) is .Some(_) { return .Err(.Msg("BUSYKEY Target key name already exists.")) }
+    let d = a.at(3)
+    let n = d.len()
+    if n < 11 || std.bytes.load_u16_le(d, n - 10).to_u64() > RDB_VERSION || crc64(d[0..n - 8]) != std.bytes.load_u64_le(d, n - 8) {
+        return .Err(.Msg("ERR DUMP payload version or checksum are wrong"))
+    }
+    let .Some(e) = restored(mut s, d[0..n - 10]) else { return .Err(.Msg("ERR Bad data format")) }
+    let _ = remove_key(mut s, k)
+    let at = if exact || ttl == 0 { ttl } else { ttl + s.now }
+    if ttl > 0 && at <= s.now {
+        free_slot(mut s, e.kind, e.slot)
+        changed(mut s, k)
+        rewrite(mut s, "DEL", [k])
+        r.ok()
+        return .Ok(())
+    }
+    s.dbs[s.cur].map.insert(k.to_vec(), move e)
+    if ttl > 0 { set_expiry(mut s, k, at) }
+    changed(mut s, k)
+    signal(mut s, k)
+    notify(mut s, 'g', "restore", k)
+    rewrite(mut s, "RESTORE", [k, int_bytes(at), d, b"REPLACE", b"ABSTTL"])
+    r.ok()
+    .Ok(())
+}
+
+test "snapshot round trip" {
+    assert crc64(b"123456789") == 0xe9c6d914c4b8d9ca
+    assert unlzf([2, 'a', 'b', 'c', 0x60, 2], 8)? == b"abcabcab".to_vec()
+    let s = State.new(std.crypto.SipKey.from_bytes([7; 16]), 3)
+    s.now = 1000
+    let r = Reply { buf: std.bytes.Bytes.new() }
+    for line in ["SET a hello", "RPUSH l 1 2 3", "HSET h f v g w", "SADD s x y", "ZADD z 1.5 m -3 n", "XADD x 5-1 a 1 b 2", "XADD x 5-2 a 3 b 4", "XADD x 6-1 c 5", "XGROUP CREATE x g 5-1", "XREADGROUP GROUP g me STREAMS x >"] {
+        let o = Owned {}
+        for w in line.split(" ") { o.push(w) }
+        if s.clients.len() == 0 { s.clients.push(Client { open: true, authed: true }) }
+        provide { lua.Host.Null } { dispatch(mut s, o.args(), mut r) }
+    }
+    let b = snapshot(s)
+    let t = State.new(std.crypto.SipKey.from_bytes([7; 16]), 3)
+    t.now = 1000
+    assert load_snapshot(mut t, b.view_of())? == b.len()
+    // The same data gives the same bytes.
+    assert snapshot(t).view_of().eq(b.view_of())
+}

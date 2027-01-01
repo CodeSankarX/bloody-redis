@@ -1,0 +1,127 @@
+namespace bredis
+
+/// What a key holds.
+@derive(Copy, Eq)
+pub enum Kind {
+    Str
+    List
+    Hash
+    Set
+    ZSet
+    Stream
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Str => "string",
+        .List => "list",
+        .Hash => "hash",
+        .Set => "set",
+        .ZSet => "zset",
+        .Stream => "stream",
+    }
+}
+
+/// One key's value. Strings sit in `data`; every other kind is `slot` in that kind's arena in
+/// [[State]], so it can be edited in place.
+pub struct Entry {
+    kind: Kind
+    /// A string edited in place, which Redis then reports as `raw` whatever its size.
+    raw: bool = false
+    slot: u64 = 0
+    /// Last access, in seconds.
+    used: i64 = 0
+    data: Vec<u8> = []
+}
+
+pub struct Db {
+    map: std.SecureMap<Vec<u8>, Entry>
+    /// Key to expiry time, in Unix milliseconds.
+    expires: std.SecureMap<Vec<u8>, i64>
+}
+
+/// Why a command stopped early; the dispatcher turns it into the reply.
+pub enum Fail {
+    Msg(str)
+    WrongType
+    Syntax
+    NotInt
+    NotFloat
+    NoKey
+    Range
+    /// Nothing to serve yet: wait up to this many milliseconds (0: forever).
+    Block(i64)
+    /// The same, running this command instead when data comes.
+    BlockAs(i64, Owned)
+}
+
+pub fn Fail.text(f: Fail) -> str {
+    match f {
+        .Msg(s) => s.clone(),
+        .WrongType => "WRONGTYPE Operation against a key holding the wrong kind of value",
+        .Syntax => "ERR syntax error",
+        .NotInt => "ERR value is not an integer or out of range",
+        .NotFloat => "ERR value is not a valid float",
+        .NoKey => "ERR no such key",
+        .Range => "ERR index out of range",
+        .Block(_) | .BlockAs(_, _) => "ERR would block",
+    }
+}
+
+/// One command's words, borrowed from the buffer they arrived in.
+@derive(Copy)
+pub struct Args {
+    buf: [u8]
+    spans: [std.bytes.Span]
+}
+
+@inline
+pub fn Args.at(a: Args, i: u64) -> [u8] from { a } {
+    let s = a.spans[i]
+    let from = s.off.to_u64()
+    a.buf[from..from + s.len.to_u64()]
+}
+
+@inline
+pub fn Args.len(a: Args) -> u64 { a.spans.len() }
+
+/// Whether word `i` is `word` (lowercase), ignoring case.
+pub fn Args.is(a: Args, i: u64, word: str) -> bool { same_word(a.at(i), word) }
+
+pub fn Args.int(a: Args, i: u64) -> Result<i64, Fail> {
+    match parse_int(a.at(i)) {
+        .Some(n) => .Ok(n),
+        .None => .Err(.NotInt),
+    }
+}
+
+/// Word `i` as an integer, or `other` when it isn't one.
+pub fn Args.int_or(a: Args, i: u64, other: i64) -> i64 { parse_int(a.at(i)) ?? other }
+
+pub fn Args.float(a: Args, i: u64) -> Result<f64, Fail> {
+    match parse_float(a.at(i)) {
+        .Some(x) => .Ok(x),
+        .None => .Err(.NotFloat),
+    }
+}
+
+/// Words that outlive the buffer they arrived in: queued, blocked and logged commands.
+pub struct Owned {
+    buf: Vec<u8> = []
+    spans: Vec<std.bytes.Span> = []
+}
+
+pub fn Owned.of(a: Args) -> Owned {
+    let o = Owned {}
+    for i in 0..a.len() { o.push(a.at(i)) }
+    o
+}
+
+pub fn Owned.push(mut o: Owned, word: [u8]) {
+    o.spans.push(std.bytes.Span { off: o.buf.len().to_u32(), len: word.len().to_u32() })
+    o.buf.push_bytes(word)
+}
+
+pub fn Owned.args(o: Owned) -> Args from { o } {
+    Args { buf: o.buf.view_of(), spans: o.spans.view_of() }
+}

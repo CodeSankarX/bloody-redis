@@ -1,0 +1,274 @@
+namespace bredis
+
+priv const LISTENER: u64 = 0
+priv const SIGNALS: u64 = 4294967295
+priv const CRON_MS: i64 = 100
+priv const READ_SIZE: u64 = 16384
+priv const SUB_BACKLOG: u64 = 33554432
+
+/// The sockets of [[State]]'s clients, by the same index, and the queue that watches them.
+pub linear struct Sockets {
+    listener: std.os.Fd
+    fds: Vec<Option<std.os.Fd>>
+    poll: std.sys.Poller
+    free: Vec<u64>
+    /// Slots closed during this round; reused only after it, so a stale event finds nobody.
+    closed: Vec<u64>
+}
+
+/// Accepts every waiting connection.
+priv fn accept_all(mut s: State, mut io: Sockets) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+    loop {
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(io.listener)?) } catch { std.sys.IoError { .. } => .None }
+        match move next {
+            .None => return,
+            .Some(fd) => {
+                if s.clients.len() - io.free.len() >= limit_of(s, "maxclients") {
+                    s.stat_rejected += 1
+                    std.sys.Net.send(fd, "-ERR max number of clients reached\r\n") ?? ()
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let c = Client { id: s.next_id, open: true, created: s.now, last_at: s.now, addr: peer(fd), authed: !s.need_pass }
+                s.next_id += 1
+                s.stat_connections += 1
+                let slot = match io.free.try_pop() {
+                    .Some(i) => i,
+                    .None => {
+                        s.clients.push(Client {})
+                        io.fds.push_linear(.None)
+                        s.clients.len() - 1
+                    },
+                }
+                s.clients[slot] = move c
+                std.sys.Poll.register(mut io.poll, fd.borrow().raw_fd(), std.sys.Token { raw: slot + 1 }, std.sys.Interest.of(.Readable)) ?? ()
+                let was = std.mem.replace(mut io.fds[slot], .Some(move fd))
+                close_slot(move was)
+            },
+        }
+    }
+}
+
+/// The address at the other end of `fd`.
+priv fn peer(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    try {
+        let addr = std.os.sockaddr_in(0, 0)
+        let len = std.os.SockLen { len: 128 }
+        let _ = std.os.Libc.getpeername(fd.borrow().raw_fd(), mut addr, mut len)?
+        "${std.os.sockaddr_decode(addr, len.len)?}"
+    } catch { _ => "?:0" }
+}
+
+/// Whether a failed call only needs trying later.
+priv fn again(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn close_slot(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move fd {
+        .Some(f) => std.sys.Net.close_quiet(move f),
+        .None => {},
+    }
+}
+
+priv fn hang_up(mut s: State, mut io: Sockets, i: u64) needs { std.sys.Poll, std.sys.Net } {
+    if !s.clients[i].open { return }
+    forget_client(mut s, i)
+    let fd = std.mem.replace(mut io.fds[i], .None)
+    if fd is .Some(f) { std.sys.Poll.deregister(mut io.poll, f.borrow().raw_fd()) ?? () }
+    close_slot(move fd)
+    s.clients[i] = Client {}
+    io.closed.push(i)
+}
+
+/// Reads what client `i` sent and runs it. Whether the connection is still good.
+priv fn receive(mut s: State, io: Sockets, i: u64) -> bool needs { std.sys.Net } {
+    let .Some(fd) = io.fds[i] else { return true }
+    // A big value still arriving is read in big pieces.
+    let size = if s.clients[i].want > 0 { READ_SIZE * 16 } else { READ_SIZE }
+    let n = try { std.sys.Net.recv_upto(fd, mut s.clients[i].inbox, size)? } catch {
+        std.sys.IoError { kind, .. } => return again(kind),
+    }
+    let held = s.clients[i].inbox.len()
+    n > 0 && (held < READ_SIZE * 16 || held <= limit_of(s, "client-query-buffer-limit"))
+}
+
+/// Writes client `i`'s pending output. Whether the connection is still good.
+priv fn send(mut s: State, mut io: Sockets, i: u64) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let .Some(fd) = io.fds[i] else { return true }
+    let raw = fd.borrow().raw_fd()
+    let total = s.clients[i].outbox.len()
+    let at: u64 = 0
+    let good = true
+    while at < total {
+        let n: u64 = try { std.sys.Net.send_from(fd, s.clients[i].outbox, at)? } catch {
+            std.sys.IoError { kind, .. } => {
+                good = again(kind)
+                0
+            },
+        }
+        if n == 0 { break }
+        at += n
+    }
+    if at == total { s.clients[i].outbox.clear() } else { s.clients[i].outbox.consume(at) }
+    let stuck = at < total
+    if stuck != s.clients[i].stuck {
+        s.clients[i].stuck = stuck
+        let want = if stuck { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        std.sys.Poll.modify(mut io.poll, raw, std.sys.Token { raw: i + 1 }, want) ?? ()
+    }
+    // A subscriber too slow for its messages is cut off at Redis's default limit.
+    if subscribed(s.clients[i]) > 0 && s.clients[i].outbox.len() > SUB_BACKLOG { return false }
+    good && !(s.clients[i].closing && !stuck)
+}
+
+priv fn tick(mut s: State) needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    s.now_us = t.ns / 1000
+    s.now = s.now_us / 1000
+}
+
+/// Serves until told to stop.
+priv fn serve(mut s: State, mut io: Sockets, mut d: Disk, signals: std.sys.SignalWatcher) needs { lua.Host, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { std.sys.IoError } {
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let next_cron = s.now + CRON_MS
+    loop {
+        let until = match next_deadline(s) {
+            .Some(t) => std.num.min(t, next_cron),
+            .None => next_cron,
+        }
+        let wait = std.num.max(until - s.now, 0).to_u64() * 1000000
+        let _ = std.sys.Poll.wait(mut io.poll, mut ready, .Some(wait))?
+        tick(mut s)
+        let lost: Vec<u64> = []
+        for e in ready {
+            if e.token.raw == LISTENER {
+                accept_all(mut s, mut io)
+                continue
+            }
+            if e.token.raw == SIGNALS {
+                if std.sys.Signals.try_recv(signals)? is .Some(_) { s.ask = .Shutdown { save: setting(s, "save").len() > 0 } }
+                if !perform(mut s, mut d) { return }
+                continue
+            }
+            let i = e.token.raw - 1
+            if !s.clients[i].open { continue }
+            if e.readable || !e.writable {
+                if !receive(mut s, io, i) { lost.push(i) }
+                loop {
+                    process(mut s, i)
+                    if s.ask is .Nothing { break }
+                    if !perform(mut s, mut d) { return }
+                }
+            }
+            s.flush.push(i)
+        }
+        if s.now >= next_cron {
+            next_cron = s.now + CRON_MS
+            cron(mut s, mut d)
+        }
+        expire_blocked(mut s)
+        if s.save_soon || s.rewrite_soon { later(mut s, mut d) }
+        // Changes reach the log before their replies reach anyone.
+        if !flush_log(mut s, mut d) { return }
+        while s.flush.len() > 0 {
+            let waiting = std.mem.take(mut s.flush)
+            for i in waiting {
+                if !s.clients[i].open { continue }
+                // A client served while blocked may have sent more commands meanwhile.
+                if s.clients[i].inbox.len() > s.clients[i].pos && s.clients[i].want == 0 && s.clients[i].blocked is .None && !s.clients[i].closing {
+                    process(mut s, i)
+                    if !flush_log(mut s, mut d) { return }
+                }
+                if !send(mut s, mut io, i) { hang_up(mut s, mut io, i) }
+            }
+        }
+        for i in lost { hang_up(mut s, mut io, i) }
+        for i in io.closed { io.free.push(i) }
+        io.closed.clear()
+    }
+}
+
+priv fn listen(port: u64) -> Sockets needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port.to_u16())
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 511 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    Sockets { listener: move listener, fds: Vec.new_linear(), poll: move poll, free: [], closed: [] }
+}
+
+priv fn shut(move io: Sockets) needs { std.sys.Poll, std.sys.Net } {
+    let Sockets { listener, fds, poll, .. } = move io
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move listener)
+    Vec.drain_with(move fds) { move fd => close_slot(move fd) }
+}
+
+/// Applies `--name value...` words to the settings.
+priv fn read_flags(mut s: State, args: Vec<str>) -> Result<(), str> {
+    let i: u64 = 0
+    while i < args.len() {
+        if !args[i].starts_with("--") { return .Err("unexpected argument '${args[i]}'") }
+        let name = args[i][2..].clone()
+        let words: Vec<str> = []
+        i += 1
+        while i < args.len() && !args[i].starts_with("--") {
+            words.push(args[i].clone())
+            i += 1
+        }
+        match start_with(mut s, name, std.text.join(words, " ")) {
+            .Ok(_) => {},
+            .Err(why) => return .Err("--$name: $why"),
+        }
+    }
+    s.port = std.num.parse_u64(setting(s, "port")) ?? 0
+    if s.port < 1 || s.port > 65535 { return .Err("--port: must be between 1 and 65535") }
+    apply_config(mut s)
+    .Ok(())
+}
+
+pub fn main() -> u8 needs { lua.Host, std.sys.Env, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } {
+    try {
+        let key = std.crypto.SipKey.random()?
+        let seed = std.sys.Random.bytes(28)?
+        let s = State.new(key, std.bytes.load_u64_le(seed, 0))
+        s.run_id = std.enc.hex_str(seed[8..])
+        tick(mut s)
+        s.started = s.now
+        s.last_save = s.now / 1000
+        s.config.insert("dir", std.sys.Fs.resolve(".")?)
+        if read_flags(mut s, std.os.args()) is .Err(why) {
+            std.sys.Stdio.eprintln("bredis: $why")
+            return 1
+        }
+        // Take the port first: a second server must not touch the first one's files.
+        let io = listen(s.port)?
+        defer shut(move io)
+        let d = Disk { log: .None }
+        defer close_log(move d)
+        if !open_data(mut s, mut d) { return 1 }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+            std.sys.Poll.register(mut io.poll, fd.raw_fd(), std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
+        }
+        std.sys.Stdio.eprintln("bredis $VERSION ready on 127.0.0.1:${s.port}")
+        serve(mut s, mut io, mut d, signals)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bredis: $path: $kind")
+            1
+        },
+        e => {
+            std.sys.Stdio.eprintln("bredis: no random bytes from the system: $e")
+            1
+        },
+    }
+}

@@ -1,0 +1,408 @@
+namespace bredis
+
+pub const VERSION: str = "7.0.0"
+
+/// A subscriber, a blocked reader or a plain connection: everything but its socket.
+pub struct Client {
+    id: u64 = 0
+    open: bool = false
+    db: u64 = 0
+    name: Vec<u8> = []
+    addr: str = ""
+    resp3: bool = false
+    authed: bool = false
+    created: i64 = 0
+    /// The last command's place in [[Table]].
+    last_cmd: u64 = 0
+    last_at: i64 = 0
+    /// Received bytes, and how far parsing got through them.
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    pos: u64 = 0
+    /// Where the command being read starts.
+    start: u64 = 0
+    /// Words still to come in the command being read, and the words read so far.
+    want: u64 = 0
+    spans: Vec<std.bytes.Span> = []
+    outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Close once `outbox` is written.
+    closing: bool = false
+    /// Waiting for the socket to take more.
+    stuck: bool = false
+    in_multi: bool = false
+    /// A queued command was refused, so `EXEC` must abort.
+    bad_multi: bool = false
+    /// A watched key changed.
+    cas_lost: bool = false
+    queued: Vec<Owned> = []
+    watching: Vec<(u64, Vec<u8>)> = []
+    channels: Vec<Vec<u8>> = []
+    patterns: Vec<Vec<u8>> = []
+    shards: Vec<Vec<u8>> = []
+    monitor: bool = false
+    blocked: Option<Blocked> = .None
+    no_evict: bool = false
+    /// `CLIENT REPLY`: 0 on, 1 off, 2 skip the next, 3 skipping.
+    mute: u8 = 0
+}
+
+/// A command waiting for data. It runs again when one of its keys gets some.
+pub struct Blocked {
+    cmd: Owned
+    /// Unix milliseconds; 0 waits forever.
+    until: i64
+    db: u64
+    /// The order clients blocked in.
+    seq: u64
+}
+
+pub struct SlowEntry {
+    id: u64
+    at: i64
+    micros: u64
+    cmd: Owned
+    addr: str
+    name: Vec<u8>
+}
+
+pub struct State {
+    dbs: Vec<Db> = []
+    lists: Vec<List> = []
+    hashes: Vec<std.SecureMap<Vec<u8>, Vec<u8>>> = []
+    sets: Vec<std.SecureMap<Vec<u8>, ()>> = []
+    zsets: Vec<ZSet> = []
+    /// No members, for reading a missing set.
+    sets_none: Vec<Vec<u8>> = []
+    streams: Vec<Stream> = []
+    /// Free arena slots, by [[Kind]].
+    spare: [Vec<u64>; 6]
+    key: std.crypto.SipKey
+    rng: std.rand.Rng
+    /// The running command's database and client.
+    cur: u64 = 0
+    cid: u64 = 0
+    /// Unix time in milliseconds, and microseconds for `TIME`.
+    now: i64 = 0
+    now_us: i64 = 0
+    started: i64 = 0
+    clients: Vec<Client> = []
+    next_id: u64 = 1
+    commands: Table
+    config: Map<str, str> = Map.new()
+    dirty: u64 = 0
+    dirty_at_save: u64 = 0
+    last_save: i64 = 0
+    /// The running command rewritten for the append-only file, when it can't be logged as sent.
+    alt: Vec<Owned> = []
+    aof_on: bool = false
+    aof: std.bytes.Bytes = std.bytes.Bytes.new()
+    aof_db: i64 = -1
+    in_exec: bool = false
+    /// Inside `EVAL`: nothing may block.
+    in_script: bool = false
+    script_ro: bool = false
+    /// This process and its memory, refreshed by [[cron]]: scripts run commands, and may not ask
+    /// the system themselves.
+    pid: u64 = 0
+    rss: u64 = 0
+    peak: u64 = 0
+    /// Loaded scripts by SHA-1, and the interpreter they share.
+    scripts: Map<str, Script> = Map.new()
+    vm: Option<lua.Vm> = .None
+    watched: u64 = 0
+    /// Clients with a blocked command, and keys that got data since they were last served.
+    blocked: u64 = 0
+    block_seq: u64 = 0
+    ready: Vec<(u64, Vec<u8>)> = []
+    channels: std.SecureMap<Vec<u8>, Vec<u64>>
+    shards: std.SecureMap<Vec<u8>, Vec<u64>>
+    patterns: u64 = 0
+    monitors: u64 = 0
+    /// Clients with output written outside their own turn.
+    flush: Vec<u64> = []
+    slowlog: Vec<SlowEntry> = []
+    slow_id: u64 = 0
+    /// Work only the event loop can do, asked for by a command.
+    ask: Ask = .Nothing
+    stat_commands: u64 = 0
+    stat_connections: u64 = 0
+    stat_expired: u64 = 0
+    stat_hits: u64 = 0
+    stat_misses: u64 = 0
+    stat_errors: u64 = 0
+    stat_rejected: u64 = 0
+    /// Commands a second, over the last [[cron]] step.
+    ops: u64 = 0
+    /// A save or rewrite to do once the running commands are answered.
+    save_soon: bool = false
+    rewrite_soon: bool = false
+    save_ok: bool = true
+    saves: u64 = 0
+    /// When a save was last tried, in seconds.
+    tried_save: i64 = 0
+    ops_mark: u64 = 0
+    aof_ok: bool = true
+    /// Why writes are turned away, after a failure to reach the disk; empty when they aren't.
+    refuse: str = ""
+    run_id: str = ""
+    port: u64 = 6379
+    /// Settings read on hot paths; see [[apply_config]].
+    notify: str = ""
+    slow_us: i64 = 10000
+    node_max: u64 = 100
+    need_pass: bool = false
+}
+
+@derive(Copy)
+pub enum Ask {
+    Nothing
+    Save
+    Shutdown { save: bool }
+    /// `CONFIG SET` may have changed the files in use.
+    Configure
+}
+
+pub fn State.new(key: std.crypto.SipKey, seed: u64) -> State {
+    let s = State {
+        key,
+        rng: std.rand.seeded(seed),
+        spare: [[], [], [], [], [], []],
+        commands: Table.new(),
+        channels: std.SecureMap.with_key(key),
+        shards: std.SecureMap.with_key(key),
+    }
+    for _ in 0..16 {
+        s.dbs.push(Db { map: std.SecureMap.with_key(key), expires: std.SecureMap.with_key(key) })
+    }
+    load_defaults(mut s)
+    s
+}
+
+/// A state with nothing in it, to stand in for the real one while a script has that.
+pub fn State.husk(key: std.crypto.SipKey) -> State {
+    State {
+        key,
+        rng: std.rand.seeded(0),
+        spare: [[], [], [], [], [], []],
+        commands: Table { specs: [], slots: [] },
+        channels: std.SecureMap.with_key(key),
+        shards: std.SecureMap.with_key(key),
+    }
+}
+
+/// Deletes `k` from the current database. Watchers are told; the caller counts `dirty`.
+priv fn remove_key(mut s: State, k: [u8]) -> bool {
+    let .Some(e) = detach(mut s, k) else { return false }
+    free_slot(mut s, e.kind, e.slot)
+    touch(mut s, k)
+    true
+}
+
+/// Takes `k`'s entry and expiry out of the current database, leaving its arena slot alive.
+priv fn detach(mut s: State, k: [u8]) -> Option<Entry> {
+    let owned = k.to_vec()
+    let cur = s.cur
+    if s.dbs[cur].expires.len() > 0 { let _ = s.dbs[cur].expires.remove(owned) }
+    s.dbs[cur].map.remove(owned)
+}
+
+priv fn free_slot(mut s: State, kind: Kind, slot: u64) {
+    match kind {
+        .Str => return,
+        .List => s.lists[slot] = List {},
+        .Hash => s.hashes[slot] = std.SecureMap.with_key(s.key),
+        .Set => s.sets[slot] = std.SecureMap.with_key(s.key),
+        .ZSet => s.zsets[slot] = ZSet.new(s.key),
+        .Stream => s.streams[slot] = Stream {},
+    }
+    s.spare[kind_index(kind)].push(slot)
+}
+
+priv fn kind_index(k: Kind) -> u64 {
+    match k {
+        .Str => 0,
+        .List => 1,
+        .Hash => 2,
+        .Set => 3,
+        .ZSet => 4,
+        .Stream => 5,
+    }
+}
+
+/// An empty value of `kind` in its arena.
+priv fn new_slot(mut s: State, kind: Kind) -> u64 {
+    if s.spare[kind_index(kind)].try_pop() is .Some(slot) { return slot }
+    match kind {
+        .Str => 0,
+        .List => {
+            s.lists.push(List {})
+            s.lists.len() - 1
+        },
+        .Hash => {
+            s.hashes.push(std.SecureMap.with_key(s.key))
+            s.hashes.len() - 1
+        },
+        .Set => {
+            s.sets.push(std.SecureMap.with_key(s.key))
+            s.sets.len() - 1
+        },
+        .ZSet => {
+            s.zsets.push(ZSet.new(s.key))
+            s.zsets.len() - 1
+        },
+        .Stream => {
+            s.streams.push(Stream {})
+            s.streams.len() - 1
+        },
+    }
+}
+
+/// `k`'s index in the current database, after dropping it if it has expired.
+@inline
+priv fn find(mut s: State, k: [u8]) -> Option<u64> {
+    if s.dbs[s.cur].expires.len() > 0 { drop_expired(mut s, k) }
+    s.dbs[s.cur].map.index_of_slice_opt(k)
+}
+
+priv fn drop_expired(mut s: State, k: [u8]) {
+    let .Some(at) = expiry(s, k) else { return }
+    if at > s.now { return }
+    let _ = remove_key(mut s, k)
+    s.stat_expired += 1
+    log_words(mut s, "DEL", [k])
+    notify(mut s, 'x', "expired", k)
+}
+
+priv fn expiry(s: State, k: [u8]) -> Option<i64> {
+    let .Some(i) = s.dbs[s.cur].expires.index_of_slice_opt(k) else { return .None }
+    .Some(s.dbs[s.cur].expires.values_view()[i])
+}
+
+priv fn set_expiry(mut s: State, k: [u8], at: i64) { s.dbs[s.cur].expires.insert(k.to_vec(), at) }
+
+priv fn persist(mut s: State, k: [u8]) -> bool {
+    if s.dbs[s.cur].expires.len() == 0 { return false }
+    s.dbs[s.cur].expires.remove(k.to_vec()) is .Some(_)
+}
+
+/// Like [[find]], counting a hit or a miss and noting the access.
+@inline
+priv fn look(mut s: State, k: [u8]) -> Option<u64> {
+    let .Some(i) = find(mut s, k) else {
+        s.stat_misses += 1
+        return .None
+    }
+    s.stat_hits += 1
+    let es = s.dbs[s.cur].map.values_view_mut()
+    es[i].used = s.now / 1000
+    .Some(i)
+}
+
+/// The arena slot of the `kind` at `k`.
+priv fn slot_of(mut s: State, k: [u8], kind: Kind) -> Result<Option<u64>, Fail> {
+    let .Some(i) = look(mut s, k) else { return .Ok(.None) }
+    let es = s.dbs[s.cur].map.values_view()
+    if es[i].kind != kind { return .Err(.WrongType) }
+    .Ok(.Some(es[i].slot))
+}
+
+/// The arena slot of the `kind` at `k`, made empty when the key is missing.
+priv fn slot_for(mut s: State, k: [u8], kind: Kind) -> Result<u64, Fail> {
+    if slot_of(mut s, k, kind)? is .Some(slot) { return .Ok(slot) }
+    let slot = new_slot(mut s, kind)
+    s.dbs[s.cur].map.insert(k.to_vec(), Entry { kind, slot, used: s.now / 1000 })
+    notify(mut s, 'n', "new", k)
+    .Ok(slot)
+}
+
+/// Replaces whatever `k` held with the `kind` value in `slot`, dropping its expiry.
+priv fn store_slot(mut s: State, k: [u8], kind: Kind, slot: u64) {
+    let _ = remove_key(mut s, k)
+    s.dbs[s.cur].map.insert(k.to_vec(), Entry { kind, slot, used: s.now / 1000 })
+}
+
+/// Records a change to `k`: counts it for persistence and fails other clients' watches.
+@inline
+priv fn changed(mut s: State, k: [u8]) {
+    s.dirty += 1
+    touch(mut s, k)
+}
+
+@inline
+priv fn touch(mut s: State, k: [u8]) {
+    if s.watched > 0 { touch_watchers(mut s, k) }
+}
+
+priv fn touch_watchers(mut s: State, k: [u8]) {
+    let cur = s.cur
+    for i in 0..s.clients.len() {
+        let hit = false
+        for w in s.clients[i].watching {
+            if w.0 == cur && w.1.view_of().eq(k) { hit = true }
+        }
+        if hit { s.clients[i].cas_lost = true }
+    }
+}
+
+/// Notes that `k` has data a blocked client may be waiting for.
+@inline
+priv fn signal(mut s: State, k: [u8]) {
+    if s.blocked > 0 { s.ready.push((s.cur, k.to_vec())) }
+}
+
+/// Publishes a keyspace event of class `class` when the configuration asks for it.
+@inline
+priv fn notify(mut s: State, class: u8, event: str, k: [u8]) {
+    if s.notify.len() > 0 { send_event(mut s, class, event, k) }
+}
+
+priv fn send_event(mut s: State, class: u8, event: str, k: [u8]) {
+    let want = false
+    for i in 0..s.notify.len() {
+        let c = s.notify.byte(i)
+        if c == class || (c == 'A' && class != 'm' && class != 'n') { want = true }
+    }
+    if !want { return }
+    if s.notify.contains("K") {
+        let ch = bytes_of("__keyspace@${s.cur}__:")
+        ch.push_bytes(k)
+        let _ = publish(mut s, ch, event)
+    }
+    if s.notify.contains("E") {
+        let _ = publish(mut s, "__keyevent@${s.cur}__:$event", k)
+    }
+}
+
+/// Logs `words` in place of the running command.
+priv fn rewrite(mut s: State, cmd: str, words: [[u8]]) {
+    if !s.aof_on { return }
+    let o = Owned {}
+    o.push(cmd)
+    for w in words { o.push(w) }
+    s.alt.push(move o)
+}
+
+/// Appends a command to the append-only file's buffer on its own, outside the running command.
+priv fn log_words(mut s: State, cmd: str, words: [[u8]]) {
+    if !s.aof_on { return }
+    let o = Owned {}
+    o.push(cmd)
+    for w in words { o.push(w) }
+    log_args(mut s, o.args())
+}
+
+priv fn log_args(mut s: State, a: Args) {
+    let r = Reply { buf: std.mem.take(mut s.aof) }
+    if s.aof_db != s.cur.to_i64() {
+        s.aof_db = s.cur.to_i64()
+        r.array(2)
+        r.text("SELECT")
+        r.text("${s.cur}")
+    }
+    push_command(mut r, a)
+    s.aof = move r.buf
+}
+
+priv fn push_command(mut r: Reply, a: Args) {
+    r.array(a.len())
+    for i in 0..a.len() { r.bulk(a.at(i)) }
+}

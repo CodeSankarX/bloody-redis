@@ -1,0 +1,5 @@
+/bredis
+/dump.rdb
+/appendonlydir/
+__pycache__/
+.vscode/

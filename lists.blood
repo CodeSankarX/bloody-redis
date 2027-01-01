@@ -1,0 +1,342 @@
+namespace bredis
+
+/// Deletes the collection at `k` if the last change emptied it.
+priv fn drop_if(mut s: State, k: [u8], empty: bool) {
+    if empty && remove_key(mut s, k) { notify(mut s, 'g', "del", k) }
+}
+
+priv fn push_all(mut s: State, a: Args, head: bool, only_if: bool, mut r: Reply) -> Result<(), Fail> {
+    let k = a.at(1)
+    if only_if && slot_of(mut s, k, .List)? is .None {
+        r.int(0)
+        return .Ok(())
+    }
+    let slot = slot_for(mut s, k, .List)?
+    for i in 2..a.len() { s.lists[slot].push(head, a.at(i).to_vec()) }
+    r.count(s.lists[slot].len())
+    changed(mut s, k)
+    signal(mut s, k)
+    notify(mut s, 'l', if head { "lpush" } else { "rpush" }, k)
+    .Ok(())
+}
+
+priv fn cmd_lpush(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { push_all(mut s, a, true, false, mut r) }
+
+priv fn cmd_rpush(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { push_all(mut s, a, false, false, mut r) }
+
+priv fn cmd_lpushx(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { push_all(mut s, a, true, true, mut r) }
+
+priv fn cmd_rpushx(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { push_all(mut s, a, false, true, mut r) }
+
+/// Takes one item off the list in `slot` at `k`, deleting the key when that was the last.
+priv fn take_item(mut s: State, k: [u8], slot: u64, head: bool) -> Vec<u8> {
+    let x = s.lists[slot].pop(head)
+    changed(mut s, k)
+    notify(mut s, 'l', if head { "lpop" } else { "rpop" }, k)
+    drop_if(mut s, k, s.lists[slot].len() == 0)
+    move x
+}
+
+priv fn pop_some(mut s: State, a: Args, head: bool, mut r: Reply) -> Result<(), Fail> {
+    if a.len() > 3 { return .Err(.Msg(bad_arity(lower_str(a.at(0))))) }
+    let count: i64 = -1
+    if a.len() == 3 {
+        count = a.int_or(2, -1)
+        if count < 0 { return .Err(.Msg("ERR value is out of range, must be positive")) }
+    }
+    let .Some(slot) = slot_of(mut s, a.at(1), .List)? else {
+        if count < 0 { r.null() } else { r.null_array() }
+        return .Ok(())
+    }
+    if count < 0 {
+        r.bulk(take_item(mut s, a.at(1), slot, head))
+        return .Ok(())
+    }
+    let n = std.num.min(count.to_u64(), s.lists[slot].len())
+    r.array(n)
+    for _ in 0..n { r.bulk(take_item(mut s, a.at(1), slot, head)) }
+    .Ok(())
+}
+
+priv fn cmd_lpop(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { pop_some(mut s, a, true, mut r) }
+
+priv fn cmd_rpop(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { pop_some(mut s, a, false, mut r) }
+
+priv fn cmd_llen(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    r.count(match slot_of(mut s, a.at(1), .List)? {
+        .Some(slot) => s.lists[slot].len(),
+        .None => 0,
+    })
+    .Ok(())
+}
+
+/// The items `from..to` that inclusive, end-relative bounds name in `n`.
+priv fn bounds(n: u64, from: i64, to: i64) -> (u64, u64) {
+    let len = n.to_i64()
+    let a = std.num.max(if from < 0 { from + len } else { from }, 0)
+    let b = std.num.min(if to < 0 { to + len } else { to }, len - 1)
+    if a > b || a >= len { (0, 0) } else { (a.to_u64(), b.to_u64() + 1) }
+}
+
+priv fn cmd_lrange(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let from = a.int(2)?
+    let to = a.int(3)?
+    let .Some(slot) = slot_of(mut s, a.at(1), .List)? else {
+        r.array(0)
+        return .Ok(())
+    }
+    let (x, y) = bounds(s.lists[slot].len(), from, to)
+    r.array(y - x)
+    for i in x..y { r.bulk(s.lists[slot].at(i)) }
+    .Ok(())
+}
+
+/// The place index `i` names, counting from the end when negative.
+priv fn index(n: u64, i: i64) -> Option<u64> {
+    let at = if i < 0 { i + n.to_i64() } else { i }
+    if at < 0 || at >= n.to_i64() { .None } else { .Some(at.to_u64()) }
+}
+
+priv fn cmd_lindex(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let slot = slot_of(mut s, a.at(1), .List)?
+    if slot is .Some(l) {
+        if index(s.lists[l].len(), a.int(2)?) is .Some(i) {
+            r.bulk(s.lists[l].at(i))
+            return .Ok(())
+        }
+    }
+    r.null()
+    .Ok(())
+}
+
+priv fn cmd_lset(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let .Some(slot) = slot_of(mut s, a.at(1), .List)? else { return .Err(.NoKey) }
+    let .Some(i) = index(s.lists[slot].len(), a.int(2)?) else { return .Err(.Range) }
+    s.lists[slot].set(i, a.at(3).to_vec())
+    changed(mut s, a.at(1))
+    notify(mut s, 'l', "lset", a.at(1))
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_linsert(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !a.is(2, "before") && !a.is(2, "after") { return .Err(.Syntax) }
+    let .Some(slot) = slot_of(mut s, a.at(1), .List)? else {
+        r.int(0)
+        return .Ok(())
+    }
+    let n = s.lists[slot].len()
+    for i in 0..n {
+        if s.lists[slot].at(i).eq(a.at(3)) {
+            s.lists[slot].insert(if a.is(2, "before") { i } else { i + 1 }, a.at(4).to_vec())
+            changed(mut s, a.at(1))
+            notify(mut s, 'l', "linsert", a.at(1))
+            r.count(n + 1)
+            return .Ok(())
+        }
+    }
+    r.int(-1)
+    .Ok(())
+}
+
+priv fn cmd_lrem(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let n = a.int(2)?
+    let .Some(slot) = slot_of(mut s, a.at(1), .List)? else {
+        r.int(0)
+        return .Ok(())
+    }
+    let most = if n == -9223372036854775808 { 0 } else { n.abs().to_u64() }
+    let gone = s.lists[slot].remove(a.at(3), most, n < 0)
+    if gone > 0 {
+        changed(mut s, a.at(1))
+        notify(mut s, 'l', "lrem", a.at(1))
+        drop_if(mut s, a.at(1), s.lists[slot].len() == 0)
+    }
+    r.count(gone)
+    .Ok(())
+}
+
+priv fn cmd_ltrim(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let from = a.int(2)?
+    let to = a.int(3)?
+    if slot_of(mut s, a.at(1), .List)? is .Some(slot) {
+        let (x, y) = bounds(s.lists[slot].len(), from, to)
+        s.lists[slot].keep(x, y)
+        changed(mut s, a.at(1))
+        notify(mut s, 'l', "ltrim", a.at(1))
+        drop_if(mut s, a.at(1), s.lists[slot].len() == 0)
+    }
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_lpos(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let rank: i64 = 1
+    let count: i64 = -1
+    let most: i64 = 0
+    let i: u64 = 3
+    while i < a.len() {
+        if i + 1 == a.len() { return .Err(.Syntax) }
+        if a.is(i, "rank") {
+            rank = a.int(i + 1)?
+            if rank == 0 { return .Err(.Msg("ERR RANK can't be zero: use 1 to start from the first match, 2 from the second, ...")) }
+        } else if a.is(i, "count") {
+            count = a.int_or(i + 1, -1)
+            if count < 0 { return .Err(.Msg("ERR COUNT can't be negative")) }
+        } else if a.is(i, "maxlen") {
+            most = a.int_or(i + 1, -1)
+            if most < 0 { return .Err(.Msg("ERR MAXLEN can't be negative")) }
+        } else {
+            return .Err(.Syntax)
+        }
+        i += 2
+    }
+    let hits: Vec<u64> = []
+    if slot_of(mut s, a.at(1), .List)? is .Some(slot) {
+        let n = s.lists[slot].len()
+        let skip = rank.abs() - 1
+        for step in 0..n {
+            if most > 0 && step.to_i64() >= most { break }
+            let at = if rank > 0 { step } else { n - 1 - step }
+            if s.lists[slot].at(at).eq(a.at(2)) {
+                if skip > 0 {
+                    skip -= 1
+                } else {
+                    hits.push(at)
+                    if count < 0 || (count > 0 && hits.len().to_i64() == count) { break }
+                }
+            }
+        }
+    }
+    if count >= 0 {
+        r.array(hits.len())
+        for h in hits { r.count(h) }
+    } else if hits.len() > 0 {
+        r.count(hits[0])
+    } else {
+        r.null()
+    }
+    .Ok(())
+}
+
+/// Moves one item between lists; nothing when the source is missing.
+priv fn move_item(mut s: State, a: Args, from_head: bool, to_head: bool, mut r: Reply) -> Result<bool, Fail> {
+    let .Some(from) = slot_of(mut s, a.at(1), .List)? else { return .Ok(false) }
+    if find(mut s, a.at(2)) is .Some(_) { let _ = slot_of(mut s, a.at(2), .List)? }
+    let x = s.lists[from].pop(from_head)
+    r.bulk(x)
+    // The same list may be both ends, so the push comes before an empty source is dropped.
+    let to = slot_for(mut s, a.at(2), .List)?
+    s.lists[to].push(to_head, move x)
+    changed(mut s, a.at(1))
+    touch(mut s, a.at(2))
+    notify(mut s, 'l', if from_head { "lpop" } else { "rpop" }, a.at(1))
+    notify(mut s, 'l', if to_head { "lpush" } else { "rpush" }, a.at(2))
+    signal(mut s, a.at(2))
+    drop_if(mut s, a.at(1), s.lists[from].len() == 0)
+    .Ok(true)
+}
+
+priv fn side(a: Args, i: u64) -> Result<bool, Fail> {
+    if a.is(i, "left") { .Ok(true) } else if a.is(i, "right") { .Ok(false) } else { .Err(.Syntax) }
+}
+
+priv fn cmd_rpoplpush(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !move_item(mut s, a, false, true, mut r)? { r.null() }
+    .Ok(())
+}
+
+priv fn cmd_lmove(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !move_item(mut s, a, side(a, 3)?, side(a, 4)?, mut r)? { r.null() }
+    .Ok(())
+}
+
+/// A blocking command's timeout in seconds as milliseconds, 0 for none.
+priv fn timeout(a: Args, i: u64) -> Result<i64, Fail> {
+    let .Some(x) = parse_float(a.at(i)) else { return .Err(.Msg("ERR timeout is not a float or out of range")) }
+    if x < 0.0 { return .Err(.Msg("ERR timeout is negative")) }
+    if x * 1000.0 > 9.0e18 { return .Err(.Msg("ERR timeout is out of range")) }
+    .Ok((x * 1000.0).ceil().to_i64())
+}
+
+priv fn cmd_brpoplpush(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let wait = timeout(a, 3)?
+    if !move_item(mut s, a, false, true, mut r)? { return .Err(.Block(wait)) }
+    rewrite(mut s, "RPOPLPUSH", [a.at(1), a.at(2)])
+    .Ok(())
+}
+
+priv fn cmd_blmove(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let wait = timeout(a, 5)?
+    if !move_item(mut s, a, side(a, 3)?, side(a, 4)?, mut r)? { return .Err(.Block(wait)) }
+    rewrite(mut s, "LMOVE", [a.at(1), a.at(2), a.at(3), a.at(4)])
+    .Ok(())
+}
+
+priv fn pop_first(mut s: State, a: Args, head: bool, mut r: Reply) -> Result<(), Fail> {
+    let last = a.len() - 1
+    let wait = timeout(a, last)?
+    for i in 1..last {
+        if slot_of(mut s, a.at(i), .List)? is .Some(slot) {
+            r.array(2)
+            r.bulk(a.at(i))
+            r.bulk(take_item(mut s, a.at(i), slot, head))
+            rewrite(mut s, if head { "LPOP" } else { "RPOP" }, [a.at(i)])
+            return .Ok(())
+        }
+    }
+    .Err(.Block(wait))
+}
+
+priv fn cmd_blpop(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { pop_first(mut s, a, true, mut r) }
+
+priv fn cmd_brpop(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { pop_first(mut s, a, false, mut r) }
+
+/// The key count at word `i`, checked against the words that follow.
+priv fn key_count(a: Args, i: u64, what: str) -> Result<u64, Fail> {
+    let n = a.int_or(i, 0)
+    if n <= 0 { return .Err(.Msg("ERR $what should be greater than 0")) }
+    if n.to_u64() > a.len() - i - 1 { return .Err(.Syntax) }
+    .Ok(n.to_u64())
+}
+
+/// An optional trailing `COUNT n` at word `i`.
+priv fn tail_count(a: Args, i: u64) -> Result<u64, Fail> {
+    if i == a.len() { return .Ok(1) }
+    if i + 2 != a.len() || !a.is(i, "count") { return .Err(.Syntax) }
+    let n = a.int_or(i + 1, 0)
+    if n <= 0 { return .Err(.Msg("ERR count should be greater than 0")) }
+    .Ok(n.to_u64())
+}
+
+/// `LMPOP` from word `at`, where the key count is. Whether any list had items.
+priv fn lmpop(mut s: State, a: Args, at: u64, mut r: Reply) -> Result<bool, Fail> {
+    let n = key_count(a, at, "numkeys")?
+    let end = at + 1 + n
+    if end >= a.len() { return .Err(.Syntax) }
+    let head = side(a, end)?
+    let count = tail_count(a, end + 1)?
+    for i in at + 1..end {
+        if slot_of(mut s, a.at(i), .List)? is .Some(slot) {
+            let m = std.num.min(count, s.lists[slot].len())
+            r.array(2)
+            r.bulk(a.at(i))
+            r.array(m)
+            for _ in 0..m { r.bulk(take_item(mut s, a.at(i), slot, head)) }
+            rewrite(mut s, if head { "LPOP" } else { "RPOP" }, [a.at(i), int_bytes(m.to_i64())])
+            return .Ok(true)
+        }
+    }
+    .Ok(false)
+}
+
+priv fn cmd_lmpop(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !lmpop(mut s, a, 1, mut r)? { r.null_array() }
+    .Ok(())
+}
+
+priv fn cmd_blmpop(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let wait = timeout(a, 1)?
+    if !lmpop(mut s, a, 2, mut r)? { return .Err(.Block(wait)) }
+    .Ok(())
+}

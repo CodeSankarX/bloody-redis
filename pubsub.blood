@@ -1,0 +1,201 @@
+namespace bredis
+
+priv fn subscribed(c: Client) -> u64 { c.channels.len() + c.patterns.len() + c.shards.len() }
+
+/// Writes a push message of `words` to client `c`.
+priv fn push_to(mut s: State, c: u64, words: [[u8]]) {
+    let r = Reply { buf: std.mem.take(mut s.clients[c].outbox), resp3: s.clients[c].resp3 }
+    r.push(words.len())
+    for w in words { r.bulk(w) }
+    s.clients[c].outbox = move r.buf
+    s.flush.push(c)
+}
+
+priv fn publish(mut s: State, channel: [u8], message: [u8]) -> u64 {
+    let n: u64 = 0
+    if s.channels.len() > 0 {
+        if s.channels.index_of_slice_opt(channel) is .Some(i) {
+            let to = s.channels.values_view()[i].clone()
+            for c in to { push_to(mut s, c, [b"message", channel, message]) }
+            n += to.len()
+        }
+    }
+    if s.patterns > 0 {
+        for c in 0..s.clients.len() {
+            for i in 0..s.clients[c].patterns.len() {
+                let p = s.clients[c].patterns[i].clone()
+                if glob(p, channel, false) {
+                    push_to(mut s, c, [b"pmessage", p, channel, message])
+                    n += 1
+                }
+            }
+        }
+    }
+    n
+}
+
+priv fn cmd_publish(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    r.count(publish(mut s, a.at(1), a.at(2)))
+    .Ok(())
+}
+
+priv fn cmd_spublish(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let to: Vec<u64> = match s.shards.index_of_slice_opt(a.at(1)) {
+        .Some(i) => s.shards.values_view()[i].clone(),
+        .None => [],
+    }
+    // Redis 7.0.0 says `message` here; 7.0.1 and later say `smessage`.
+    for c in to { push_to(mut s, c, [b"message", a.at(1), a.at(2)]) }
+    r.count(to.len())
+    .Ok(())
+}
+
+priv fn holds(list: Vec<Vec<u8>>, k: [u8]) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i].view_of().eq(k) { return .Some(i) }
+    }
+    .None
+}
+
+/// Adds or takes away client `c` in a channel's list of subscribers.
+priv fn enlist(mut map: std.SecureMap<Vec<u8>, Vec<u64>>, k: [u8], c: u64, join: bool) {
+    let list: Vec<u64> = map.remove(k.to_vec()) ?? []
+    if join { list.push(c) } else { list.retain { x => x != c } }
+    if list.len() > 0 { map.insert(k.to_vec(), move list) }
+}
+
+/// How many subscriptions the reply to a (un)subscribe of `kind` counts.
+priv fn standing(s: State, kind: u8) -> u64 {
+    let c = s.clients[s.cid]
+    if kind == 's' { c.shards.len() } else { c.channels.len() + c.patterns.len() }
+}
+
+priv fn join(mut s: State, a: Args, kind: u8, word: str, mut r: Reply) -> Result<(), Fail> {
+    let c = s.cid
+    if s.in_script || (s.in_exec && !s.clients[c].resp3) { return .Err(.Msg("ERR ${std.text.ascii_upper_str(word)} isn't allowed for a DENY BLOCKING client")) }
+    for i in 1..a.len() {
+        let k = a.at(i)
+        if kind == 'p' {
+            if holds(s.clients[c].patterns, k) is .None {
+                s.clients[c].patterns.push(k.to_vec())
+                s.patterns += 1
+            }
+        } else if kind == 's' {
+            if holds(s.clients[c].shards, k) is .None {
+                s.clients[c].shards.push(k.to_vec())
+                enlist(mut s.shards, k, c, true)
+            }
+        } else if holds(s.clients[c].channels, k) is .None {
+            s.clients[c].channels.push(k.to_vec())
+            enlist(mut s.channels, k, c, true)
+        }
+        r.push(3)
+        r.text(word)
+        r.bulk(k)
+        r.count(standing(s, kind))
+    }
+    .Ok(())
+}
+
+priv fn leave_one(mut s: State, c: u64, kind: u8, k: [u8]) {
+    if kind == 'p' {
+        if holds(s.clients[c].patterns, k) is .Some(i) {
+            let _ = s.clients[c].patterns.remove(i) ?? []
+            s.patterns -= 1
+        }
+    } else if kind == 's' {
+        if holds(s.clients[c].shards, k) is .Some(i) {
+            let _ = s.clients[c].shards.remove(i) ?? []
+            enlist(mut s.shards, k, c, false)
+        }
+    } else if holds(s.clients[c].channels, k) is .Some(i) {
+        let _ = s.clients[c].channels.remove(i) ?? []
+        enlist(mut s.channels, k, c, false)
+    }
+}
+
+priv fn subscriptions(c: Client, kind: u8) -> Vec<Vec<u8>> { if kind == 'p' { c.patterns.clone() } else if kind == 's' { c.shards.clone() } else { c.channels.clone() } }
+
+priv fn leave(mut s: State, a: Args, kind: u8, word: str, mut r: Reply) {
+    let names: Vec<Vec<u8>> = []
+    for i in 1..a.len() { names.push(a.at(i).to_vec()) }
+    if a.len() == 1 { names = subscriptions(s.clients[s.cid], kind) }
+    for k in names {
+        leave_one(mut s, s.cid, kind, k)
+        r.push(3)
+        r.text(word)
+        r.bulk(k)
+        r.count(standing(s, kind))
+    }
+    if names.len() == 0 {
+        r.push(3)
+        r.text(word)
+        r.null()
+        r.count(standing(s, kind))
+    }
+}
+
+priv fn cmd_subscribe(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { join(mut s, a, 'c', "subscribe", mut r) }
+
+priv fn cmd_psubscribe(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { join(mut s, a, 'p', "psubscribe", mut r) }
+
+priv fn cmd_ssubscribe(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { join(mut s, a, 's', "ssubscribe", mut r) }
+
+priv fn cmd_unsubscribe(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    leave(mut s, a, 'c', "unsubscribe", mut r)
+    .Ok(())
+}
+
+priv fn cmd_punsubscribe(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    leave(mut s, a, 'p', "punsubscribe", mut r)
+    .Ok(())
+}
+
+priv fn cmd_sunsubscribe(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    leave(mut s, a, 's', "sunsubscribe", mut r)
+    .Ok(())
+}
+
+priv fn list_channels(map: std.SecureMap<Vec<u8>, Vec<u64>>, a: Args, mut r: Reply) {
+    let hits: Vec<Vec<u8>> = []
+    for k in map.keys_view() {
+        if a.len() == 2 || glob(a.at(2), k, false) { hits.push(k.clone()) }
+    }
+    r.array(hits.len())
+    for h in hits { r.bulk(h) }
+}
+
+priv fn count_channels(map: std.SecureMap<Vec<u8>, Vec<u64>>, a: Args, mut r: Reply) {
+    r.array((a.len() - 2) * 2)
+    for i in 2..a.len() {
+        r.bulk(a.at(i))
+        r.count(match map.index_of_slice_opt(a.at(i)) {
+            .Some(j) => map.values_view()[j].len(),
+            .None => 0,
+        })
+    }
+}
+
+priv fn cmd_pubsub(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.is(1, "channels") && a.len() <= 3 {
+        list_channels(s.channels, a, mut r)
+    } else if a.is(1, "shardchannels") && a.len() <= 3 {
+        list_channels(s.shards, a, mut r)
+    } else if a.is(1, "numsub") {
+        count_channels(s.channels, a, mut r)
+    } else if a.is(1, "shardnumsub") {
+        count_channels(s.shards, a, mut r)
+    } else if a.is(1, "numpat") && a.len() == 2 {
+        // Distinct patterns, not subscriptions to them.
+        let seen: Vec<Vec<u8>> = []
+        for c in s.clients {
+            for p in c.patterns {
+                if holds(seen, p) is .None { seen.push(p.clone()) }
+            }
+        }
+        r.count(seen.len())
+    } else {
+        return sub_error(a, "PUBSUB", ["channels", "numsub", "numpat", "shardchannels", "shardnumsub"])
+    }
+    .Ok(())
+}

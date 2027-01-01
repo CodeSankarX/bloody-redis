@@ -1,0 +1,8 @@
+Package {
+    name: "bredis"
+    version: "0.1.0"
+    entry: "bredis.main"
+    /// For `getpeername`, which std has no service for.
+    ffi: Ffi {}
+    deps: [Dep { name: "lua", source: .Blood }]
+}

@@ -1,0 +1,240 @@
+namespace bredis
+
+/// Every setting: its name, its default and what it takes: `b` yes or no, `i` a number, `m` a
+/// memory size, `v` any text, `e:` one of a list, `f` fixed at startup.
+priv fn settings() -> Vec<(str, str, str)> {
+    [
+        ("appendonly", "no", "b"),
+        ("appendfsync", "everysec", "e:always,everysec,no"),
+        ("auto-aof-rewrite-percentage", "100", "i"),
+        ("auto-aof-rewrite-min-size", "67108864", "m"),
+        ("aof-load-truncated", "yes", "b"),
+        ("save", "3600 1 300 100 60 10000", "v"),
+        ("dir", "", "v"),
+        ("dbfilename", "dump.rdb", "v"),
+        ("appendfilename", "appendonly.aof", "f"),
+        ("appenddirname", "appendonlydir", "f"),
+        ("requirepass", "", "v"),
+        ("notify-keyspace-events", "", "v"),
+        ("slowlog-log-slower-than", "10000", "i"),
+        ("slowlog-max-len", "128", "i"),
+        ("timeout", "0", "i"),
+        ("maxclients", "10000", "i"),
+        ("hash-max-listpack-entries", "512", "i"),
+        ("hash-max-listpack-value", "64", "i"),
+        ("set-max-intset-entries", "512", "i"),
+        ("zset-max-listpack-entries", "128", "i"),
+        ("zset-max-listpack-value", "64", "i"),
+        ("stream-node-max-entries", "100", "i"),
+        ("busy-reply-threshold", "5000", "i"),
+        ("lua-time-limit", "5000", "i"),
+        ("bind", "127.0.0.1", "f"),
+        ("port", "6379", "f"),
+        ("databases", "16", "f"),
+        ("maxmemory", "0", "f"),
+        ("maxmemory-policy", "noeviction", "f"),
+        ("cluster-enabled", "no", "f"),
+        ("io-threads", "1", "f"),
+        ("hz", "10", "f"),
+        ("proto-max-bulk-len", "536870912", "f"),
+        ("client-query-buffer-limit", "1073741824", "f"),
+        ("rdbcompression", "no", "f"),
+        ("rdbchecksum", "yes", "f"),
+        ("daemonize", "no", "f"),
+        ("protected-mode", "yes", "f"),
+        ("enable-debug-command", "no", "f"),
+        ("replicaof", "", "f"),
+        ("tcp-backlog", "511", "f"),
+    ]
+}
+
+priv fn load_defaults(mut s: State) {
+    for d in settings() { s.config.insert(d.0.clone(), d.1.clone()) }
+    apply_config(mut s)
+}
+
+/// Copies the settings read on hot paths into plain fields.
+priv fn apply_config(mut s: State) {
+    s.notify = setting(s, "notify-keyspace-events")
+    s.slow_us = std.num.parse_i64(setting(s, "slowlog-log-slower-than")) ?? -1
+    s.node_max = std.num.max(limit_of(s, "stream-node-max-entries"), 1)
+    s.need_pass = setting(s, "requirepass").len() > 0
+}
+
+priv fn setting(s: State, name: str) -> str {
+    match s.config.get_view_str(name) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+}
+
+/// Bytes in a size such as `64mb`.
+priv fn memory(v: str) -> Option<u64> {
+    let w = std.text.ascii_lower_str(v)
+    let n: u64 = 0
+    while n < w.len() && w.byte(n) >= '0' && w.byte(n) <= '9' { n += 1 }
+    let per: u64 = match w[n..] {
+        "" | "b" => 1,
+        "k" => 1000,
+        "kb" => 1024,
+        "m" => 1000000,
+        "mb" => 1048576,
+        "g" => 1000000000,
+        "gb" => 1073741824,
+        _ => return .None,
+    }
+    let .Some(x) = parse_u64(w[0..n]) else { return .None }
+    if x > 1 << 40 { .None } else { .Some(x * per) }
+}
+
+/// Keyspace event flags in the order Redis prints them, with `A` for all of them.
+priv fn event_flags(v: str) -> Option<str> {
+    let on = ""
+    for i in 0..v.len() {
+        let c = v[i..i + 1]
+        if !"AKEg$$lshzxetdmn".contains(c) { return .None }
+        on.push(if c == "A" { "g$$lshzxetd" } else { c })
+    }
+    let all = true
+    let order = "g$$lshzxetdKEmn"
+    for i in 0..10u64 { all = all && on.contains(order[i..i + 1]) }
+    let out = if all && on.len() > 0 { "A" } else { "" }
+    for i in 0..order.len() {
+        if on.contains(order[i..i + 1]) && (!all || i >= 10) { out.push(order[i..i + 1]) }
+    }
+    .Some(out)
+}
+
+/// Checks `v` for a setting of `kind` and gives it back as it is stored.
+priv fn accept_setting(name: str, kind: str, v: str) -> Result<str, str> {
+    if name == "notify-keyspace-events" {
+        return match event_flags(v) {
+            .Some(x) => .Ok(move x),
+            .None => .Err("Invalid event class character. Use 'Ag$$lshzxeKEtmdn'."),
+        }
+    }
+    if name == "save" {
+        let words = save_points(v)
+        return if words is .None { .Err("Invalid save parameters") } else { .Ok(v.clone()) }
+    }
+    match kind {
+        "b" => match std.text.ascii_lower_str(v) {
+            "yes" => .Ok("yes"),
+            "no" => .Ok("no"),
+            _ => .Err("argument must be 'yes' or 'no'"),
+        },
+        "i" => match parse_int(v) {
+            .Some(n) => if n < -1 || (n < 0 && name != "slowlog-log-slower-than") { .Err("argument must be between 0 and 9223372036854775807 inclusive") } else { .Ok("$n") },
+            .None => .Err("argument couldn't be parsed into an integer"),
+        },
+        "m" => match memory(v) {
+            .Some(n) => .Ok("$n"),
+            .None => .Err("argument must be a memory value"),
+        },
+        "v" => .Ok(v.clone()),
+        "f" => .Err("can't set immutable config"),
+        _ => {
+            let choices = kind[2..].clone()
+            let w = std.text.ascii_lower_str(v)
+            for c in choices.split(",") {
+                if c == w { return .Ok(w) }
+            }
+            .Err("argument(s) must be one of the following: ${choices.replace(",", ", ")}")
+        },
+    }
+}
+
+/// `seconds changes` pairs; `.None` when `v` isn't a list of them.
+priv fn save_points(v: str) -> Option<Vec<(i64, u64)>> {
+    let out: Vec<(i64, u64)> = []
+    let words: Vec<u64> = []
+    for w in v.split(" ") {
+        if w.len() == 0 { continue }
+        let .Some(n) = parse_u64(w) else { return .None }
+        words.push(n)
+    }
+    if words.len() % 2 != 0 { return .None }
+    for i in 0..words.len() / 2 { out.push((words[i * 2].to_i64(), words[i * 2 + 1])) }
+    .Some(move out)
+}
+
+priv fn kind_of_setting(name: str) -> Option<str> {
+    for d in settings() {
+        if d.0 == name { return .Some(d.2.clone()) }
+    }
+    .None
+}
+
+/// Sets `name` at startup, where fixed settings may still change.
+priv fn start_with(mut s: State, name: str, v: str) -> Result<(), str> {
+    let .Some(kind) = kind_of_setting(name) else { return .Err("unknown setting") }
+    let can = name == "port" || name == "appendfilename" || name == "appenddirname"
+    let got = accept_setting(name, if can { "v" } else { kind }, v)
+    match move got {
+        .Ok(x) => {
+            s.config.insert(name.clone(), move x)
+            .Ok(())
+        },
+        .Err(e) => .Err(move e),
+    }
+}
+
+priv fn cmd_config(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.is(1, "get") && a.len() > 2 {
+        let hits: Vec<str> = []
+        for d in settings() {
+            let hit = false
+            for i in 2..a.len() { hit = hit || glob(a.at(i), d.0, true) }
+            if hit { hits.push(d.0.clone()) }
+        }
+        r.map(hits.len())
+        for h in hits {
+            r.text(h)
+            r.text(setting(s, h))
+        }
+        return .Ok(())
+    }
+    if a.is(1, "set") && a.len() > 3 {
+        if a.len() % 2 != 0 { return .Err(.Msg(bad_arity("config|set"))) }
+        let next: Vec<(str, str)> = []
+        for i in 1..a.len() / 2 {
+            let name = lower_str(a.at(i * 2))
+            let .Some(kind) = kind_of_setting(name) else {
+                return .Err(.Msg("ERR Unknown option or number of arguments for CONFIG SET - '${lossy(a.at(i * 2))}'"))
+            }
+            for j in 1..i {
+                if same_word(a.at(j * 2), name) { return .Err(.Msg("ERR CONFIG SET failed (possibly related to argument '$name') - duplicate parameter")) }
+            }
+            match accept_setting(name, kind, lossy(a.at(i * 2 + 1))) {
+                .Ok(v) => next.push((name, v.clone())),
+                .Err(why) => return .Err(.Msg("ERR CONFIG SET failed (possibly related to argument '$name') - $why")),
+            }
+        }
+        for n in next { s.config.insert(n.0.clone(), n.1.clone()) }
+        apply_config(mut s)
+        s.ask = .Configure
+        r.ok()
+        return .Ok(())
+    }
+    if a.is(1, "resetstat") && a.len() == 2 {
+        s.stat_commands = 0
+        s.ops_mark = 0
+        s.stat_connections = 0
+        s.stat_expired = 0
+        s.stat_hits = 0
+        s.stat_misses = 0
+        s.stat_errors = 0
+        r.ok()
+        return .Ok(())
+    }
+    if a.is(1, "rewrite") && a.len() == 2 { return .Err(.Msg("ERR The server is running without a config file")) }
+    sub_error(a, "CONFIG", ["get", "set", "resetstat", "rewrite"])
+}
+
+test "settings are checked" {
+    assert memory("64mb") == .Some(67108864)
+    assert event_flags("KEA") == .Some("AKE")
+    assert event_flags("Kq") == .None
+    assert (save_points("3600 1 300 100") is .Some(p)) && p.len() == 2
+    assert save_points("3600") is .None
+}

@@ -1,0 +1,197 @@
+namespace bredis
+
+/// One member in score order: its score and its index in [[ZSet]]'s map.
+@derive(Copy)
+pub struct Rung {
+    score: f64
+    id: u64
+}
+
+/// A sorted set: members with scores by hash, and the same members in order, in runs short enough
+/// that an insert moves little memory. Ranks count whole runs at a time.
+pub struct ZSet {
+    map: std.SecureMap<Vec<u8>, f64>
+    runs: Vec<Vec<Rung>>
+}
+
+priv const RUN_MAX: u64 = 256
+
+pub fn ZSet.new(key: std.crypto.SipKey) -> ZSet { ZSet { map: std.SecureMap.with_key(key), runs: [] } }
+
+@inline
+pub fn ZSet.len(z: ZSet) -> u64 { z.map.len() }
+
+pub fn ZSet.score(z: ZSet, m: [u8]) -> Option<f64> {
+    let .Some(i) = z.map.index_of_slice_opt(m) else { return .None }
+    .Some(z.map.values_view()[i])
+}
+
+priv fn before(z: ZSet, r: Rung, score: f64, m: [u8]) -> bool {
+    if r.score != score { return r.score < score }
+    std.bytes.cmp(z.map.keys_view()[r.id], m) == .Less
+}
+
+/// Where `(score, m)` is or belongs: its run and its place there.
+priv fn locate(z: ZSet, score: f64, m: [u8]) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = z.runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let run = z.runs[mid].view_of()
+        if before(z, run[run.len() - 1], score, m) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == z.runs.len() { return (lo, 0) }
+    let run = z.runs[lo].view_of()
+    let a: u64 = 0
+    let b = run.len()
+    while a < b {
+        let mid = (a + b) / 2
+        if before(z, run[mid], score, m) { a = mid + 1 } else { b = mid }
+    }
+    (lo, a)
+}
+
+priv fn place(mut z: ZSet, at: (u64, u64), r: Rung) {
+    let n = z.runs.len()
+    if n == 0 {
+        z.runs.push([r])
+        return
+    }
+    let (ri, i) = if at.0 == n { (n - 1, z.runs[n - 1].len()) } else { at }
+    z.runs[ri].insert_copy(i, r) ?? ()
+    let len = z.runs[ri].len()
+    if len > RUN_MAX {
+        // Appending in order leaves full runs behind instead of halves.
+        let cut = if ri == z.runs.len() - 1 && i == len - 1 { len - 1 } else { len / 2 }
+        let tail = z.runs[ri].slice(cut, len)
+        z.runs[ri].truncate(cut)
+        z.runs.insert(ri + 1, move tail) ?? ()
+    }
+}
+
+priv fn unplace(mut z: ZSet, at: (u64, u64)) {
+    let _ = z.runs[at.0].remove_copy(at.1) ?? Rung { score: 0.0, id: 0 }
+    let len = z.runs[at.0].len()
+    if len == 0 {
+        let _ = z.runs.try_remove(at.0)
+    } else if at.0 + 1 < z.runs.len() && len + z.runs[at.0 + 1].len() < RUN_MAX / 2 {
+        if z.runs.try_remove(at.0 + 1) is .Some(next) { z.runs[at.0].append_copy(next) }
+    }
+}
+
+/// Sets `m`'s score. Whether `m` is new.
+pub fn ZSet.put(mut z: ZSet, m: [u8], to: f64) -> bool {
+    // Negative zero would print as `-0`.
+    let score = to + 0.0
+    if z.map.index_of_slice_opt(m) is .Some(i) {
+        let old = z.map.values_view()[i]
+        if old == score { return false }
+        unplace(mut z, locate(z, old, m))
+        let vs = z.map.values_view_mut()
+        vs[i] = score
+        place(mut z, locate(z, score, m), Rung { score, id: i })
+        return false
+    }
+    let at = locate(z, score, m)
+    let id = z.map.len()
+    z.map.insert(m.to_vec(), score)
+    place(mut z, at, Rung { score, id })
+    true
+}
+
+pub fn ZSet.remove(mut z: ZSet, m: [u8]) -> bool {
+    let .Some(i) = z.map.index_of_slice_opt(m) else { return false }
+    unplace(mut z, locate(z, z.map.values_view()[i], m))
+    // The map moves its last member into the gap, so that member's rung follows it.
+    let last = z.map.len() - 1
+    if i != last {
+        let (ri, k) = locate(z, z.map.values_view()[last], z.map.keys_view()[last])
+        z.runs[ri][k].id = i
+    }
+    let _ = z.map.remove(m.to_vec())
+    true
+}
+
+/// How many members come before `(score, m)`.
+pub fn ZSet.rank(z: ZSet, score: f64, m: [u8]) -> u64 {
+    let (ri, i) = locate(z, score, m)
+    let n = i
+    for k in 0..ri { n += z.runs[k].len() }
+    n
+}
+
+/// How many members `below` holds for; it must hold for a prefix of the order.
+pub fn ZSet.count(z: ZSet, below: |f64, [u8]| -> bool) -> u64 {
+    let keys = z.map.keys_view()
+    let n: u64 = 0
+    for run in z.runs {
+        let last = run[run.len() - 1]
+        if below(last.score, keys[last.id]) {
+            n += run.len()
+            continue
+        }
+        let a: u64 = 0
+        let b = run.len()
+        while a < b {
+            let mid = (a + b) / 2
+            if below(run[mid].score, keys[run[mid].id]) { a = mid + 1 } else { b = mid }
+        }
+        return n + a
+    }
+    n
+}
+
+/// Visits `n` members from rank `from`, upwards, or downwards when `rev`.
+pub fn ZSet.walk(z: ZSet, from: u64, n: u64, rev: bool, f: |[u8], f64| -> ()) {
+    if n == 0 || from >= z.len() { return }
+    let ri: u64 = 0
+    let i = from
+    while i >= z.runs[ri].len() {
+        i -= z.runs[ri].len()
+        ri += 1
+    }
+    let keys = z.map.keys_view()
+    let left = n
+    loop {
+        let r = z.runs[ri][i]
+        f(keys[r.id], r.score)
+        left -= 1
+        if left == 0 { return }
+        if rev {
+            if i == 0 {
+                if ri == 0 { return }
+                ri -= 1
+                i = z.runs[ri].len()
+            }
+            i -= 1
+        } else {
+            i += 1
+            if i == z.runs[ri].len() {
+                ri += 1
+                i = 0
+                if ri == z.runs.len() { return }
+            }
+        }
+    }
+}
+
+test "a sorted set keeps order, ranks and ids through churn" {
+    let z = ZSet.new(std.crypto.SipKey.from_bytes(b"0123456789abcdef"))
+    let rng = std.rand.seeded(7)
+    for step in 0..6000u64 {
+        let m = int_bytes(rng.below(900).to_i64())
+        if step % 3 == 2 { let _ = z.remove(m) } else { let _ = z.put(m, rng.below(50).to_f64()) }
+    }
+    let n: u64 = 0
+    let sorted = true
+    let prev: (f64, Vec<u8>) = (-1.0, [])
+    z.walk(0, z.len(), false) { m, score =>
+        if score < prev.0 || (score == prev.0 && std.bytes.cmp(m, prev.1) != .Greater) { sorted = false }
+        if z.score(m) != .Some(score) || z.rank(score, m) != n { sorted = false }
+        prev = (score, m.to_vec())
+        n += 1
+    }
+    assert sorted
+    assert n == z.len() && n > 300
+    assert z.count({ s, _ => s < 25.0 }) + z.count({ s, _ => s < 50.0 }) - z.count({ s, _ => s < 25.0 }) == n
+}

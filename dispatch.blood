@@ -1,0 +1,545 @@
+namespace bredis
+
+pub const F_WRITE: u64 = 1
+pub const F_READONLY: u64 = 2
+pub const F_FAST: u64 = 4
+pub const F_BLOCKING: u64 = 8
+pub const F_NOSCRIPT: u64 = 16
+pub const F_PUBSUB: u64 = 32
+pub const F_NO_AUTH: u64 = 64
+pub const F_NO_MULTI: u64 = 128
+pub const F_ADMIN: u64 = 256
+
+/// One command, as `COMMAND` describes it. [[run]] has the function behind it.
+pub struct Spec {
+    name: str
+    /// The word count, command included; negative means at least that many.
+    arity: i64
+    flags: u64
+    /// Flags and ACL categories as `COMMAND` prints them.
+    flag_words: str
+    cats: str
+    first: i64
+    last: i64
+    step: i64
+}
+
+/// Commands by name: open addressing over [[specs]], so a lookup allocates nothing.
+pub struct Table {
+    specs: Vec<Spec>
+    slots: Vec<u16>
+}
+
+pub fn Table.new() -> Table {
+    let t = Table { specs: specs(), slots: Vec.filled(1024, 0) }
+    for i in 0..t.specs.len() {
+        let at = name_hash(t.specs[i].name) & 1023
+        while t.slots[at] != 0 { at = (at + 1) & 1023 }
+        t.slots[at] = (i + 1).to_u16()
+    }
+    t
+}
+
+@overflow(wrap)
+priv fn name_hash(w: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in w { h = (h ^ lower_byte(c).to_u64()) * 1099511628211 }
+    h ^ (h >> 32)
+}
+
+pub fn Table.find(t: Table, name: [u8]) -> Option<u64> {
+    let at = name_hash(name) & 1023
+    while t.slots[at] != 0 {
+        let i = t.slots[at].to_u64() - 1
+        if same_word(name, t.specs[i].name) { return .Some(i) }
+        at = (at + 1) & 1023
+    }
+    .None
+}
+
+priv fn arity_ok(arity: i64, n: u64) -> bool {
+    if arity >= 0 { n.to_i64() == arity } else { n.to_i64() >= -arity }
+}
+
+priv fn bad_arity(name: str) -> str { "ERR wrong number of arguments for '$name' command" }
+
+priv fn unknown_command(a: Args) -> str {
+    let words = ""
+    for i in 1..a.len() {
+        if words.len() >= 128 { break }
+        words.push("'${lossy(a.at(i))}' ")
+    }
+    "ERR unknown command '${lossy(a.at(0))}', with args beginning with: $words"
+}
+
+/// Runs the client's command, or queues it inside `MULTI`, writing its reply to `r`.
+priv fn dispatch(mut s: State, a: Args, mut r: Reply) needs { lua.Host } {
+    let cid = s.cid
+    let .Some(i) = s.commands.find(a.at(0)) else {
+        // A web page making a browser talk to this port: stop before its request body runs.
+        if a.is(0, "host:") || a.is(0, "post") {
+            s.clients[cid].closing = true
+            r.buf.clear()
+            return
+        }
+        s.clients[cid].bad_multi = true
+        r.err(unknown_command(a))
+        return
+    }
+    let flags = s.commands.specs[i].flags
+    if !arity_ok(s.commands.specs[i].arity, a.len()) {
+        s.clients[cid].bad_multi = true
+        r.err(bad_arity(s.commands.specs[i].name))
+        return
+    }
+    if !s.clients[cid].authed && flags & F_NO_AUTH == 0 {
+        s.clients[cid].bad_multi = true
+        r.err("NOAUTH Authentication required.")
+        return
+    }
+    if !s.clients[cid].resp3 && subscribed(s.clients[cid]) > 0 && !allowed_subscribed(s.commands.specs[i].name) {
+        let name = s.commands.specs[i].name
+        r.err("ERR Can't execute '$name': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context")
+        return
+    }
+    if s.refuse.len() > 0 && flags & F_WRITE != 0 {
+        s.clients[cid].bad_multi = true
+        r.err(s.refuse)
+        return
+    }
+    if s.clients[cid].in_multi && !runs_in_multi(s.commands.specs[i].name) {
+        if flags & F_NO_MULTI != 0 {
+            s.clients[cid].bad_multi = true
+            r.err("ERR Command not allowed inside a transaction")
+            return
+        }
+        s.clients[cid].queued.push(Owned.of(a))
+        r.status("QUEUED")
+        return
+    }
+    note_command(mut s, i)
+    call(mut s, i, a, mut r)
+    if s.monitors > 0 && flags & F_ADMIN == 0 { feed_monitors(mut s, a) }
+}
+
+/// What `CLIENT LIST` shows as the last command.
+@inline
+priv fn note_command(mut s: State, i: u64) {
+    s.clients[s.cid].last_at = s.now
+    s.clients[s.cid].last_cmd = i
+}
+
+priv fn allowed_subscribed(name: str) -> bool {
+    match name {
+        "ping" | "subscribe" | "unsubscribe" | "psubscribe" | "punsubscribe" | "ssubscribe" | "sunsubscribe" | "quit" | "reset" => true,
+        _ => false,
+    }
+}
+
+priv fn runs_in_multi(name: str) -> bool {
+    match name {
+        "exec" | "discard" | "multi" | "watch" | "quit" | "reset" => true,
+        _ => false,
+    }
+}
+
+/// Runs command `i` now and logs it if it changed anything.
+priv fn call(mut s: State, i: u64, a: Args, mut r: Reply) needs { lua.Host } {
+    s.stat_commands += 1
+    s.cur = s.clients[s.cid].db
+    let before = s.dirty
+    let mark = r.buf.len()
+    let failed = outcome(run(mut s, i, a, mut r))
+    if failed is .Some(f) {
+        r.buf.truncate(mark)
+        if f.1.len() > 0 {
+            s.stat_errors += 1
+            r.err(f.1)
+        } else if s.in_exec || s.in_script {
+            empty_handed(mut r, a)
+        } else if f.2 is .Some(o) {
+            park(mut s, o.args(), f.0)
+        } else {
+            park(mut s, a, f.0)
+        }
+    }
+    if s.aof_on {
+        if s.alt.len() > 0 {
+            let alt = std.mem.take(mut s.alt)
+            for o in alt { log_args(mut s, o.args()) }
+        } else if s.dirty != before && s.commands.specs[i].flags & F_WRITE != 0 {
+            log_args(mut s, a)
+        }
+    }
+}
+
+/// A failure as its wait, its message (empty only for a wait) and the command to wait with.
+priv fn outcome(res: Result<(), Fail>) -> Option<(i64, str, Option<Owned>)> {
+    match res {
+        .Ok(_) => .None,
+        .Err(.Block(wait)) => .Some((wait, "", .None)),
+        .Err(.BlockAs(wait, cmd)) => .Some((wait, "", .Some(cmd.clone()))),
+        .Err(e) => .Some((0, e.text(), .None)),
+    }
+}
+
+/// What a blocking command answers when its time runs out.
+priv fn empty_handed(mut r: Reply, a: Args) {
+    if a.is(0, "blmove") || a.is(0, "brpoplpush") { r.null() } else { r.null_array() }
+}
+
+/// Puts the running client to sleep on `a`, to run again when a key it names gets data.
+priv fn park(mut s: State, a: Args, wait: i64) {
+    let cid = s.cid
+    // A retry that still finds nothing keeps its place and its deadline.
+    if s.clients[cid].blocked is .Some(_) { return }
+    s.block_seq += 1
+    s.blocked += 1
+    let until: i64 = if wait == 0 { 0 } else { s.now + wait }
+    s.clients[cid].blocked = .Some(Blocked { cmd: Owned.of(a), until, db: s.clients[cid].db, seq: s.block_seq })
+}
+
+priv fn unblock(mut s: State, cid: u64) {
+    if s.clients[cid].blocked is .Some(_) {
+        s.clients[cid].blocked = .None
+        s.blocked -= 1
+    }
+}
+
+/// Runs a blocked client's command again. Whether it was served.
+priv fn retry(mut s: State, cid: u64) -> bool needs { lua.Host } {
+    let .Some(b) = std.mem.replace(mut s.clients[cid].blocked, .None) else { return false }
+    let Blocked { cmd, until, db, seq } = move b
+    s.cid = cid
+    let r = Reply { buf: std.mem.take(mut s.clients[cid].outbox), resp3: s.clients[cid].resp3 }
+    let before = r.buf.len()
+    s.clients[cid].blocked = .Some(Blocked { cmd: Owned {}, until, db, seq })
+    if s.commands.find(cmd.args().at(0)) is .Some(i) { call(mut s, i, cmd.args(), mut r) }
+    let served = r.buf.len() != before
+    s.clients[cid].outbox = move r.buf
+    if served {
+        s.clients[cid].blocked = .None
+        s.blocked -= 1
+        s.flush.push(cid)
+    } else {
+        s.clients[cid].blocked = .Some(Blocked { cmd: move cmd, until, db, seq })
+    }
+    served
+}
+
+/// Serves clients blocked on keys that got data, oldest first, until nothing more can move.
+priv fn serve_blocked(mut s: State) needs { lua.Host } {
+    while s.ready.len() > 0 && s.blocked > 0 {
+        let ready = std.mem.take(mut s.ready)
+        for hit in ready {
+            let waiting: Vec<(u64, u64)> = []
+            for c in 0..s.clients.len() {
+                if s.clients[c].blocked is .Some(b) {
+                    if b.db == hit.0 && names(b.cmd, hit.1) { waiting.push((b.seq, c)) }
+                }
+            }
+            waiting.sort_by_key { w => w.0 }
+            for w in waiting { let _ = retry(mut s, w.1) }
+        }
+    }
+    s.ready.clear()
+}
+
+priv fn names(cmd: Owned, k: Vec<u8>) -> bool {
+    let a = cmd.args()
+    for i in 1..a.len() {
+        if a.at(i).eq(k) { return true }
+    }
+    false
+}
+
+/// Answers every blocked client whose time is up.
+priv fn expire_blocked(mut s: State) {
+    if s.blocked == 0 { return }
+    for c in 0..s.clients.len() {
+        let late = if s.clients[c].blocked is .Some(b) { b.until > 0 && b.until <= s.now } else { false }
+        if late { release(mut s, c, "") }
+    }
+}
+
+/// Ends client `c`'s wait with `error`, or as a timeout when that is empty.
+priv fn release(mut s: State, c: u64, error: str) {
+    let .Some(b) = std.mem.replace(mut s.clients[c].blocked, .None) else { return }
+    s.blocked -= 1
+    let r = Reply { buf: std.mem.take(mut s.clients[c].outbox), resp3: s.clients[c].resp3 }
+    if error.len() > 0 { r.err(error) } else { r.null_array() }
+    s.clients[c].outbox = move r.buf
+    s.flush.push(c)
+}
+
+/// The soonest blocked deadline.
+priv fn next_deadline(s: State) -> Option<i64> {
+    let best: Option<i64> = .None
+    if s.blocked == 0 { return best }
+    for c in s.clients {
+        if c.blocked is .Some(b) {
+            if b.until > 0 && (best is .None || b.until < (best ?? 0)) { best = .Some(b.until) }
+        }
+    }
+    best
+}
+
+priv fn feed_monitors(mut s: State, a: Args) {
+    let line = std.bytes.Bytes.new()
+    line.push_byte('+')
+    let frac = s.now_us % 1000000
+    line.push_i64(s.now_us / 1000000)
+    let digits = "${frac + 1000000}"
+    line.push_str(".${digits[1..]} [${s.clients[s.cid].db} ${if s.in_script { "lua" } else { s.clients[s.cid].addr }}]")
+    for i in 0..a.len() {
+        line.push_byte(' ')
+        if secret(a, i) { line.push_str("\"(redacted)\"") } else { push_quoted(mut line, a.at(i)) }
+    }
+    line.push_str("\r\n")
+    for c in 0..s.clients.len() {
+        if s.clients[c].monitor {
+            s.clients[c].outbox.push_bytes(line.view_of())
+            s.flush.push(c)
+        }
+    }
+}
+
+priv fn push_quoted(mut out: std.bytes.Bytes, w: [u8]) {
+    out.push_byte('"')
+    for c in w {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            7 => out.push_str("\\a"),
+            8 => out.push_str("\\b"),
+            _ => if c >= 32 && c < 127 {
+                out.push_byte(c)
+            } else {
+                out.push_str("\\x")
+                out.push_hex(c.to_u64(), 2, .Lower)
+            },
+        }
+    }
+    out.push_byte('"')
+}
+
+/// What reading the inbox came to.
+pub enum Parsed {
+    /// `spans` holds a whole command.
+    Ready
+    /// A whole command typed with quotes, decoded.
+    Typed(Owned)
+    /// An empty line: read on.
+    Blank
+    More
+    Bad(str)
+}
+
+/// Reads one command of `c` from `buf`, picking up where the last call ran out of bytes.
+priv fn parse(mut c: Client, buf: [u8]) -> Parsed {
+    let n = buf.len()
+    if c.want == 0 {
+        c.start = c.pos
+        c.spans.clear()
+        if c.pos >= n { return .More }
+        if buf[c.pos] != '*' { return parse_inline(mut c, buf) }
+        let eol = std.bytes.find_byte(buf, c.pos, n, '\n')
+        if eol == n { return if n - c.pos > 65536 { .Bad("Protocol error: too big mbulk count string") } else { .More } }
+        let count = header(buf, c.pos + 1, eol)
+        let .Some(words) = count else { return .Bad("Protocol error: invalid multibulk length") }
+        if words > 1048576 { return .Bad("Protocol error: invalid multibulk length") }
+        c.pos = eol + 1
+        if words > 10 && !c.authed { return .Bad("Protocol error: unauthenticated multibulk length") }
+        if words <= 0 { return .Blank }
+        c.want = words.to_u64()
+    }
+    while c.want > 0 {
+        if c.pos >= n { return .More }
+        if buf[c.pos] != '$' {
+            let got = lossy(buf[c.pos..c.pos + 1])
+            return .Bad("Protocol error: expected '$$', got '$got'")
+        }
+        let eol = std.bytes.find_byte(buf, c.pos, n, '\n')
+        if eol == n { return if n - c.pos > 65536 { .Bad("Protocol error: too big bulk count string") } else { .More } }
+        let .Some(len) = header(buf, c.pos + 1, eol) else { return .Bad("Protocol error: invalid bulk length") }
+        if len < 0 || len > 536870912 { return .Bad("Protocol error: invalid bulk length") }
+        if len > 16384 && !c.authed { return .Bad("Protocol error: unauthenticated bulk length") }
+        let from = eol + 1
+        let to = from + len.to_u64()
+        if to + 2 > n { return .More }
+        c.spans.push(std.bytes.Span { off: from.to_u32(), len: len.to_u32() })
+        c.pos = to + 2
+        c.want -= 1
+    }
+    .Ready
+}
+
+/// The number between `from` and the `\r\n` ending at `eol`.
+@inline
+priv fn header(buf: [u8], from: u64, eol: u64) -> Option<i64> {
+    // One digit covers most words.
+    if eol == from + 2 && buf[from] >= '0' && buf[from] <= '9' { return .Some((buf[from] - '0').to_i64()) }
+    if eol <= from { return .None }
+    parse_int(buf[from..eol - 1])
+}
+
+/// A command typed as a plain line.
+priv fn parse_inline(mut c: Client, buf: [u8]) -> Parsed {
+    let eol = std.bytes.find_byte(buf, c.pos, buf.len(), '\n')
+    if eol == buf.len() { return if eol - c.pos > 65536 { .Bad("Protocol error: too big inline request") } else { .More } }
+    let i = c.pos
+    c.pos = eol + 1
+    let end = if eol > i && buf[eol - 1] == '\r' { eol - 1 } else { eol }
+    if std.bytes.find_byte(buf, i, end, '"') < end || std.bytes.find_byte(buf, i, end, '\'') < end {
+        return match unquote(buf[i..end]) {
+            .Some(o) => .Typed(o.clone()),
+            .None => .Bad("Protocol error: unbalanced quotes in request"),
+        }
+    }
+    while i < end {
+        while i < end && std.bytes.is_space(buf[i]) { i += 1 }
+        if i == end { break }
+        let from = i
+        while i < end && !std.bytes.is_space(buf[i]) { i += 1 }
+        c.spans.push(std.bytes.Span { off: from.to_u32(), len: (i - from).to_u32() })
+    }
+    if c.spans.len() == 0 { .Blank } else { .Ready }
+}
+
+priv fn hex_byte(a: u8, b: u8) -> Option<u8> {
+    let .Some(x) = hex_digit(a) else { return .None }
+    let .Some(y) = hex_digit(b) else { return .None }
+    .Some(x * 16 + y)
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    match c {
+        x if x >= '0' && x <= '9' => .Some(x - '0'),
+        x if x >= 'a' && x <= 'f' => .Some(x - 'a' + 10),
+        x if x >= 'A' && x <= 'F' => .Some(x - 'A' + 10),
+        _ => .None,
+    }
+}
+
+/// The words of a line with quotes: `"` takes the usual escapes, `'` only `\'`. `.None` if a quote
+/// isn't closed, or is closed in the middle of a word.
+priv fn unquote(line: [u8]) -> Option<Owned> {
+    let o = Owned {}
+    let n = line.len()
+    let i: u64 = 0
+    while true {
+        while i < n && std.bytes.is_space(line[i]) { i += 1 }
+        if i == n { return .Some(move o) }
+        let word: Vec<u8> = []
+        let quote: u8 = 0
+        while i < n && (quote != 0 || !std.bytes.is_space(line[i])) {
+            let c = line[i]
+            i += 1
+            if quote == 0 {
+                if c == '"' || c == '\'' { quote = c } else { word.push(c) }
+            } else if c == quote {
+                if i < n && !std.bytes.is_space(line[i]) { return .None }
+                quote = 0
+            } else if c == '\\' && i < n && (quote == '"' || line[i] == '\'') {
+                let hex: Option<u8> = if quote == '"' && line[i] == 'x' && i + 2 < n { hex_byte(line[i + 1], line[i + 2]) } else { .None }
+                if hex is .Some(x) {
+                    word.push(x)
+                    i += 3
+                } else {
+                    word.push(match line[i] { 'n' => '\n', 'r' => '\r', 't' => '\t', 'b' => 8, 'a' => 7, _ => line[i] })
+                    i += 1
+                }
+            } else {
+                word.push(c)
+            }
+        }
+        if quote != 0 { return .None }
+        o.push(word)
+    }
+    .None
+}
+
+test "typed words" {
+    assert unquote(b"a \"b \\x41\\n\" 'c\\'d' ''") is .Some(_)
+    let o = unquote(b"a \"b \\x41\\n\" 'c\\'d' ''") ?? Owned {}
+    let a = o.args()
+    assert a.len() == 4 && a.at(1).eq(b"b A\n") && a.at(2).eq(b"c'd") && a.at(3).len() == 0
+    assert unquote(b"a \"b") is .None
+    assert unquote(b"\"a\"b") is .None
+}
+
+/// Runs every whole command in client `cid`'s inbox.
+priv fn process(mut s: State, cid: u64) needs { lua.Host, std.sys.Clock } {
+    s.cid = cid
+    let began = std.sys.Clock.now()
+    let inbox = std.mem.take(mut s.clients[cid].inbox)
+    let r = Reply { buf: std.mem.take(mut s.clients[cid].outbox), resp3: s.clients[cid].resp3 }
+    while s.clients[cid].blocked is .None && !s.clients[cid].closing {
+        match parse(mut s.clients[cid], inbox.view_of()) {
+            .Ready => {
+                let spans = std.mem.take(mut s.clients[cid].spans)
+                let mark = r.buf.len()
+                let muted = s.clients[cid].mute
+                dispatch(mut s, Args { buf: inbox.view_of(), spans: spans.view_of() }, mut r)
+                if s.slow_us >= 0 {
+                    let ended = std.sys.Clock.now()
+                    let micros = (ended - began) / 1000
+                    began = ended
+                    if micros.to_i64() >= s.slow_us { note_slow(mut s, Args { buf: inbox.view_of(), spans: spans.view_of() }, micros) }
+                }
+                spans.clear()
+                s.clients[cid].spans = move spans
+                r.resp3 = s.clients[cid].resp3
+                // Messages this client sent itself.
+                if s.clients[cid].outbox.len() > 0 {
+                    let own = std.mem.take(mut s.clients[cid].outbox)
+                    r.buf.push_bytes(own.view_of())
+                }
+                if muted != 0 || s.clients[cid].mute != 0 { mute(mut s.clients[cid], muted, mark, mut r) }
+                if s.ready.len() > 0 { serve_blocked_from(mut s, cid, mut r) }
+                if !(s.ask is .Nothing) { break }
+            },
+            .Typed(o) => dispatch(mut s, o.args(), mut r),
+            .Blank => {},
+            .More => break,
+            .Bad(why) => {
+                r.err("ERR $why")
+                s.clients[cid].closing = true
+            },
+        }
+    }
+    settle(mut s.clients[cid], mut inbox)
+    s.clients[cid].inbox = move inbox
+    s.clients[cid].outbox = move r.buf
+}
+
+/// Drops the finished commands from `buf`, keeping the start of an unfinished one.
+priv fn settle(mut c: Client, mut buf: std.bytes.Bytes) {
+    if c.start == 0 { return }
+    buf.consume(c.start)
+    c.pos -= c.start
+    let by = c.start.to_u32()
+    for sp in mut c.spans { sp.off -= by }
+    c.start = 0
+}
+
+/// [[serve_blocked]] in the middle of `cid`'s turn, while its reply buffer is out.
+priv fn serve_blocked_from(mut s: State, cid: u64, mut r: Reply) needs { lua.Host } {
+    s.clients[cid].outbox = std.mem.take(mut r.buf)
+    serve_blocked(mut s)
+    r.buf = std.mem.take(mut s.clients[cid].outbox)
+    s.cid = cid
+}
+
+/// Drops the reply written since `mark` when `CLIENT REPLY` says so.
+priv fn mute(mut c: Client, was: u8, mark: u64, mut r: Reply) {
+    if was == 1 && c.mute == 1 || c.mute == 1 || was == 3 { r.buf.truncate(mark) }
+    if c.mute == 2 {
+        c.mute = 3
+    } else if was == 3 && c.mute == 3 {
+        c.mute = 0
+    }
+}

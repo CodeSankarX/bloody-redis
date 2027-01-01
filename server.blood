@@ -1,0 +1,724 @@
+namespace bredis
+
+/// Undoes everything client `i` holds in the shared state.
+priv fn forget_client(mut s: State, i: u64) {
+    unblock(mut s, i)
+    unwatch(mut s, i)
+    for kind in b"cps" {
+        for k in subscriptions(s.clients[i], kind) { leave_one(mut s, i, kind, k) }
+    }
+    if s.clients[i].monitor { s.monitors -= 1 }
+}
+
+priv fn cmd_ping(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.len() > 2 { return .Err(.Msg(bad_arity("ping"))) }
+    if !r.resp3 && subscribed(s.clients[s.cid]) > 0 {
+        r.array(2)
+        r.text("pong")
+        if a.len() == 2 { r.bulk(a.at(1)) } else { r.text("") }
+    } else if a.len() == 2 {
+        r.bulk(a.at(1))
+    } else {
+        r.status("PONG")
+    }
+    .Ok(())
+}
+
+priv fn cmd_echo(mut _s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    r.bulk(a.at(1))
+    .Ok(())
+}
+
+priv fn cmd_quit(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    s.clients[s.cid].closing = true
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_reset(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    let c = s.cid
+    let _ = end_multi(mut s)
+    forget_client(mut s, c)
+    let old = std.mem.replace(mut s.clients[c], Client {})
+    let fresh = Client { id: old.id, open: true, created: old.created, addr: old.addr, authed: !s.need_pass, last_at: s.now, pos: old.pos, start: old.start }
+    s.clients[c] = move fresh
+    r.resp3 = false
+    r.status("RESET")
+    .Ok(())
+}
+
+priv fn check_password(mut s: State, user: [u8], pass: [u8]) -> Result<(), Fail> {
+    if !user.eq(b"default") || (s.need_pass && !std.crypto.ct_eq(pass, setting(s, "requirepass"))) {
+        return .Err(.Msg("WRONGPASS invalid username-password pair or user is disabled."))
+    }
+    s.clients[s.cid].authed = true
+    .Ok(())
+}
+
+priv fn cmd_auth(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.len() > 3 { return .Err(.Syntax) }
+    if a.len() == 2 && !s.need_pass {
+        return .Err(.Msg("ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?"))
+    }
+    if a.len() == 2 { check_password(mut s, b"default", a.at(1))? } else { check_password(mut s, a.at(1), a.at(2))? }
+    r.ok()
+    .Ok(())
+}
+
+priv fn name_ok(w: [u8]) -> bool {
+    for c in w {
+        if c < '!' || c > '~' { return false }
+    }
+    true
+}
+
+const BAD_NAME: str = "ERR Client names cannot contain spaces, newlines or special characters."
+
+priv fn cmd_hello(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let proto: i64 = if s.clients[s.cid].resp3 { 3 } else { 2 }
+    if a.len() > 1 {
+        let .Some(n) = parse_int(a.at(1)) else { return .Err(.Msg("ERR Protocol version is not an integer or out of range")) }
+        if n != 2 && n != 3 { return .Err(.Msg("NOPROTO unsupported protocol version")) }
+        proto = n
+    }
+    let name: Option<Vec<u8>> = .None
+    let i: u64 = 2
+    while i < a.len() {
+        if a.is(i, "auth") && i + 2 < a.len() {
+            check_password(mut s, a.at(i + 1), a.at(i + 2))?
+            i += 3
+        } else if a.is(i, "setname") && i + 1 < a.len() {
+            if !name_ok(a.at(i + 1)) { return .Err(.Msg(BAD_NAME)) }
+            name = .Some(a.at(i + 1).to_vec())
+            i += 2
+        } else {
+            return .Err(.Msg("ERR Syntax error in HELLO option '${lossy(a.at(i))}'"))
+        }
+    }
+    if !s.clients[s.cid].authed {
+        return .Err(.Msg("NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time"))
+    }
+    if name is .Some(n) { s.clients[s.cid].name = n.clone() }
+    s.clients[s.cid].resp3 = proto == 3
+    r.resp3 = proto == 3
+    r.map(7)
+    r.text("server")
+    r.text("redis")
+    r.text("version")
+    r.text(VERSION)
+    r.text("proto")
+    r.int(proto)
+    r.text("id")
+    r.count(s.clients[s.cid].id)
+    r.text("mode")
+    r.text("standalone")
+    r.text("role")
+    r.text("master")
+    r.text("modules")
+    r.array(0)
+    .Ok(())
+}
+
+priv fn client_line(s: State, i: u64) -> str {
+    let c = s.clients[i]
+    let flags = ""
+    if c.monitor { flags.push("O") }
+    if subscribed(c) > 0 { flags.push("P") }
+    if c.in_multi { flags.push("x") }
+    if c.blocked is .Some(_) { flags.push("b") }
+    if c.cas_lost { flags.push("d") }
+    if c.closing { flags.push("c") }
+    if c.no_evict { flags.push("e") }
+    if flags.len() == 0 { flags = "N" }
+    let multi: i64 = if c.in_multi { c.queued.len().to_i64() } else { -1 }
+    let age = (s.now - c.created) / 1000
+    let idle = (s.now - c.last_at) / 1000
+    let resp: u64 = if c.resp3 { 3 } else { 2 }
+    "id=${c.id} addr=${c.addr} laddr=127.0.0.1:${s.port} fd=${i + 8} name=${lossy(c.name)} age=$age idle=$idle flags=$flags db=${c.db} sub=${c.channels.len()} psub=${c.patterns.len()} ssub=${c.shards.len()} multi=$multi qbuf=${c.inbox.len()} qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=${c.outbox.len()} tot-mem=0 events=r cmd=${s.commands.specs[c.last_cmd].name} user=default redir=-1 resp=$resp"
+}
+
+/// The client type `CLIENT LIST` and `CLIENT KILL` filter on.
+priv fn is_type(c: Client, w: [u8]) -> Result<bool, Fail> {
+    if same_word(w, "normal") { return .Ok(subscribed(c) == 0) }
+    if same_word(w, "pubsub") { return .Ok(subscribed(c) > 0) }
+    if same_word(w, "master") || same_word(w, "replica") || same_word(w, "slave") { return .Ok(false) }
+    .Err(.Msg("ERR Unknown client type '${lossy(w)}'"))
+}
+
+priv fn client_by_id(s: State, id: i64) -> Option<u64> {
+    for i in 0..s.clients.len() {
+        if s.clients[i].open && s.clients[i].id.to_i64() == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn client_list(s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let out = ""
+    if a.len() > 3 && a.is(2, "id") {
+        for j in 3..a.len() {
+            let .Some(id) = parse_int(a.at(j)) else { return .Err(.Msg("ERR Invalid client ID")) }
+            if client_by_id(s, id) is .Some(i) { out.push("${client_line(s, i)}\n") }
+        }
+    } else if a.len() == 2 || (a.len() == 4 && a.is(2, "type")) {
+        if a.len() == 4 { let _ = is_type(Client {}, a.at(3))? }
+        for i in 0..s.clients.len() {
+            if s.clients[i].open && (a.len() == 2 || is_type(s.clients[i], a.at(3))?) { out.push("${client_line(s, i)}\n") }
+        }
+    } else {
+        return .Err(.Syntax)
+    }
+    r.text(out)
+    .Ok(())
+}
+
+priv fn client_kill(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let old = a.len() == 3
+    let skipme = !old
+    let addr: Option<str> = if old { .Some(lossy(a.at(2))) } else { .None }
+    let id: i64 = -1
+    let kind: Option<Vec<u8>> = .None
+    let nobody = false
+    if !old {
+        if a.len() % 2 != 0 { return .Err(.Syntax) }
+        for j in 1..a.len() / 2 {
+            let w = a.at(j * 2 + 1)
+            if a.is(j * 2, "id") {
+                id = parse_int(w) ?? 0
+                if id < 1 { return .Err(.Msg("ERR client-id should be greater than 0")) }
+            } else if a.is(j * 2, "addr") {
+                addr = .Some(lossy(w))
+            } else if a.is(j * 2, "laddr") {
+                nobody = nobody || lossy(w) != "127.0.0.1:${s.port}"
+            } else if a.is(j * 2, "type") {
+                let _ = is_type(Client {}, w)?
+                kind = .Some(w.to_vec())
+            } else if a.is(j * 2, "user") {
+                if !w.eq(b"default") { return .Err(.Msg("ERR No such user '${lossy(w)}'")) }
+            } else if a.is(j * 2, "skipme") {
+                if !same_word(w, "yes") && !same_word(w, "no") { return .Err(.Syntax) }
+                skipme = same_word(w, "yes")
+            } else {
+                return .Err(.Syntax)
+            }
+        }
+    }
+    let killed: u64 = 0
+    for i in 0..s.clients.len() {
+        if !s.clients[i].open || nobody || (skipme && i == s.cid) { continue }
+        if id >= 0 && s.clients[i].id.to_i64() != id { continue }
+        if addr is .Some(x) && s.clients[i].addr != x { continue }
+        if kind is .Some(k) && !is_type(s.clients[i], k)? { continue }
+        s.clients[i].closing = true
+        s.flush.push(i)
+        killed += 1
+    }
+    if old && killed == 0 { return .Err(.Msg("ERR No such client")) }
+    if old { r.ok() } else { r.count(killed) }
+    .Ok(())
+}
+
+priv fn cmd_client(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let c = s.cid
+    let n = a.len()
+    if a.is(1, "id") && n == 2 {
+        r.count(s.clients[c].id)
+    } else if a.is(1, "getname") && n == 2 {
+        if s.clients[c].name.len() > 0 { r.bulk(s.clients[c].name) } else { r.null() }
+    } else if a.is(1, "setname") && n == 3 {
+        if !name_ok(a.at(2)) { return .Err(.Msg(BAD_NAME)) }
+        s.clients[c].name = a.at(2).to_vec()
+        r.ok()
+    } else if a.is(1, "info") && n == 2 {
+        r.text("${client_line(s, c)}\n")
+    } else if a.is(1, "list") {
+        return client_list(s, a, mut r)
+    } else if a.is(1, "kill") && n > 2 {
+        return client_kill(mut s, a, mut r)
+    } else if a.is(1, "reply") && n == 3 {
+        if a.is(2, "on") {
+            s.clients[c].mute = 0
+            r.ok()
+        } else if a.is(2, "off") {
+            s.clients[c].mute = 1
+        } else if a.is(2, "skip") {
+            if s.clients[c].mute != 1 { s.clients[c].mute = 2 }
+        } else {
+            return .Err(.Syntax)
+        }
+    } else if a.is(1, "no-evict") && n == 3 {
+        if !a.is(2, "on") && !a.is(2, "off") { return .Err(.Syntax) }
+        s.clients[c].no_evict = a.is(2, "on")
+        r.ok()
+    } else if a.is(1, "unblock") && (n == 3 || n == 4) {
+        if n == 4 && !a.is(3, "timeout") && !a.is(3, "error") { return .Err(.Msg("ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR")) }
+        let id = a.int(2)?
+        let hit = false
+        if client_by_id(s, id) is .Some(i) {
+            hit = s.clients[i].blocked is .Some(_)
+            if hit { release(mut s, i, if n == 4 && a.is(3, "error") { "UNBLOCKED client unblocked via CLIENT UNBLOCK" } else { "" }) }
+        }
+        r.flag(hit)
+    } else if a.is(1, "getredir") && n == 2 {
+        r.int(-1)
+    } else if a.is(1, "trackinginfo") && n == 2 {
+        r.map(3)
+        r.text("flags")
+        r.set(1)
+        r.text("off")
+        r.text("redirect")
+        r.int(-1)
+        r.text("prefixes")
+        r.array(0)
+    } else if a.is(1, "tracking") || a.is(1, "caching") || a.is(1, "pause") || a.is(1, "unpause") {
+        return .Err(.Msg("ERR CLIENT ${std.text.ascii_upper_str(lossy(a.at(1)))} is not supported by this server"))
+    } else {
+        return sub_error(a, "CLIENT", ["id", "getname", "setname", "info", "list", "kill", "reply", "no-evict", "unblock", "getredir", "trackinginfo"])
+    }
+    .Ok(())
+}
+
+/// A byte count as `INFO` shows it to people.
+priv fn human_bytes(n: u64) -> str {
+    if n < 1024 { return "${n}B" }
+    let x = n.to_f64()
+    if n < 1 << 20 { return "${std.text.fmt_f64_fixed(x / 1024.0, 2)}K" }
+    if n < 1 << 30 { return "${std.text.fmt_f64_fixed(x / 1048576.0, 2)}M" }
+    "${std.text.fmt_f64_fixed(x / 1073741824.0, 2)}G"
+}
+
+const SECTIONS: [str; 9] = ["server", "clients", "memory", "persistence", "stats", "replication", "modules", "cluster", "keyspace"]
+
+priv fn info_section(s: State, name: str) -> str {
+    let up = (s.now - s.started) / 1000
+    let aof: u64 = if s.aof_on { 1 } else { 0 }
+    match name {
+        "server" => "# Server\r\nredis_version:$VERSION\r\nredis_git_sha1:00000000\r\nredis_git_dirty:0\r\nredis_build_id:0\r\nredis_mode:standalone\r\nos:${std.os.target()}\r\narch_bits:64\r\nmonotonic_clock:POSIX clock_gettime\r\nmultiplexing_api:kqueue\r\nprocess_id:${s.pid}\r\nprocess_supervised:no\r\nrun_id:${s.run_id}\r\ntcp_port:${s.port}\r\nserver_time_usec:${s.now_us}\r\nuptime_in_seconds:$up\r\nuptime_in_days:${up / 86400}\r\nhz:10\r\nconfigured_hz:10\r\nexecutable:bredis\r\nconfig_file:\r\nio_threads_active:0\r\n",
+        "clients" => {
+            let n: u64 = 0
+            for c in s.clients {
+                if c.open { n += 1 }
+            }
+            "# Clients\r\nconnected_clients:$n\r\ncluster_connections:0\r\nmaxclients:${setting(s, "maxclients")}\r\nblocked_clients:${s.blocked}\r\ntracking_clients:0\r\nclients_in_timeout_table:0\r\n"
+        },
+        "memory" => {
+            // The allocator keeps no total, so both figures are the resident size.
+            let rss = s.rss
+            let peak = s.peak
+            "# Memory\r\nused_memory:$rss\r\nused_memory_human:${human_bytes(rss)}\r\nused_memory_rss:$rss\r\nused_memory_rss_human:${human_bytes(rss)}\r\nused_memory_peak:$peak\r\nused_memory_peak_human:${human_bytes(peak)}\r\nnumber_of_cached_scripts:${s.scripts.len()}\r\nmaxmemory:0\r\nmaxmemory_human:0B\r\nmaxmemory_policy:noeviction\r\nmem_fragmentation_ratio:1.00\r\n"
+        },
+        "persistence" => "# Persistence\r\nloading:0\r\nasync_loading:0\r\nrdb_changes_since_last_save:${s.dirty - s.dirty_at_save}\r\nrdb_bgsave_in_progress:0\r\nrdb_last_save_time:${s.last_save}\r\nrdb_last_bgsave_status:${if s.save_ok { "ok" } else { "err" }}\r\nrdb_saves:${s.saves}\r\naof_enabled:$aof\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:ok\r\naof_last_write_status:${if s.aof_ok { "ok" } else { "err" }}\r\n",
+        "stats" => "# Stats\r\ntotal_connections_received:${s.stat_connections}\r\ntotal_commands_processed:${s.stat_commands}\r\ninstantaneous_ops_per_sec:${s.ops}\r\nrejected_connections:${s.stat_rejected}\r\nsync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\nexpired_keys:${s.stat_expired}\r\nevicted_keys:0\r\nkeyspace_hits:${s.stat_hits}\r\nkeyspace_misses:${s.stat_misses}\r\npubsub_channels:${s.channels.len()}\r\npubsub_patterns:${s.patterns}\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\ntotal_error_replies:${s.stat_errors}\r\n",
+        "replication" => "# Replication\r\nrole:master\r\nconnected_slaves:0\r\nmaster_failover_state:no-failover\r\nmaster_replid:${s.run_id}\r\nmaster_replid2:0000000000000000000000000000000000000000\r\nmaster_repl_offset:0\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:0\r\nrepl_backlog_size:1048576\r\nrepl_backlog_first_byte_offset:0\r\nrepl_backlog_histlen:0\r\n",
+        "modules" => "# Modules\r\n",
+        "cluster" => "# Cluster\r\ncluster_enabled:0\r\n",
+        "keyspace" => {
+            let out = "# Keyspace\r\n"
+            for i in 0..s.dbs.len() {
+                let n = s.dbs[i].map.len()
+                if n > 0 {
+                    let total: i64 = 0
+                    let m = s.dbs[i].expires.len()
+                    for t in s.dbs[i].expires.values_view() { total += std.num.max(t - s.now, 0) }
+                    let avg = if m == 0 { 0 } else { total / m.to_i64() }
+                    out.push("db$i:keys=$n,expires=$m,avg_ttl=$avg\r\n")
+                }
+            }
+            out
+        },
+        _ => "",
+    }
+}
+
+priv fn cmd_info(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let all = a.len() == 1
+    for i in 1..a.len() { all = all || a.is(i, "all") || a.is(i, "default") || a.is(i, "everything") }
+    let out = ""
+    for name in SECTIONS {
+        let want = all
+        for i in 1..a.len() { want = want || a.is(i, name) }
+        if want {
+            if out.len() > 0 { out.push("\r\n") }
+            out.push(info_section(s, name))
+        }
+    }
+    if r.resp3 {
+        r.buf.push_str("=${out.len() + 4}\r\ntxt:")
+        r.buf.push_str(out)
+        r.buf.push_str("\r\n")
+    } else {
+        r.text(out)
+    }
+    .Ok(())
+}
+
+priv fn words_of(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in list.split(" ") {
+        if w.len() > 0 { out.push(w.clone()) }
+    }
+    out
+}
+
+priv fn describe(s: State, i: u64, mut r: Reply) {
+    let c = s.commands.specs[i]
+    r.array(10)
+    r.text(c.name)
+    r.int(c.arity)
+    let flags = words_of(c.flag_words)
+    r.set(flags.len())
+    for f in flags { r.status(f) }
+    r.int(c.first)
+    r.int(c.last)
+    r.int(c.step)
+    let cats = words_of(c.cats)
+    r.set(cats.len())
+    for x in cats { r.status("@$x") }
+    // Tips, key specifications and subcommands are left out.
+    r.array(0)
+    r.array(0)
+    r.array(0)
+}
+
+/// The words of command `a` (from word `from`) that are keys.
+priv fn keys_of(s: State, a: Args, from: u64) -> Result<Vec<u64>, Fail> {
+    let .Some(i) = s.commands.find(a.at(from)) else { return .Err(.Msg("ERR Invalid command specified")) }
+    let c = s.commands.specs[i]
+    let n = a.len() - from
+    if !arity_ok(c.arity, n) { return .Err(.Msg("ERR Invalid number of arguments specified for command")) }
+    let out: Vec<u64> = []
+    // Commands that say how many keys they take, and where.
+    let count_at: u64 = match c.name {
+        "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "blmpop" | "bzmpop" | "zunionstore" | "zinterstore" | "zdiffstore" => 2,
+        "lmpop" | "zmpop" | "zunion" | "zinter" | "zdiff" | "sintercard" | "zintercard" => 1,
+        _ => 0,
+    }
+    if count_at > 0 {
+        if c.first > 0 { out.push(from + 1) }
+        let keys = std.num.max(a.int(from + count_at)?, 0).to_u64()
+        for k in 0..keys {
+            if from + count_at + 1 + k < a.len() { out.push(from + count_at + 1 + k) }
+        }
+    } else if c.name == "xread" || c.name == "xreadgroup" {
+        for j in from + 1..a.len() {
+            if a.is(j, "streams") {
+                for k in j + 1..j + 1 + (a.len() - j - 1) / 2 { out.push(k) }
+                break
+            }
+        }
+    } else if c.first > 0 {
+        let last: i64 = if c.last < 0 { n.to_i64() + c.last } else { c.last }
+        let k = c.first
+        while k <= last {
+            out.push(from + k.to_u64())
+            k += c.step
+        }
+    }
+    if out.len() == 0 { return .Err(.Msg("ERR The command has no key arguments")) }
+    .Ok(move out)
+}
+
+priv fn cmd_command(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let n = s.commands.specs.len()
+    if a.len() == 1 {
+        r.array(n)
+        for i in 0..n { describe(s, i, mut r) }
+    } else if a.is(1, "count") && a.len() == 2 {
+        r.count(n)
+    } else if a.is(1, "info") {
+        r.array(if a.len() == 2 { n } else { a.len() - 2 })
+        if a.len() == 2 {
+            for i in 0..n { describe(s, i, mut r) }
+        }
+        for j in 2..a.len() {
+            match s.commands.find(a.at(j)) {
+                .Some(i) => describe(s, i, mut r),
+                .None => r.null(),
+            }
+        }
+    } else if a.is(1, "docs") {
+        r.map(0)
+    } else if a.is(1, "list") && (a.len() == 2 || (a.len() == 5 && a.is(2, "filterby"))) {
+        let hits: Vec<str> = []
+        for c in s.commands.specs {
+            let want = if a.len() == 2 {
+                true
+            } else if a.is(3, "pattern") {
+                glob(a.at(4), c.name, true)
+            } else if a.is(3, "aclcat") {
+                words_of(c.cats).contains(lower_str(a.at(4)))
+            } else if a.is(3, "module") {
+                false
+            } else {
+                return .Err(.Syntax)
+            }
+            if want { hits.push(c.name.clone()) }
+        }
+        r.array(hits.len())
+        for h in hits { r.text(h) }
+    } else if a.is(1, "getkeys") && a.len() > 3 {
+        let at = keys_of(s, a, 2)?
+        r.array(at.len())
+        for k in at { r.bulk(a.at(k)) }
+    } else {
+        return sub_error(a, "COMMAND", ["count", "list", "info", "docs", "getkeys"])
+    }
+    .Ok(())
+}
+
+priv fn cmd_time(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    r.array(2)
+    r.text("${s.now_us / 1000000}")
+    r.text("${s.now_us % 1000000}")
+    .Ok(())
+}
+
+priv fn cmd_monitor(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !s.clients[s.cid].monitor {
+        s.clients[s.cid].monitor = true
+        s.monitors += 1
+    }
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_wait(mut _s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let _ = a.int(1)?
+    if a.int_or(2, -1) < 0 { return .Err(.Msg("ERR timeout is negative")) }
+    // There are never replicas to wait for.
+    r.int(0)
+    .Ok(())
+}
+
+priv fn cmd_role(mut _s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    r.array(3)
+    r.text("master")
+    r.int(0)
+    r.array(0)
+    .Ok(())
+}
+
+priv fn cmd_slowlog(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.is(1, "len") && a.len() == 2 {
+        r.count(s.slowlog.len())
+    } else if a.is(1, "reset") && a.len() == 2 {
+        s.slowlog.clear()
+        r.ok()
+    } else if a.is(1, "get") && a.len() <= 3 {
+        let n: i64 = 10
+        if a.len() == 3 {
+            n = a.int(2)?
+            if n < -1 { return .Err(.Msg("ERR count should be greater than or equal to -1")) }
+        }
+        let have = s.slowlog.len()
+        let take = if n == -1 { have } else { std.num.min(n.to_u64(), have) }
+        r.array(take)
+        for i in 0..take {
+            let e = s.slowlog[have - 1 - i]
+            r.array(6)
+            r.count(e.id)
+            r.int(e.at)
+            r.count(e.micros)
+            push_command(mut r, e.cmd.args())
+            r.text(e.addr)
+            r.bulk(e.name)
+        }
+    } else {
+        return sub_error(a, "SLOWLOG", ["get", "len", "reset"])
+    }
+    .Ok(())
+}
+
+/// Whether word `i` may be a password, to be kept out of the slow log and monitors.
+priv fn secret(a: Args, i: u64) -> bool {
+    i > 0 && (a.is(0, "auth") || (a.is(0, "hello") && i > 1) || (a.is(0, "config") && a.is(i - 1, "requirepass")))
+}
+
+/// Notes a command that took `micros` in the slow log. Long ones are cut as Redis cuts them.
+priv fn note_slow(mut s: State, a: Args, micros: u64) {
+    let o = Owned {}
+    for i in 0..std.num.min(a.len(), 32) {
+        if secret(a, i) {
+            o.push("(redacted)")
+        } else if i == 31 && a.len() > 32 {
+            o.push("... (${a.len() - 31} more arguments)")
+        } else if a.at(i).len() > 128 {
+            let w = a.at(i)[0..128].to_vec()
+            w.push_str("... (${a.at(i).len() - 128} more bytes)")
+            o.push(w)
+        } else {
+            o.push(a.at(i))
+        }
+    }
+    let c = s.clients[s.cid]
+    let e = SlowEntry { id: s.slow_id, at: s.now / 1000, micros, cmd: move o, addr: c.addr.clone(), name: c.name.clone() }
+    s.slow_id += 1
+    s.slowlog.push(move e)
+    while s.slowlog.len() > limit_of(s, "slowlog-max-len") {
+        try { let _ = s.slowlog.remove(0)? } catch { _ => return }
+    }
+}
+
+priv fn cmd_latency(mut _s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if (a.is(1, "latest") && a.len() == 2) || (a.is(1, "history") && a.len() == 3) {
+        r.array(0)
+    } else if a.is(1, "reset") {
+        r.int(0)
+    } else if a.is(1, "histogram") {
+        r.map(0)
+    } else if a.is(1, "doctor") && a.len() == 2 {
+        r.text("I'm sorry, Dave, I can't do that. Latency monitoring is disabled in this Redis instance. You may use \"CONFIG SET latency-monitor-threshold <milliseconds>.\" in order to enable it.\n")
+    } else {
+        return sub_error(a, "LATENCY", ["latest", "history", "reset", "histogram", "doctor"])
+    }
+    .Ok(())
+}
+
+/// Roughly how many bytes the value of `kind` in `slot` takes.
+priv fn weigh(s: State, kind: Kind, slot: u64, data: u64) -> u64 {
+    match kind {
+        .Str => data,
+        .List => {
+            let n: u64 = 0
+            for i in 0..s.lists[slot].len() { n += s.lists[slot].at(i).len() + 24 }
+            n
+        },
+        .Hash => {
+            let n: u64 = 0
+            for k in s.hashes[slot].keys_view() { n += k.len() + 32 }
+            for v in s.hashes[slot].values_view() { n += v.len() + 24 }
+            n
+        },
+        .Set => {
+            let n: u64 = 0
+            for k in s.sets[slot].keys_view() { n += k.len() + 32 }
+            n
+        },
+        .ZSet => {
+            let n: u64 = 0
+            for k in s.zsets[slot].map.keys_view() { n += k.len() + 56 }
+            n
+        },
+        .Stream => s.streams[slot].weight(),
+    }
+}
+
+priv fn cmd_memory(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.is(1, "usage") && (a.len() == 3 || (a.len() == 5 && a.is(3, "samples"))) {
+        if a.len() == 5 && a.int(4)? < 0 { return .Err(.Syntax) }
+        let .Some(i) = find(mut s, a.at(2)) else {
+            r.null()
+            return .Ok(())
+        }
+        let e = s.dbs[s.cur].map.values_view()[i]
+        r.count(weigh(s, e.kind, e.slot, e.data.len()) + a.at(2).len() + 72)
+    } else if a.is(1, "doctor") && a.len() == 2 {
+        r.text("Hi Sam, I can't find any memory issue in your instance. I can only account for what occurs on this base.\n")
+    } else if a.is(1, "purge") && a.len() == 2 {
+        r.ok()
+    } else if a.is(1, "malloc-stats") && a.len() == 2 {
+        r.text("Stats not supported for the current allocator")
+    } else {
+        return sub_error(a, "MEMORY", ["usage", "doctor", "purge", "malloc-stats"])
+    }
+    .Ok(())
+}
+
+const CATEGORIES: str = "keyspace read write set sortedset list hash string bitmap hyperloglog geo stream pubsub admin fast slow blocking dangerous connection transaction scripting"
+
+/// One user, `default`, who may do anything. Other users can't be made.
+priv fn cmd_acl(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.is(1, "whoami") && a.len() == 2 {
+        r.text("default")
+    } else if a.is(1, "users") && a.len() == 2 {
+        r.array(1)
+        r.text("default")
+    } else if a.is(1, "list") && a.len() == 2 {
+        r.array(1)
+        r.text("user default on ${if s.need_pass { "#${std.enc.hex_str(std.crypto.sha256(setting(s, "requirepass")))}" } else { "nopass" }} ~* &* +@all")
+    } else if a.is(1, "cat") && a.len() == 2 {
+        let all = words_of(CATEGORIES)
+        r.array(all.len())
+        for c in all { r.text(c) }
+    } else if a.is(1, "cat") && a.len() == 3 {
+        if !words_of(CATEGORIES).contains(lower_str(a.at(2))) { return .Err(.Msg("ERR Unknown category '${lossy(a.at(2))}'")) }
+        let hits: Vec<str> = []
+        for c in s.commands.specs {
+            if words_of(c.cats).contains(lower_str(a.at(2))) { hits.push(c.name.clone()) }
+        }
+        r.array(hits.len())
+        for h in hits { r.text(h) }
+    } else if a.is(1, "log") && a.len() <= 3 {
+        if a.len() == 3 && a.is(2, "reset") { r.ok() } else { r.array(0) }
+    } else if a.is(1, "setuser") || a.is(1, "deluser") || a.is(1, "getuser") || a.is(1, "dryrun") || a.is(1, "load") || a.is(1, "save") || a.is(1, "genpass") {
+        return .Err(.Msg("ERR ACL ${std.text.ascii_upper_str(lossy(a.at(1)))} is not supported by this server"))
+    } else {
+        return sub_error(a, "ACL", ["whoami", "users", "list", "cat", "log"])
+    }
+    .Ok(())
+}
+
+priv fn cmd_lolwut(mut _s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    r.text("Redis ver. $VERSION\n")
+    .Ok(())
+}
+
+priv fn cmd_cluster(mut _s: State, _a: Args, mut _r: Reply) -> Result<(), Fail> { .Err(.Msg("ERR This instance has cluster support disabled")) }
+
+priv fn cmd_debug(mut _s: State, _a: Args, mut _r: Reply) -> Result<(), Fail> {
+    .Err(.Msg("ERR DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server."))
+}
+
+priv fn cmd_module(mut _s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.is(1, "list") && a.len() == 2 {
+        r.array(0)
+        return .Ok(())
+    }
+    .Err(.Msg("ERR MODULE command not allowed. If the enable-module-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server."))
+}
+
+/// Only the form that stops replicating, which is already so.
+priv fn cmd_replicaof(mut _s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !a.is(1, "no") || !a.is(2, "one") { return .Err(.Msg("ERR replication is not supported by this server")) }
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_save(mut s: State, _a: Args, mut _r: Reply) -> Result<(), Fail> {
+    s.ask = .Save
+    .Ok(())
+}
+
+priv fn cmd_bgsave(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.len() > 2 || (a.len() == 2 && !a.is(1, "schedule")) { return .Err(.Syntax) }
+    s.save_soon = true
+    r.status("Background saving started")
+    .Ok(())
+}
+
+priv fn cmd_bgrewriteaof(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    s.rewrite_soon = true
+    r.status("Background append only file rewriting started")
+    .Ok(())
+}
+
+priv fn cmd_lastsave(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    r.int(s.last_save)
+    .Ok(())
+}
+
+priv fn cmd_shutdown(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let save = setting(s, "save").len() > 0
+    for i in 1..a.len() {
+        if a.is(i, "nosave") {
+            save = false
+        } else if a.is(i, "save") {
+            save = true
+        } else if a.is(i, "abort") && a.len() == 2 {
+            return .Err(.Msg("ERR No shutdown in progress."))
+        } else if !a.is(i, "now") && !a.is(i, "force") {
+            return .Err(.Syntax)
+        }
+    }
+    s.ask = .Shutdown { save }
+    .Ok(())
+}

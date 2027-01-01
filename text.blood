@@ -1,0 +1,220 @@
+namespace bredis
+
+/// Whether `w` is `lower` ignoring ASCII case.
+priv fn same_word(w: [u8], lower: str) -> bool {
+    if w.len() != lower.len() { return false }
+    for i in 0..w.len() {
+        if lower_byte(w[i]) != lower.byte(i) { return false }
+    }
+    true
+}
+
+@inline
+priv fn lower_byte(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Redis's strict integer: no spaces, no `+`, no leading zeros.
+@overflow(wrap)
+priv fn parse_int(w: [u8]) -> Option<i64> {
+    let n = w.len()
+    if n == 0 || n > 20 { return .None }
+    if n == 1 && w[0] == '0' { return .Some(0) }
+    let neg = w[0] == '-'
+    let i: u64 = if neg { 1 } else { 0 }
+    if i == n || w[i] < '1' || w[i] > '9' { return .None }
+    let acc: u64 = 0
+    while i < n {
+        let c = w[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if acc > (18446744073709551615 - d) / 10 { return .None }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if neg {
+        if acc > 9223372036854775808 { return .None }
+        return .Some((0 - acc).to_i64())
+    }
+    if acc > 9223372036854775807 { return .None }
+    .Some(acc.to_i64())
+}
+
+priv fn parse_float(w: [u8]) -> Option<f64> {
+    if w.len() == 0 { return .None }
+    let sign: u64 = if w[0] == '-' || w[0] == '+' { 1 } else { 0 }
+    let rest = w[sign..]
+    if same_word(rest, "inf") || same_word(rest, "infinity") {
+        return .Some(if w[0] == '-' { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
+    }
+    if rest.len() == 0 || !((rest[0] >= '0' && rest[0] <= '9') || rest[0] == '.') { return .None }
+    let x = try { std.num.parse_f64_bytes(w)? } catch { std.Malformed { .. } => return .None }
+    if x.is_nan() || x.is_infinite() { .None } else { .Some(x) }
+}
+
+/// `x` as C's `%.17g`, which is how Redis 7.0 writes scores.
+priv fn push_g17(mut out: std.bytes.Bytes, x: f64) {
+    if x.is_nan() {
+        out.push_str("nan")
+        return
+    }
+    if x.is_infinite() {
+        out.push_str(if x > 0.0 { "inf" } else { "-inf" })
+        return
+    }
+    if x == 0.0 {
+        out.push_str(if x.to_bits() != 0 { "-0" } else { "0" })
+        return
+    }
+    if x.trunc() == x && x.abs() < 1.0e15 {
+        out.push_i64(x.to_i64())
+        return
+    }
+    let sci = std.text.fmt_f64_sci(x.abs(), 16)
+    let e = std.bytes.find_byte(sci, 0, sci.len(), 'e')
+    let digits: Vec<u8> = []
+    for i in 0..e {
+        if sci.byte(i) != '.' { digits.push(sci.byte(i)) }
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    let exp: i64 = 0
+    for i in e + 2..sci.len() { exp = exp * 10 + (sci.byte(i) - '0').to_i64() }
+    if sci.byte(e + 1) == '-' { exp = -exp }
+    if x < 0.0 { out.push_byte('-') }
+    let n = digits.len()
+    if exp < -4 || exp >= 17 {
+        out.push_byte(digits[0])
+        if n > 1 {
+            out.push_byte('.')
+            out.push_bytes(digits.view_of()[1..])
+        }
+        out.push_str(if exp < 0 { "e-" } else { "e+" })
+        let m = exp.abs().to_u64()
+        if m < 10 { out.push_byte('0') }
+        out.push_u64(m)
+    } else if exp < 0 {
+        out.push_str("0.")
+        for _ in 1..exp.abs() { out.push_byte('0') }
+        out.push_bytes(digits)
+    } else {
+        let whole = exp.to_u64() + 1
+        for i in 0..std.num.max(whole, n) {
+            if i == whole { out.push_byte('.') }
+            out.push_byte(if i < n { digits[i] } else { '0' })
+        }
+    }
+}
+
+/// `x` the way `INCRBYFLOAT` stores it: 17 places, trailing zeros dropped.
+priv fn human_float(x: f64) -> Vec<u8> {
+    let s = ""
+    s.push_f64_trimmed(x, 17)
+    if s == "-0" { s = "0" }
+    bytes_of(s)
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn int_bytes(n: i64) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(20)
+    b.push_i64(n)
+    b
+}
+
+/// Any bytes as text for a message.
+priv fn lossy(w: [u8]) -> str { std.text.from_utf8_lossy(w) }
+
+priv fn lower_str(w: [u8]) -> str {
+    let b = w.to_vec()
+    for c in mut b { c = lower_byte(c) }
+    b.into_str_lossy()
+}
+
+/// Redis's glob: `*`, `?`, `[a-z]`, `[^a]` and `\` escapes.
+priv fn glob(p: [u8], s: [u8], nocase: bool) -> bool {
+    let pi: u64 = 0
+    let si: u64 = 0
+    // Where to resume after the last `*`: one byte later in `s`.
+    let star: Option<(u64, u64)> = .None
+    loop {
+        if pi < p.len() && p[pi] == '*' {
+            while pi < p.len() && p[pi] == '*' { pi += 1 }
+            if pi == p.len() { return true }
+            star = .Some((pi, si))
+            continue
+        }
+        if si == s.len() { return pi == p.len() }
+        let next: Option<u64> = if pi < p.len() { glob_one(p, pi, s[si], nocase) } else { .None }
+        if next is .Some(to) {
+            pi = to
+            si += 1
+            continue
+        }
+        let .Some(back) = star else { return false }
+        pi = back.0
+        si = back.1 + 1
+        star = .Some((back.0, si))
+    }
+}
+
+@inline
+priv fn fold(nocase: bool, x: u8) -> u8 { if nocase { lower_byte(x) } else { x } }
+
+/// Matches the one pattern item at `i` against `c`; the next item's index when it matches.
+priv fn glob_one(p: [u8], i: u64, c: u8, nocase: bool) -> Option<u64> {
+    let n = p.len()
+    if p[i] == '?' { return .Some(i + 1) }
+    if p[i] == '\\' && i + 1 < n {
+        return if fold(nocase, p[i + 1]) == fold(nocase, c) { .Some(i + 2) } else { .None }
+    }
+    if p[i] != '[' {
+        return if fold(nocase, p[i]) == fold(nocase, c) { .Some(i + 1) } else { .None }
+    }
+    let at = i + 1
+    let negate = at < n && p[at] == '^'
+    if negate { at += 1 }
+    let hit = false
+    while at < n && p[at] != ']' {
+        if p[at] == '\\' && at + 1 < n {
+            at += 1
+            if fold(nocase, p[at]) == fold(nocase, c) { hit = true }
+        } else if at + 2 < n && p[at + 1] == '-' {
+            let a = fold(nocase, p[at])
+            let b = fold(nocase, p[at + 2])
+            let x = fold(nocase, c)
+            if (x >= a && x <= b) || (x >= b && x <= a) { hit = true }
+            at += 2
+        } else if fold(nocase, p[at]) == fold(nocase, c) {
+            hit = true
+        }
+        at += 1
+    }
+    if hit != negate { .Some(if at < n { at + 1 } else { n }) } else { .None }
+}
+
+test "integers are strict" {
+    assert parse_int(b"-9223372036854775808") == .Some(-9223372036854775808)
+    assert parse_int(b"9223372036854775807") == .Some(9223372036854775807)
+    assert parse_int(b"9223372036854775808") == .None
+    assert parse_int(b"01") == .None
+    assert parse_int(b"+1") == .None
+    assert parse_int(b"-0") == .None
+    assert parse_int(b"0") == .Some(0)
+}
+
+test "floats print as percent 17g" {
+    let cases: Vec<(f64, str)> = [(1.1, "1.1000000000000001"), (3.0, "3"), (1.0e20, "1e+20"), (0.00001, "1.0000000000000001e-05"), (123456.789, "123456.789"), (-0.5, "-0.5"), (1.0e16, "10000000000000000")]
+    for c in cases {
+        let b = std.bytes.Bytes.new()
+        push_g17(mut b, c.0)
+        assert b.to_str()? == c.1
+    }
+}
+
+test "glob patterns" {
+    assert glob(b"h?llo*", b"hello world", false)
+    assert glob(b"h[^e]llo", b"hallo", false)
+    assert !glob(b"h[^e]llo", b"hello", false)
+    assert glob(b"*a*b", b"xxaxxab", false)
+    assert glob(b"KEY", b"key", true)
+    assert !glob(b"key", b"keys", false)
+    assert glob(b"", b"", false)
+}

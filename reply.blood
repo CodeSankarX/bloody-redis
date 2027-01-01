@@ -1,0 +1,77 @@
+namespace bredis
+
+/// Bytes going back to one client, in the protocol version it asked for.
+pub struct Reply {
+    buf: std.bytes.Bytes
+    resp3: bool = false
+}
+
+@inline
+priv fn push_head(mut r: Reply, mark: u8, n: u64) {
+    r.buf.push_byte(mark)
+    if n < 10 { r.buf.push_byte('0' + n.to_u8()) } else { r.buf.push_u64(n) }
+    r.buf.push_byte('\r')
+    r.buf.push_byte('\n')
+}
+
+pub fn Reply.ok(mut r: Reply) { r.buf.push_str("+OK\r\n") }
+
+pub fn Reply.status(mut r: Reply, s: str) {
+    r.buf.push_byte('+')
+    r.buf.push_str(s)
+    r.buf.push_str("\r\n")
+}
+
+pub fn Reply.err(mut r: Reply, s: str) {
+    r.buf.push_byte('-')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        r.buf.push_byte(if c == '\r' || c == '\n' { ' ' } else { c })
+    }
+    r.buf.push_str("\r\n")
+}
+
+pub fn Reply.int(mut r: Reply, n: i64) {
+    r.buf.push_byte(':')
+    if n >= 0 && n < 10 { r.buf.push_byte('0' + n.to_u8()) } else { r.buf.push_i64(n) }
+    r.buf.push_str("\r\n")
+}
+
+pub fn Reply.count(mut r: Reply, n: u64) { r.int(n.to_i64()) }
+
+pub fn Reply.flag(mut r: Reply, b: bool) { r.int(if b { 1 } else { 0 }) }
+
+pub fn Reply.bulk(mut r: Reply, b: [u8]) {
+    push_head(mut r, '$', b.len())
+    r.buf.push_bytes(b)
+    r.buf.push_str("\r\n")
+}
+
+pub fn Reply.text(mut r: Reply, s: str) { r.bulk(s) }
+
+pub fn Reply.null(mut r: Reply) { r.buf.push_str(if r.resp3 { "_\r\n" } else { "$-1\r\n" }) }
+
+pub fn Reply.null_array(mut r: Reply) { r.buf.push_str(if r.resp3 { "_\r\n" } else { "*-1\r\n" }) }
+
+pub fn Reply.array(mut r: Reply, n: u64) { push_head(mut r, '*', n) }
+
+/// A map of `n` pairs; RESP2 flattens it.
+pub fn Reply.map(mut r: Reply, n: u64) {
+    if r.resp3 { push_head(mut r, '%', n) } else { push_head(mut r, '*', n * 2) }
+}
+
+pub fn Reply.set(mut r: Reply, n: u64) { push_head(mut r, if r.resp3 { '~' } else { '*' }, n) }
+
+pub fn Reply.push(mut r: Reply, n: u64) { push_head(mut r, if r.resp3 { '>' } else { '*' }, n) }
+
+pub fn Reply.double(mut r: Reply, x: f64) {
+    if r.resp3 {
+        r.buf.push_byte(',')
+        push_g17(mut r.buf, x)
+        r.buf.push_str("\r\n")
+        return
+    }
+    let b = std.bytes.Bytes.with_capacity(32)
+    push_g17(mut b, x)
+    r.bulk(b.view_of())
+}

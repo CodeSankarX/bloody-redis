@@ -1,0 +1,94 @@
+namespace bredis
+
+priv fn cmd_multi(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    if s.clients[s.cid].in_multi { return .Err(.Msg("ERR MULTI calls can not be nested")) }
+    s.clients[s.cid].in_multi = true
+    s.clients[s.cid].bad_multi = false
+    r.ok()
+    .Ok(())
+}
+
+priv fn end_multi(mut s: State) -> Vec<Owned> {
+    let c = s.cid
+    s.clients[c].in_multi = false
+    s.clients[c].bad_multi = false
+    unwatch(mut s, c)
+    std.mem.take(mut s.clients[c].queued)
+}
+
+priv fn unwatch(mut s: State, c: u64) {
+    s.watched -= s.clients[c].watching.len()
+    s.clients[c].watching.clear()
+    s.clients[c].cas_lost = false
+}
+
+priv fn cmd_discard(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !s.clients[s.cid].in_multi { return .Err(.Msg("ERR DISCARD without MULTI")) }
+    let _ = end_multi(mut s)
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_watch(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if s.clients[s.cid].in_multi { return .Err(.Msg("ERR WATCH inside MULTI is not allowed")) }
+    for i in 1..a.len() {
+        let _ = find(mut s, a.at(i))
+        s.clients[s.cid].watching.push((s.cur, a.at(i).to_vec()))
+        s.watched += 1
+    }
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_unwatch(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    unwatch(mut s, s.cid)
+    r.ok()
+    .Ok(())
+}
+
+priv fn cmd_exec(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> needs { lua.Host } {
+    let c = s.cid
+    if !s.clients[c].in_multi { return .Err(.Msg("ERR EXEC without MULTI")) }
+    // A watched key that has expired counts as changed; finding it drops it and tells watchers.
+    for i in 0..s.clients[c].watching.len() {
+        let w = s.clients[c].watching[i].clone()
+        s.cur = w.0
+        let _ = find(mut s, w.1)
+    }
+    let lost = s.clients[c].cas_lost
+    let bad = s.clients[c].bad_multi
+    let queue = end_multi(mut s)
+    if bad { return .Err(.Msg("EXECABORT Transaction discarded because of previous errors.")) }
+    if lost {
+        r.null_array()
+        return .Ok(())
+    }
+    let logged = std.mem.take(mut s.aof)
+    s.in_exec = true
+    r.array(queue.len())
+    for cmd in queue {
+        if s.commands.find(cmd.args().at(0)) is .Some(i) {
+            if s.monitors > 0 && s.commands.specs[i].flags & F_ADMIN == 0 { feed_monitors(mut s, cmd.args()) }
+            call(mut s, i, cmd.args(), mut r)
+        }
+        r.resp3 = s.clients[c].resp3
+    }
+    s.in_exec = false
+    wrap_log(mut s, move logged)
+    .Ok(())
+}
+
+/// Puts what was logged since `logged` was taken into one transaction after it, so that loading
+/// the log never applies half of it.
+priv fn wrap_log(mut s: State, move logged: std.bytes.Bytes) {
+    let body = std.mem.replace(mut s.aof, move logged)
+    if body.len() == 0 { return }
+    // A script inside a transaction is part of it already.
+    if s.in_exec {
+        s.aof.push_bytes(body.view_of())
+        return
+    }
+    s.aof.push_str("*1\r\n$$5\r\nMULTI\r\n")
+    s.aof.push_bytes(body.view_of())
+    s.aof.push_str("*1\r\n$$4\r\nEXEC\r\n")
+}

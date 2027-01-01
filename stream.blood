@@ -1,0 +1,103 @@
+namespace bredis
+
+/// An entry id: milliseconds and a sequence number.
+@derive(Copy, Eq, Ord)
+pub struct Sid {
+    ms: u64 = 0
+    seq: u64 = 0
+}
+
+pub fn Sid.show(x: Sid) -> str { "${x.ms}-${x.seq}" }
+
+const NO_SID: Sid = Sid {}
+const LAST_SID: Sid = Sid { ms: 18446744073709551615, seq: 18446744073709551615 }
+
+/// The id after `x`, or `.None` past the last one.
+pub fn Sid.next(x: Sid) -> Option<Sid> {
+    if x.seq < LAST_SID.seq { return .Some(Sid { ms: x.ms, seq: x.seq + 1 }) }
+    if x.ms < LAST_SID.ms { .Some(Sid { ms: x.ms + 1, seq: 0 }) } else { .None }
+}
+
+pub fn Sid.before(x: Sid) -> Option<Sid> {
+    if x.seq > 0 { return .Some(Sid { ms: x.ms, seq: x.seq - 1 }) }
+    if x.ms > 0 { .Some(Sid { ms: x.ms - 1, seq: LAST_SID.seq }) } else { .None }
+}
+
+/// An entry delivered but not acknowledged.
+pub struct Pending {
+    who: Vec<u8>
+    at: i64
+    times: u64
+}
+
+pub struct Group {
+    last: Sid
+    /// Entries read so far, or -1 when it can't be known.
+    read: i64
+    pending: std.BTreeMap<Sid, Pending> = std.BTreeMap.new()
+    /// Consumer names in order, and when each was last seen.
+    consumers: std.BTreeMap<Vec<u8>, i64> = std.BTreeMap.new()
+}
+
+pub struct StreamEntry {
+    id: Sid
+    /// Fields and values, alternating.
+    words: Owned
+}
+
+/// Entries in id order.
+pub struct Stream {
+    // shortcut: deleting from the middle shifts the entries after it; split into blocks if
+    // streams of 100k+ entries see many XDELs
+    entries: Vec<StreamEntry> = []
+    /// Entries before this one have been trimmed.
+    head: u64 = 0
+    last: Sid = Sid {}
+    max_deleted: Sid = Sid {}
+    added: u64 = 0
+    groups: std.BTreeMap<Vec<u8>, Group> = std.BTreeMap.new()
+}
+
+pub fn Stream.len(st: Stream) -> u64 { st.entries.len() - st.head }
+
+pub fn Stream.at(st: Stream, i: u64) -> view StreamEntry from { st } { st.entries[st.head + i] }
+
+pub fn Stream.trim_front(mut st: Stream, n: u64) {
+    for i in st.head..st.head + n { st.entries[i].words = Owned {} }
+    st.head += n
+    if st.head * 2 > st.entries.len() {
+        st.entries.drop_front(st.head)
+        st.head = 0
+    }
+}
+
+pub fn Stream.remove(mut st: Stream, i: u64) {
+    if i == 0 { return st.trim_front(1) }
+    try { let _ = st.entries.remove(st.head + i)? } catch { _ => {} }
+}
+
+/// How many entries come before `id`, counting `id` itself when `with`.
+pub fn Stream.below(st: Stream, id: Sid, with: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = st.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = st.at(mid).id
+        if x < id || (with && x == id) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Stream.find(st: Stream, id: Sid) -> Option<u64> {
+    let i = st.below(id, false)
+    if i < st.len() && st.at(i).id == id { .Some(i) } else { .None }
+}
+
+/// Whether entries from `id` on may have been deleted, so counting from it can't be trusted.
+pub fn Stream.holed(st: Stream, id: Sid) -> bool { st.len() > 0 && st.max_deleted != NO_SID && id <= st.max_deleted }
+
+pub fn Stream.weight(st: Stream) -> u64 {
+    let n: u64 = 0
+    for i in 0..st.len() { n += st.at(i).words.buf.len() + st.at(i).words.spans.len() * 8 + 64 }
+    n
+}

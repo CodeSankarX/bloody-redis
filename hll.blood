@@ -1,0 +1,218 @@
+namespace bredis
+
+// HyperLogLog, stored as Redis stores it: a string with a 16-byte header and 16384 six-bit
+// registers, or its run-length form while that is small.
+
+priv const HLL_REGS: u64 = 16384
+priv const HLL_SIZE: u64 = 12304
+priv const HLL_SPARSE_MAX: u64 = 3016
+
+@overflow(wrap)
+priv fn murmur64a(d: [u8], seed: u64) -> u64 {
+    let m: u64 = 0xc6a4a7935bd1e995
+    let n = d.len()
+    let h = seed ^ (n * m)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let k = std.bytes.load_u64_le(d, i) * m
+        k ^= k >> 47
+        h = (h ^ (k * m)) * m
+        i += 8
+    }
+    if i < n {
+        for j in i..n { h ^= d[j].to_u64() << ((j - i) * 8) }
+        h *= m
+    }
+    h ^= h >> 47
+    h *= m
+    h ^ (h >> 47)
+}
+
+/// The register `d` falls in, and the run length it votes for.
+priv fn hll_vote(d: [u8]) -> (u64, u8) {
+    let h = murmur64a(d, 0xadc83b19)
+    let bits = (h >> 14) | (1 << 50)
+    let n: u8 = 1
+    while bits & 1 == 0 {
+        bits >>= 1
+        n += 1
+    }
+    (h & (HLL_REGS - 1), n)
+}
+
+/// The registers, one byte each, of the HyperLogLog string `v`.
+priv fn hll_read(v: [u8]) -> Result<Vec<u8>, Fail> {
+    let bad = "WRONGTYPE Key is not a valid HyperLogLog string value."
+    let regs: Vec<u8> = Vec.zeroed_u8(HLL_REGS)
+    if v.len() < 16 || !v[0..4].eq(b"HYLL") || v[4] > 1 { return .Err(.Msg(bad)) }
+    if v[4] == 0 {
+        if v.len() != HLL_SIZE { return .Err(.Msg(bad)) }
+        for i in 0..HLL_REGS {
+            let at = 16 + i * 6 / 8
+            let sh = i * 6 % 8
+            let hi: u64 = if at + 1 < v.len() { v[at + 1].to_u64() } else { 0 }
+            regs[i] = (((v[at].to_u64() | (hi << 8)) >> sh) & 63).to_u8()
+        }
+        return .Ok(move regs)
+    }
+    let at: u64 = 16
+    let i: u64 = 0
+    while at < v.len() {
+        let b = v[at].to_u64()
+        if b >> 6 == 0 {
+            i += (b & 63) + 1
+        } else if b >> 6 == 1 {
+            if at + 1 >= v.len() { return .Err(.Msg("INVALIDOBJ Corrupted HLL object detected")) }
+            i += ((b & 63) << 8) + v[at + 1].to_u64() + 1
+            at += 1
+        } else {
+            for _ in 0..(b & 3) + 1 {
+                if i < HLL_REGS { regs[i] = (((b >> 2) & 31) + 1).to_u8() }
+                i += 1
+            }
+        }
+        at += 1
+    }
+    if i != HLL_REGS { return .Err(.Msg("INVALIDOBJ Corrupted HLL object detected")) }
+    .Ok(move regs)
+}
+
+/// The run-length form, or `.None` when it can't hold these registers or would be too big.
+priv fn hll_sparse(regs: Vec<u8>) -> Option<Vec<u8>> {
+    let v = b"HYLL\x01\0\0\0\0\0\0\0\0\0\0\x80".to_vec()
+    let i: u64 = 0
+    while i < HLL_REGS {
+        let x = regs[i]
+        let most: u64 = if x == 0 { HLL_REGS } else { 4 }
+        let n: u64 = 1
+        while n < most && i + n < HLL_REGS && regs[i + n] == x { n += 1 }
+        if x > 32 || v.len() > HLL_SPARSE_MAX { return .None }
+        if x > 0 {
+            v.push(128 | ((x - 1) << 2) | (n - 1).to_u8())
+        } else if n <= 64 {
+            v.push((n - 1).to_u8())
+        } else {
+            v.push((64 | ((n - 1) >> 8)).to_u8())
+            v.push(((n - 1) & 255).to_u8())
+        }
+        i += n
+    }
+    .Some(move v)
+}
+
+priv fn hll_write(regs: Vec<u8>) -> Vec<u8> {
+    if hll_sparse(regs) is .Some(small) { return small.clone() }
+    let v: Vec<u8> = Vec.zeroed_u8(HLL_SIZE)
+    v.copy_from_slice(0, b"HYLL", 0, 4)
+    // The top bit marks the cached count as stale.
+    v[15] = 128
+    for i in 0..HLL_REGS {
+        let at = 16 + i * 6 / 8
+        let bits = regs[i].to_u64() << (i * 6 % 8)
+        v[at] = v[at] | (bits & 255).to_u8()
+        if bits > 255 { v[at + 1] = v[at + 1] | (bits >> 8).to_u8() }
+    }
+    v
+}
+
+priv fn hll_sigma(p: f64) -> f64 {
+    if p == 1.0 { return std.f64.INFINITY }
+    let x = p
+    let y: f64 = 1.0
+    let z = p
+    loop {
+        x *= x
+        let old = z
+        z += x * y
+        y += y
+        if old == z { return z }
+    }
+}
+
+priv fn hll_tau(p: f64) -> f64 {
+    if p == 0.0 || p == 1.0 { return 0.0 }
+    let x = p
+    let y: f64 = 1.0
+    let z = 1.0 - p
+    loop {
+        x = x.sqrt()
+        let old = z
+        y *= 0.5
+        z -= (1.0 - x) * (1.0 - x) * y
+        if old == z { return z / 3.0 }
+    }
+}
+
+priv fn hll_count(regs: Vec<u8>) -> u64 {
+    let histo: Vec<u64> = Vec.filled(64, 0)
+    for x in regs { histo[x.to_u64()] += 1 }
+    let m = HLL_REGS.to_f64()
+    let z = m * hll_tau((m - histo[51].to_f64()) / m)
+    let j: u64 = 50
+    while j >= 1 {
+        z = (z + histo[j].to_f64()) * 0.5
+        j -= 1
+    }
+    z += m * hll_sigma(histo[0].to_f64() / m)
+    (0.721347520444481703680 * m * m / z).round().to_u64()
+}
+
+/// The registers at `k`, or `.None` when it is missing.
+priv fn hll_at(mut s: State, k: [u8]) -> Result<Option<Vec<u8>>, Fail> {
+    match string_at(mut s, k)? {
+        .Some(v) => .Ok(.Some(hll_read(v)?)),
+        .None => .Ok(.None),
+    }
+}
+
+priv fn cmd_pfadd(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let old = hll_at(mut s, a.at(1))?
+    let grew = old is .None
+    let regs: Vec<u8> = old.unwrap_or(Vec.zeroed_u8(HLL_REGS))
+    for i in 2..a.len() {
+        let (at, n) = hll_vote(a.at(i))
+        if n > regs[at] {
+            regs[at] = n
+            grew = true
+        }
+    }
+    if grew {
+        set_string(mut s, a.at(1), hll_write(regs), true)
+        notify(mut s, '$', "pfadd", a.at(1))
+    }
+    r.flag(grew)
+    .Ok(())
+}
+
+/// The registers of several keys merged.
+priv fn hll_merge(mut s: State, a: Args, from: u64) -> Result<Vec<u8>, Fail> {
+    let regs: Vec<u8> = Vec.zeroed_u8(HLL_REGS)
+    for i in from..a.len() {
+        if hll_at(mut s, a.at(i))? is .Some(more) {
+            for j in 0..HLL_REGS { regs[j] = std.num.max(regs[j], more[j]) }
+        }
+    }
+    .Ok(move regs)
+}
+
+priv fn cmd_pfcount(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    r.count(hll_count(hll_merge(mut s, a, 1)?))
+    .Ok(())
+}
+
+priv fn cmd_pfmerge(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let regs = hll_merge(mut s, a, 1)?
+    set_string(mut s, a.at(1), hll_write(regs), true)
+    notify(mut s, '$', "pfadd", a.at(1))
+    r.ok()
+    .Ok(())
+}
+
+test "registers survive packing" {
+    let regs: Vec<u8> = Vec.zeroed_u8(HLL_REGS)
+    for i in 0..HLL_REGS { regs[i] = (i % 52).to_u8() }
+    assert (hll_read(hll_write(regs)) is .Ok(back)) && back == regs
+    for i in 0..HLL_REGS { regs[i] = if i % 977 < 6 { 3 } else { 0 } }
+    assert hll_write(regs).len() < 100
+    assert (hll_read(hll_write(regs)) is .Ok(few)) && few == regs
+}

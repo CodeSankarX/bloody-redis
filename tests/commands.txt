@@ -1,0 +1,909 @@
+## strings
+set a hello
+get a
+set a x nx
+set a y xx get
+set n 10 ex 100
+ttl n
+set n 11 keepttl
+ttl n
+set n 1 ex 0
+set n 1 ex abc
+set n 1 px 10 ex 10
+set n 1 foo
+getex n persist
+getex n ex 50
+ttl n
+getex n px 0
+setex q 10 v
+setex q 0 v
+psetex q 1000 v
+setnx q 5
+incrby n 5
+incrbyfloat n 1.5
+incrbyfloat n 1e400
+incr a
+set big 9223372036854775807
+incr big
+decrby big -9223372036854775808
+getrange a 0 -1
+substr a 0 1
+setrange a 3 zz
+setrange a -1 zz
+setrange a 536870912 zz
+append a "\x00\xff"
+get a
+strlen a
+mset a 1 b
+mset a 1 b 2
+msetnx a 1 c 3
+mget a b c
+lcs a b
+set l1 ohmytext
+set l2 mynewtext
+lcs l1 l2 idx withmatchlen
+lcs l1 l2 len
+lcs l1 l2 len idx
+get
+foo bar baz
+getdel a
+getdel a
+## keys
+mset a 1 b 2 c 3
+keys *
+keys [ab]
+keys ?
+dbsize
+exists a a zz
+type a
+type zz
+expire a 100
+expire a 200 gt
+expire a 50 gt
+expire a 50 lt
+expire b 50 gt
+expire b 50 xx
+expire b 50 nx
+expire b 50 nx xx
+expire b 50 gt lt
+expire b 50 foo
+expire a 9223372036854775807
+expireat a 99999999999
+expiretime a
+pexpireat a 9999999999999
+pexpiretime a
+expire a -1
+exists a
+persist b
+persist b
+ttl b
+pttl zz
+rename b b2
+rename zz y
+renamenx b2 c
+copy b2 d
+copy b2 d
+copy b2 d replace
+copy b2 b2
+copy b2 d db 3
+select 3
+get d
+move d 0
+move d 3
+select 16
+select abc
+select 0
+swapdb 0 3
+dbsize
+swapdb 0 3
+swapdb 0 99
+swapdb x 1
+touch c d zz
+unlink c d zz
+object encoding b2
+object encoding zz
+object refcount b2
+object help
+object foo bar
+object freq b2
+randomkey
+scan 0
+scan 0 match b* count 100
+scan 0 type string
+scan abc
+scan 0 count 0
+scan 0 foo
+flushdb async
+flushdb foo
+flushall sync
+randomkey
+## lists
+rpush l a b c 1 2 3
+lrange l 0 -1
+lrange l 1 2
+lrange l 5 1
+lpush l z
+lpushx nolist z
+linsert l before b X
+linsert l after zzz X
+linsert nolist before b X
+linsert l middle b X
+lset l 0 first
+lset l 100 x
+lset nolist 0 x
+lrem l 0 a
+lrem l -1 3
+lindex l -1
+lindex l 100
+lpos l b
+lpos l b rank 0
+lpos l b rank -1
+lpos l b count 0
+lpos l b count -1
+lpos l b maxlen -1
+rpush d a b a b a
+lpos d a count 2
+lpos d a rank 2 count 0
+lpos d a rank -1 count 2
+lpos d a rank -1 maxlen 1
+ltrim d 1 3
+lrange d 0 -1
+ltrim d 5 9
+exists d
+lpop l 2
+lpop l 0
+lpop l -1
+lpop nolist 2
+lpop nolist
+rpop l 100
+exists l
+rpush l 1 2 3
+rpoplpush l l
+lmove l m left right
+lmove l m up right
+lmpop 2 x l left count 10
+lmpop 0 x left
+lmpop 1 m sideways
+lmpop 1 m left count 0
+lmpop 1 x left
+object encoding m
+set s v
+lpush s 1
+llen s
+rpoplpush m s
+blpop m s 1
+blpop nolist abc
+blpop nolist -1
+blpop nolist 0.05
+brpoplpush nolist x 0.05
+blmove nolist x left right 0.05
+blmpop 0.05 1 nolist left
+## blocking
+a> !blpop k1 k2 0
+rpush k2 x y
+a> ?
+lrange k2 0 -1
+a> !blpop k 0
+b> !brpop k 0
+rpush k 1 2 3
+a> ?
+b> ?
+lrange k 0 -1
+a> !blmove src dst left right 0
+rpush src v
+a> ?
+lrange dst 0 -1
+a> !bzpopmin z 0
+zadd z 1 a 2 b
+a> ?
+a> !bzmpop 0 2 y z max count 5
+zadd y 5 q 6 w
+a> ?
+a> !xread block 0 streams st $
+xadd st 1-1 f v
+a> ?
+a> !blpop t 0
+multi
+rpush t 1
+del t
+exec
+rpush t 2
+a> ?
+a> !blpop str 0
+set str x
+del str
+rpush str y
+a> ?
+a> !client id
+## hashes
+hset h a 1 b 2
+hset h a
+hmset h a 1 c 3
+hmset h a
+hgetall h
+hget h a
+hget h zz
+hmget h a zz
+hincrby h a 5
+hincrby h a x
+hset h s str
+hincrby h s 1
+hincrbyfloat h a 1.25
+hincrbyfloat h s 1.25
+hincrbyfloat h new 3.0e3
+hset h big 9223372036854775807
+hincrby h big 1
+hsetnx h a 1
+hsetnx h n 1
+hdel h a b zz
+hlen h
+hstrlen h s
+hexists h s
+hkeys h
+hvals h
+hrandfield nohash
+hrandfield nohash 3
+hrandfield h 0
+hrandfield h 3 foo
+hrandfield h 100 withvalues extra
+hscan h 0 match n*
+hscan h 0 count x
+hscan h x
+object encoding h
+hdel h c s new big n
+exists h
+get h
+set s 1
+hget s a
+## sets
+sadd s 1 2 3
+object encoding s
+sadd s a 1
+object encoding s
+smembers s
+sismember s a
+smismember s a zz
+srem s a zz
+scard s
+smove s t 1
+smove s t 99
+smove s s 2
+sadd u 3 4 5
+sunion s t u
+sinter s u
+sdiff s u
+sdiff nos u
+sinter s nos
+sunionstore d s u
+sinterstore d s nos
+exists d
+sintercard 2 s u
+sintercard 2 s u limit 1
+sintercard 0 s
+sintercard 3 s u
+sintercard 2 s u limit -1
+spop nos
+spop nos 3
+spop s -1
+spop s 100
+exists s
+srandmember nos
+srandmember nos 2
+srandmember u 0
+sscan u 0
+set str 1
+sadd str 1
+sunion str u
+sunionstore str u
+type str
+## sorted sets
+zadd z 1 a 2 b 3 c
+zadd z nx 5 a 4 d
+zadd z xx 5 zz
+zadd z gt ch 0 a
+zadd z lt ch 0 a
+zadd z nx xx 1 a
+zadd z gt lt 1 a
+zadd z gt nx 1 a
+zadd z incr 5 a
+zadd z incr 5 a 6 b
+zadd z nx incr 5 a
+zadd z foo a
+zadd z 1
+zadd z nan a
+zadd z inf i -inf j
+zincrby z -inf i
+zincrby z 1.1 b
+zrange z 0 -1 withscores
+zrange z 0 -1 rev
+zrange z 1 3 byscore withscores limit 0 2
+zrange z (1 +inf byscore
+zrange z 3 1 byscore rev
+zrange z 0 1 limit 0 1
+zrange z - + bylex withscores
+zrange z a b bylex
+zrange z a b
+zrange z a b byscore
+zrange z 0 -1 foo
+zrangebyscore z -inf +inf withscores limit 1 2
+zrevrangebyscore z +inf -inf limit 0 -1
+zrevrange z 0 1 withscores
+zadd lex 0 a 0 b 0 c 0 d
+zrangebylex lex - +
+zrangebylex lex [b (d
+zrangebylex lex (b + limit 0 1
+zrevrangebylex lex + -
+zlexcount lex [b +
+zlexcount lex b +
+zrange lex [b [c bylex
+zrange lex [c [b bylex rev
+zscore z a
+zscore z zz
+zmscore z a zz
+zrank z a
+zrevrank z a
+zrank z zz
+zcard z
+zcount z 1 3
+zcount z (1 x
+zrangestore dst z 0 1
+zrangestore dst z 0 1 withscores
+zrangestore dst z 100 200
+exists dst
+zremrangebyrank lex 0 0
+zremrangebyscore z inf inf
+zremrangebylex lex [c +
+zrange lex 0 -1
+zadd y 10 a 20 b 30 x
+zunion 2 z y withscores
+zunion 2 z y weights 2 0.5 aggregate max withscores
+zinter 2 z y aggregate min withscores
+zdiff 2 z y withscores
+zunionstore o 2 z y
+zinterstore o 2 z y weights 1
+zinterstore o 2 z y weights 1 x
+zinterstore o 2 z y aggregate avg
+zunionstore o 0 z
+zunion 3 z y
+zdiffstore o 2 z y
+zintercard 2 z y limit 1
+zintercard 2 z y limit
+sadd set a b q
+zunion 2 set z withscores
+zpopmin z
+zpopmax z 2
+zpopmax z -1
+zpopmin z 0
+zpopmin noz 2
+zmpop 1 noz min
+zmpop 1 z min count 2
+bzpopmin noz 0.05
+bzmpop 0.05 1 noz min
+zrandmember noz
+zrandmember noz 2
+zrandmember y 2 foo
+zscan y 0 match a*
+object encoding y
+zadd p 0.1 a 1e20 b 1e-10 c 123456789012 d 3.0 e -0 f 1e17 g 12345678901234567890 h
+zrange p 0 -1 withscores
+set str 1
+zadd str 1 a
+zunion 2 str z
+## bits
+setbit b 7 1
+setbit b 7 1
+setbit b 100 2
+setbit b -1 1
+setbit b 4294967296 1
+getbit b 7
+getbit b 10000
+set k foobar
+bitcount k
+bitcount k 0 0
+bitcount k 1 1
+bitcount k 0
+bitcount k 5 30 bit
+bitcount k -2 -1 byte
+bitcount k 0 1 foo
+set p "\xff\xf0\x00"
+bitpos p 0
+bitpos p 1
+bitpos p 1 2
+bitpos p 1 7 15 bit
+bitpos p 0 0 0
+bitpos p 2
+set ones "\xff\xff"
+bitpos ones 0
+bitpos ones 0 0 -1
+bitpos nokey 0
+bitpos nokey 1
+set x abc
+set y ab
+bitop and d x y
+get d
+bitop or d x y
+get d
+bitop xor d x y
+get d
+bitop not d x
+get d
+bitop not d x y
+bitop foo d x
+bitop and d nokey nokey2
+exists d
+bitfield f set u8 0 200 get u8 0 incrby u8 0 100
+bitfield f overflow sat incrby u8 0 100 overflow fail incrby u8 0 100
+bitfield f set i8 #1 -5 get i8 #1 get u8 8
+bitfield f get u64 0
+bitfield f get i65 0
+bitfield f foo
+bitfield f overflow foo
+bitfield f incrby i64 0 9223372036854775807
+bitfield f incrby i64 0 9223372036854775807
+bitfield_ro f get u8 0
+bitfield_ro f set u8 0 1
+## hyperloglog
+pfadd h a b c d e f g
+pfadd h a
+pfcount h
+pfadd h2 x y z a
+pfcount h h2
+pfmerge h3 h h2
+pfcount h3
+set s notahll
+pfadd s a
+pfcount s
+pfcount nokey
+pfadd empty
+exists empty
+## geo
+geoadd g 13.361389 38.115556 Palermo 15.087269 37.502669 Catania
+geoadd g nx ch 13 38 Palermo
+geoadd g 181 0 bad
+geoadd g 1 2
+geopos g Palermo Nowhere
+geohash g Palermo Catania Nowhere
+geodist g Palermo Catania
+geodist g Palermo Catania km
+geodist g Palermo Catania mi
+geodist g Palermo Catania ft
+geodist g Palermo Catania foo
+geodist g Palermo Nowhere
+georadius g 15 37 200 km withdist withcoord withhash asc
+georadius g 15 37 200 km desc count 1
+georadius g 15 37 200 km store out withdist
+georadius g 15 37 200 km store out
+zrange out 0 -1 withscores
+georadiusbymember g Palermo 200 km
+georadiusbymember g Nowhere 200 km
+georadiusbymember nog Palermo 200 km
+geosearch g fromlonlat 15 37 byradius 200 km asc
+geosearch g fromlonlat 15 37 bybox 400 400 km asc withcoord withdist
+geosearch g frommember Palermo byradius 1 m
+geosearch g frommember Nowhere byradius 1 m
+geosearch g byradius 1 m
+geosearch g fromlonlat 15 37
+geosearch g fromlonlat 15 37 byradius -1 km
+geosearch g fromlonlat 15 37 byradius 200 km any
+geosearch g fromlonlat 15 37 byradius 200 km count 0
+geosearchstore o2 g fromlonlat 15 37 byradius 200 km storedist
+zrange o2 0 -1
+geoadd g 13.583333 37.316667 Agrigento 12.758489 38.788135 edge1 17.241510 38.788135 edge2
+geosearch g fromlonlat 15 37 bybox 400 400 km asc
+## streams
+xadd s 1-1 a 1
+xadd s 1-1 a 1
+xadd s 0-0 a 1
+xadd s 1-* a 2
+xadd s 2 a 3 b 4
+xadd s 0-* a 1
+xadd s abc a 1
+xadd s 3-1 a
+xadd s nomkstream 3-1 a 1
+xadd nos nomkstream 3-1 a 1
+xadd s maxlen 3 4-1 k v
+xadd s maxlen ~ 3 4-2 k v
+xadd s maxlen -1 4-3 k v
+xadd s maxlen 3 limit 5 4-3 k v
+xadd s maxlen 3 minid 3 4-3 k v
+xlen s
+xrange s - +
+xrange s (1-1 +
+xrange s 2 2
+xrange s - + count 1
+xrange s - + count 0
+xrange s - + foo 1
+xrevrange s + - count 2
+xrange nos - +
+xread count 2 streams s 0
+xread streams s nos 2 0
+xread streams s $
+xread streams s
+xread streams s >
+xread block -1 streams s 0
+xread block 30 streams s $
+xdel s 2-0 99-1
+xtrim s minid 4
+xtrim s maxlen 10
+xtrim s foo 1
+xsetid s 3-0
+xsetid s 9-0 entriesadded 20 maxdeletedid 2-0
+xinfo stream s
+xgroup create s g 0
+xgroup create s g 0
+xgroup create nos g 0
+xgroup create nos g $ mkstream
+xinfo stream nos
+xgroup create s g2 $ entriesread 5
+xgroup createconsumer s g c0
+xgroup createconsumer s g c0
+xadd s 10-1 a 1
+xadd s 10-2 a 2
+xadd s 10-3 a 3
+xreadgroup group g c1 count 2 streams s >
+xreadgroup group g c1 streams s 0
+xreadgroup group g c2 streams s >
+xreadgroup group g c2 streams s >
+xreadgroup group g c3 noack streams s >
+xreadgroup group nog c2 streams s >
+xreadgroup group g c2 streams s $
+xinfo groups s
+xpending s g
+xpending s nog
+xpending nokey g
+xack s g 10-1 99-9
+xack s nog 10-1
+xpending s g
+xclaim s g c9 0 10-2 justid
+xclaim s g c9 0 10-2 10-3
+xclaim s g c9 99999999 10-2
+xclaim s g c9 0 77-7 force
+xclaim s g c9 0 10-2 foo
+xclaim s g c9 x 10-2
+xdel s 10-3
+xreadgroup group g c9 streams s 0
+xautoclaim s g c5 0 0
+xautoclaim s g c5 0 0 count 1 justid
+xautoclaim s g c5 0 0 count 0
+xpending s g
+xinfo groups s
+xgroup setid s g 0
+xgroup setid s g $ entriesread 3
+xinfo groups s
+xgroup delconsumer s g c5
+xgroup delconsumer s g zz
+xgroup destroy s g
+xgroup destroy s g
+xgroup foo
+xinfo foo
+xinfo consumers s zz
+xinfo stream nokey
+set str 1
+xadd str * a 1
+## sort
+rpush l 3 1 2 10
+sort l
+sort l desc
+sort l alpha
+sort l limit 1 2
+mset w_1 5 w_2 1 w_3 9 w_10 0 o_1 one o_2 two o_3 three
+sort l by w_* get o_* get #
+sort l by nosort
+sort l by w_* store out
+lrange out 0 -1
+hset h_1 f 9 n x
+hset h_2 f 1 n y
+sort l by h_*->f get h_*->n
+sort_ro l
+sort_ro l store x
+rpush words b a c
+sort words
+sort words alpha desc
+sort l foo
+sort nokey
+## transactions
+multi
+set a 1
+incr a
+get a
+exec
+multi
+set a 1
+foo
+exec
+multi
+incr
+exec
+multi
+multi
+watch a
+discard
+exec
+discard
+multi
+set a x
+incr a
+get a
+exec
+watch a
+b> set a other
+multi
+get a
+exec
+watch a
+unwatch
+b> set a again
+multi
+get a
+exec
+watch nokey
+b> set nokey 1
+b> del nokey
+multi
+ping
+exec
+watch zz
+b> del zz
+multi
+ping
+exec
+watch a
+b> flushall
+multi
+ping
+exec
+## expiry in transactions
+set a 1 px 30
+watch a
+sleep 0.06
+multi
+ping
+exec
+set a 1 px 30
+sleep 0.06
+get a
+exists a
+ttl a
+dbsize
+## pubsub
+a> subscribe c1 c2
+a> ?
+publish c1 hi
+a> ?
+a> psubscribe c*
+publish c1 both
+a> ?
+a> ?
+a> ping
+a> get x
+pubsub channels
+pubsub channels c1
+pubsub numsub c1 c2 c3
+pubsub numpat
+a> unsubscribe c1
+a> unsubscribe
+a> punsubscribe
+a> ping
+publish c1 nobody
+unsubscribe
+b> ssubscribe sh
+spublish sh m
+b> ?
+pubsub shardchannels
+pubsub shardnumsub sh
+b> sunsubscribe
+## keyspace events
+config set notify-keyspace-events KEA
+config get notify-keyspace-events
+a> psubscribe __key*__:*
+set k v
+a> ?
+a> ?
+expire k 100
+a> ?
+a> ?
+lpush l 1
+a> ?
+a> ?
+lpop l
+a> ?
+a> ?
+a> ?
+a> ?
+config set notify-keyspace-events ""
+## server
+ping
+ping x
+ping x y
+echo hi
+echo
+select 1
+select 0
+command count x
+command info get
+command info nosuch
+command getkeys mset a 1 b 2
+command getkeys zunion 2 a b
+command getkeys xread count 1 streams a b 0 0
+command getkeys eval x 2 a b c
+command getkeys ping
+command getkeys foo
+command foo
+command list filterby pattern zran*
+config get maxmemory
+config get hash-max-listpack-*
+config set nothing 1
+config set slowlog-max-len 10 slowlog-max-len 20
+config set maxmemory
+config set slowlog-max-len abc
+config set appendonly maybe
+config foo
+config get
+slowlog len
+slowlog get
+slowlog reset
+slowlog foo
+latency latest
+latency reset
+memory usage nokey
+memory foo
+role
+wait 0 0
+time x
+debug sleep 0
+cluster info
+module list
+client getname
+client setname foo
+client getname
+client setname "a b"
+client setname ""
+client id x
+client kill 1.1.1.1:5
+client kill id 99999999
+client kill foo bar
+client list type foo
+client no-evict on
+client unblock 99999
+client unblock abc
+client reply on
+client reply foo
+client getredir
+client trackinginfo
+client foo
+acl whoami
+acl users
+acl cat
+acl cat foo
+acl list
+auth foo
+auth default foo
+auth a b c
+hello 4
+hello x
+hello 2 foo
+hello 3 setname bar
+client getname
+reset
+readonly
+asking
+bgsave foo
+lastsave x
+replicaof no one
+shutdown foo
+shutdown abort
+save x
+quit x
+quit
+## resp3
+hello 3 setname "a b"
+## resp3b
+a> !hello 3
+a> !client setname z
+## resp3 replies
+c> client getname
+sadd s a
+hset h f v
+zadd z 1.5 m 2 n inf q
+c> getset nope 1
+## large and binary
+set bin "\x00\x01\x02\r\n$5"
+get bin
+strlen bin
+dump nokey
+restore x 0 abc
+restore x -1 abc
+restore x 0 abc foo
+## encodings
+set e 12
+object encoding e
+append e 3
+object encoding e
+set e short
+object encoding e
+set e aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+object encoding e
+append new x
+object encoding new
+set e 007
+object encoding e
+incrby e 1
+set e 7
+incrby e 1
+object encoding e
+## scripts
+eval "return 1" 0
+eval "return {1,2.9,'a',true,false,nil,3}" 0
+eval "return {KEYS[1],KEYS[2],ARGV[1],#ARGV}" 2 a b c d
+eval "return redis.call('set',KEYS[1],ARGV[1])" 1 k v
+eval "return redis.call('get',KEYS[1])" 1 k
+eval "return redis.call('get','nokey')" 0
+eval "return redis.pcall('incr','k')" 0
+eval "return redis.error_reply('My err')" 0
+eval "return redis.status_reply('fine')" 0
+eval "return {err='x y'}" 0
+eval "return redis.pcall('nosuch')" 0
+eval "return type(redis.call('get','nokey'))" 0
+eval "return redis.call('set','n',10)['ok']" 0
+eval "return redis.call('incrby','n',5)" 0
+eval "return redis.call('incrbyfloat','n',0.5)" 0
+eval "redis.call('rpush','l',1,2,3) return redis.call('lrange','l',0,-1)" 0
+eval "local t = {} for i=1,5 do t[i] = i*i end return t" 0
+eval "return redis.sha1hex('abc')" 0
+eval "return cjson.encode({1,2,{a=1},'x\x22y/z',true,cjson.null})" 0
+eval "return cjson.encode({})" 0
+eval "return cjson.decode('[1,2.5,\x22a\\\x5cu00e9\x22,{\x22k\x22:[true,null]}]')[3]" 0
+eval "return cjson.decode('{\x22k\x22:[true,7]}').k[2]" 0
+eval "return bit.band(12,10)" 0
+eval "return string.format('%05.2f|%s|%d', 3.14159, 'x', 42)" 0
+eval "local a,b = pcall(redis.call,'incr','k') return {tostring(a), b.err}" 0
+eval "redis.call('select',3) return redis.call('set','in3',1)" 0
+get in3
+eval "return 1" x
+eval "return 1" -1
+eval "return 1" 3
+evalsha abc 0
+evalsha ffffffffffffffffffffffffffffffffffffffff 0
+script load "return ARGV[1]"
+evalsha 098e0f0d1448c0a81dafe820f66d460eb09263da 0 hey
+script exists 098e0f0d1448c0a81dafe820f66d460eb09263da abc
+script flush
+script exists 098e0f0d1448c0a81dafe820f66d460eb09263da
+script flush foo
+script kill
+script foo
+eval_ro "return redis.call('get','k')" 1 k
+multi
+eval "return redis.call('incr','m')" 0
+eval "return redis.call('incr','m')" 0
+exec
+eval "return redis.call('blpop','nokey',0)" 0
+eval "foo=1" 0
+eval "return foo" 0
+eval "error('boom')" 0
+eval "return redis.call('incr','k')" 0
+eval "bad syntax here" 0
+eval "return redis.call()" 0
+eval_ro "return redis.call('set','a',1)" 0
+a> !blpop frm 0
+eval "return redis.call('rpush','frm','x','y')" 0
+a> ?
+lrange frm 0 -1
+eval "local a,b = pcall(redis.call,'incr','k') return {type(b), b}" 0
+eval "string.foo = 1" 0
+eval "redis = nil" 0
+eval "_G.zz = 1" 0
+eval "return type(print)" 0
+eval "local t = {} for k in pairs({a=1}) do t[#t+1] = k end return t" 0
+eval "return {math.floor(2.7), #KEYS, table.concat({'a','b'}, '-'), select('#', 1, 2, 3)}" 0
+## trimming
+xadd s 1-1 a 1
+xadd s 2-1 a 1
+xadd s 3-1 a 1
+xadd s 4-1 a 1
+xdel s 2-1
+xtrim s maxlen 1
+xinfo stream s
+xgroup create s g 0
+xinfo groups s
+eval_ro "return redis.call('xgroup','create','s','g2','0')" 0

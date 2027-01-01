@@ -1,0 +1,998 @@
+namespace bredis
+
+const BAD_SID: str = "ERR Invalid stream ID specified as stream command argument"
+
+/// Parses `ms` or `ms-seq`; a missing sequence is `seq`.
+priv fn parse_sid(w: [u8], seq: u64) -> Result<Sid, Fail> {
+    let dash = std.bytes.find_byte(w, 0, w.len(), '-')
+    let .Some(ms) = parse_u64(w[0..dash]) else { return .Err(.Msg(BAD_SID)) }
+    if dash == w.len() { return .Ok(Sid { ms, seq }) }
+    let .Some(n) = parse_u64(w[dash + 1..]) else { return .Err(.Msg(BAD_SID)) }
+    .Ok(Sid { ms, seq: n })
+}
+
+priv fn parse_u64(w: [u8]) -> Option<u64> {
+    if w.len() == 0 || w[0] < '0' || w[0] > '9' { return .None }
+    try { .Some(std.num.parse_u64_bytes(w)?) } catch { _ => .None }
+}
+
+/// A range bound: `-`, `+`, an id, or `(id` to leave that id out.
+priv fn sid_bound(w: [u8], upper: bool) -> Result<Sid, Fail> {
+    if w.len() == 1 && w[0] == '-' { return .Ok(Sid {}) }
+    if w.len() == 1 && w[0] == '+' { return .Ok(LAST_SID) }
+    let open = w.len() > 1 && w[0] == '('
+    let id = parse_sid(if open { w[1..] } else { w }, if upper { LAST_SID.seq } else { 0 })?
+    if !open { return .Ok(id) }
+    let moved = if upper { id.before() } else { id.next() }
+    match moved {
+        .Some(x) => .Ok(x),
+        .None => .Err(.Msg(if upper { "ERR invalid end ID for the interval" } else { "ERR invalid start ID for the interval" })),
+    }
+}
+
+priv fn push_sid(mut r: Reply, id: Sid) { r.text(id.show()) }
+
+priv fn push_entry(mut r: Reply, e: StreamEntry) {
+    r.array(2)
+    push_sid(mut r, e.id)
+    push_command(mut r, e.words.args())
+}
+
+/// A `MAXLEN` or `MINID` clause.
+@derive(Copy)
+pub struct Trim {
+    by_id: bool = false
+    len: u64 = 0
+    min: Sid = Sid {}
+    approx: bool = false
+    limit: u64 = 0
+    given: bool = false
+}
+
+/// Reads a trim clause at word `i`, giving the word after it.
+priv fn trim_args(s: State, a: Args, at: u64, mut t: Trim) -> Result<u64, Fail> {
+    let i = at
+    if t.given { return .Err(.Msg("ERR syntax error, MAXLEN and MINID options at the same time are not compatible")) }
+    t.given = true
+    t.by_id = a.is(i, "minid")
+    i += 1
+    if i < a.len() && (a.at(i).eq(b"~") || a.at(i).eq(b"=")) {
+        t.approx = a.at(i).eq(b"~")
+        i += 1
+    }
+    if i >= a.len() { return .Err(.Syntax) }
+    if t.by_id { t.min = parse_sid(a.at(i), 0)? } else {
+        let n = a.int(i)?
+        if n < 0 { return .Err(.Msg("ERR The MAXLEN argument must be >= 0.")) }
+        t.len = n.to_u64()
+    }
+    i += 1
+    t.limit = if t.approx { s.node_max * 100 } else { 0 }
+    if i + 1 < a.len() && a.is(i, "limit") {
+        let n = a.int(i + 1)?
+        if n < 0 { return .Err(.Msg("ERR The LIMIT argument must be >= 0.")) }
+        if !t.approx { return .Err(.Msg("ERR syntax error, LIMIT cannot be used without the special ~ option")) }
+        t.limit = n.to_u64()
+        i += 2
+    }
+    .Ok(i)
+}
+
+/// Drops entries from the front of the stream as `t` says; how many went. Like Redis, `~` only
+/// drops whole nodes of `stream-node-max-entries`.
+priv fn trim(mut s: State, slot: u64, t: Trim) -> u64 {
+    let n = s.streams[slot].len()
+    let go = if t.by_id { s.streams[slot].below(t.min, false) } else { n - std.num.min(t.len, n) }
+    if t.approx {
+        if t.limit > 0 { go = std.num.min(go, t.limit) }
+        go -= go % s.node_max
+    }
+    if go > 0 { s.streams[slot].trim_front(go) }
+    go
+}
+
+priv fn cmd_xadd(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let make = true
+    let t = Trim {}
+    let i: u64 = 2
+    while i < a.len() {
+        if a.is(i, "nomkstream") {
+            make = false
+            i += 1
+        } else if a.is(i, "maxlen") || a.is(i, "minid") {
+            i = trim_args(s, a, i, mut t)?
+        } else {
+            break
+        }
+    }
+    if i + 2 >= a.len() || (a.len() - i - 1) % 2 != 0 { return .Err(.Msg(bad_arity("xadd"))) }
+    let w = a.at(i)
+    let auto = w.eq(b"*")
+    let auto_seq = !auto && w.len() > 2 && w[w.len() - 2..].eq(b"-*")
+    let want = if auto { Sid {} } else { parse_sid(if auto_seq { w[0..w.len() - 2] } else { w }, 0)? }
+    if !auto && !auto_seq && want == NO_SID { return .Err(.Msg("ERR The ID specified in XADD must be greater than 0-0")) }
+    let k = a.at(1)
+    if slot_of(mut s, k, .Stream)? is .None && !make {
+        r.null()
+        return .Ok(())
+    }
+    let last = match slot_of(mut s, k, .Stream)? {
+        .Some(x) => s.streams[x].last,
+        .None => Sid {},
+    }
+    let id = want
+    let small = "ERR The ID specified in XADD is equal or smaller than the target stream top item"
+    if auto || auto_seq {
+        let ms = if auto { s.now.to_u64() } else { want.ms }
+        if ms > last.ms || (ms == 0 && last == NO_SID) {
+            id = Sid { ms, seq: if ms == 0 { 1 } else { 0 } }
+        } else if auto || ms == last.ms {
+            let .Some(x) = last.next() else { return .Err(.Msg("ERR The stream has exhausted the last possible ID, unable to add more items")) }
+            if auto_seq && x.ms != ms { return .Err(.Msg(small)) }
+            id = x
+        } else {
+            return .Err(.Msg(small))
+        }
+    }
+    if id <= last { return .Err(.Msg(small)) }
+    let words = Owned {}
+    for j in i + 1..a.len() { words.push(a.at(j)) }
+    let slot = slot_for(mut s, k, .Stream)?
+    s.streams[slot].entries.push(StreamEntry { id, words: move words })
+    s.streams[slot].last = id
+    s.streams[slot].added += 1
+    push_sid(mut r, id)
+    if t.given && trim(mut s, slot, t) > 0 { notify(mut s, 't', "xtrim", k) }
+    changed(mut s, k)
+    signal(mut s, k)
+    notify(mut s, 't', "xadd", k)
+    if s.aof_on {
+        let o = Owned {}
+        o.push("XADD")
+        for j in 1..a.len() { o.push(if j == i { bytes_of(id.show()) } else { a.at(j).to_vec() }) }
+        s.alt.push(move o)
+    }
+    .Ok(())
+}
+
+priv fn cmd_xlen(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    r.count(match slot_of(mut s, a.at(1), .Stream)? {
+        .Some(slot) => s.streams[slot].len(),
+        .None => 0,
+    })
+    .Ok(())
+}
+
+priv fn xrange(mut s: State, a: Args, rev: bool, mut r: Reply) -> Result<(), Fail> {
+    let from = sid_bound(a.at(if rev { 3 } else { 2 }), false)?
+    let to = sid_bound(a.at(if rev { 2 } else { 3 }), true)?
+    let most: i64 = -1
+    if a.len() > 4 {
+        if a.len() != 6 || !a.is(4, "count") { return .Err(.Syntax) }
+        most = std.num.max(a.int(5)?, 0)
+    }
+    let .Some(slot) = slot_of(mut s, a.at(1), .Stream)? else {
+        r.array(0)
+        return .Ok(())
+    }
+    if most == 0 {
+        r.null_array()
+        return .Ok(())
+    }
+    let x = s.streams[slot].below(from, false)
+    let y = std.num.max(s.streams[slot].below(to, true), x)
+    let n = if most < 0 { y - x } else { std.num.min(most.to_u64(), y - x) }
+    r.array(n)
+    for i in 0..n { push_entry(mut r, s.streams[slot].at(if rev { y - 1 - i } else { x + i })) }
+    .Ok(())
+}
+
+priv fn cmd_xrange(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { xrange(mut s, a, false, mut r) }
+
+priv fn cmd_xrevrange(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { xrange(mut s, a, true, mut r) }
+
+priv fn cmd_xdel(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let ids: Vec<Sid> = []
+    for i in 2..a.len() { ids.push(parse_sid(a.at(i), 0)?) }
+    let n: i64 = 0
+    if slot_of(mut s, a.at(1), .Stream)? is .Some(slot) {
+        for id in ids {
+            if s.streams[slot].find(id) is .Some(i) {
+                s.streams[slot].remove(i)
+                if id > s.streams[slot].max_deleted { s.streams[slot].max_deleted = id }
+                n += 1
+            }
+        }
+    }
+    if n > 0 {
+        changed(mut s, a.at(1))
+        notify(mut s, 't', "xdel", a.at(1))
+    }
+    r.int(n)
+    .Ok(())
+}
+
+priv fn cmd_xtrim(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !a.is(2, "maxlen") && !a.is(2, "minid") { return .Err(.Syntax) }
+    let t = Trim {}
+    if trim_args(s, a, 2, mut t)? != a.len() { return .Err(.Syntax) }
+    let n: u64 = 0
+    if slot_of(mut s, a.at(1), .Stream)? is .Some(slot) { n = trim(mut s, slot, t) }
+    if n > 0 {
+        changed(mut s, a.at(1))
+        notify(mut s, 't', "xtrim", a.at(1))
+    }
+    r.count(n)
+    .Ok(())
+}
+
+priv fn cmd_xsetid(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let id = parse_sid(a.at(2), 0)?
+    let .Some(slot) = slot_of(mut s, a.at(1), .Stream)? else { return .Err(.NoKey) }
+    let added: i64 = -1
+    let gone: Option<Sid> = .None
+    let i: u64 = 3
+    while i < a.len() {
+        if i + 1 == a.len() { return .Err(.Syntax) }
+        if a.is(i, "entriesadded") {
+            added = a.int(i + 1)?
+            if added < 0 { return .Err(.Msg("ERR entries_added must be positive")) }
+        } else if a.is(i, "maxdeletedid") {
+            gone = .Some(parse_sid(a.at(i + 1), 0)?)
+        } else {
+            return .Err(.Syntax)
+        }
+        i += 2
+    }
+    let n = s.streams[slot].len()
+    if n > 0 && id < s.streams[slot].at(n - 1).id { return .Err(.Msg("ERR The ID specified in XSETID is smaller than the target stream top item")) }
+    if added >= 0 && added.to_u64() < n { return .Err(.Msg("ERR The entries_added specified in XSETID is smaller than the target stream length")) }
+    if gone is .Some(x) && id < x { return .Err(.Msg("ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id")) }
+    s.streams[slot].last = id
+    if added >= 0 { s.streams[slot].added = added.to_u64() }
+    if gone is .Some(x) { s.streams[slot].max_deleted = x }
+    changed(mut s, a.at(1))
+    notify(mut s, 't', "xsetid", a.at(1))
+    r.ok()
+    .Ok(())
+}
+
+/// The streams and start ids `XREAD` and `XREADGROUP` name, with their `COUNT` and `BLOCK`.
+@derive(Copy)
+pub struct Reads {
+    count: u64 = 0
+    wait: i64 = -1
+    noack: bool = false
+    /// Where the keys start, and how many there are; the ids follow them.
+    at: u64 = 0
+    n: u64 = 0
+}
+
+priv fn read_args(a: Args, from: u64, group: bool) -> Result<Reads, Fail> {
+    let q = Reads {}
+    let i = from
+    while i < a.len() {
+        if a.is(i, "count") && i + 1 < a.len() {
+            q.count = std.num.max(a.int(i + 1)?, 0).to_u64()
+            i += 2
+        } else if a.is(i, "block") && i + 1 < a.len() {
+            let .Some(ms) = parse_int(a.at(i + 1)) else { return .Err(.Msg("ERR timeout is not an integer or out of range")) }
+            if ms < 0 { return .Err(.Msg("ERR timeout is negative")) }
+            q.wait = ms
+            i += 2
+        } else if group && a.is(i, "noack") {
+            q.noack = true
+            i += 1
+        } else if a.is(i, "streams") {
+            q.at = i + 1
+            q.n = (a.len() - q.at) / 2
+            if q.n == 0 || (a.len() - q.at) % 2 != 0 {
+                return .Err(.Msg("ERR Unbalanced '${lower_str(a.at(0))}' list of streams: for each stream key an ID or '${if group { ">" } else { "$$" }}' must be specified."))
+            }
+            return .Ok(move q)
+        } else {
+            return .Err(.Syntax)
+        }
+    }
+    .Err(.Syntax)
+}
+
+priv fn cmd_xread(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let q = read_args(a, 1, false)?
+    let from: Vec<Sid> = []
+    for j in 0..q.n {
+        let w = a.at(q.at + q.n + j)
+        let slot = slot_of(mut s, a.at(q.at + j), .Stream)?
+        if w.eq(b"$") {
+            from.push(match slot {
+                .Some(x) => s.streams[x].last,
+                .None => Sid {},
+            })
+        } else if w.eq(b">") {
+            return .Err(.Msg("ERR The > ID can be specified only when calling XREADGROUP using the GROUP <group> <consumer> option."))
+        } else {
+            from.push(parse_sid(w, 0)?)
+        }
+    }
+    let hits: Vec<(u64, u64, u64)> = []
+    for j in 0..q.n {
+        if slot_of(mut s, a.at(q.at + j), .Stream)? is .Some(slot) {
+            let x = s.streams[slot].below(from[j], true)
+            let n = s.streams[slot].len() - x
+            if q.count > 0 { n = std.num.min(n, q.count) }
+            if n > 0 { hits.push((j, x, n)) }
+        }
+    }
+    if hits.len() == 0 {
+        if q.wait < 0 {
+            r.null_array()
+            return .Ok(())
+        }
+        return .Err(.BlockAs(q.wait, fixed_start(a, q, from)))
+    }
+    if r.resp3 { r.map(hits.len()) } else { r.array(hits.len()) }
+    for h in hits {
+        let k = a.at(q.at + h.0)
+        if !r.resp3 { r.array(2) }
+        r.bulk(k)
+        r.array(h.2)
+        if slot_of(mut s, k, .Stream)? is .Some(slot) {
+            for i in h.1..h.1 + h.2 { push_entry(mut r, s.streams[slot].at(i)) }
+        }
+    }
+    .Ok(())
+}
+
+/// `XREAD` with each `$` replaced by the id it meant when the client blocked.
+priv fn fixed_start(a: Args, q: Reads, from: Vec<Sid>) -> Owned {
+    let o = Owned {}
+    for i in 0..q.at + q.n { o.push(a.at(i)) }
+    for id in from { o.push(id.show()) }
+    o
+}
+
+priv fn no_group(k: [u8], g: [u8], tail: str) -> Fail { .Msg("NOGROUP No such key '${lossy(k)}' or consumer group '${lossy(g)}'$tail") }
+
+/// The stream at `k` when it has group `g`.
+priv fn group_slot(mut s: State, k: [u8], g: [u8], tail: str) -> Result<u64, Fail> {
+    let .Some(slot) = slot_of(mut s, k, .Stream)? else { return .Err(no_group(k, g, tail)) }
+    if s.streams[slot].groups.get_view(g.to_vec()) is .None { return .Err(no_group(k, g, tail)) }
+    .Ok(slot)
+}
+
+/// Runs `f` on group `g`, which must exist.
+priv fn with_group<R>(mut st: Stream, g: [u8], f: |mut Group| -> R) -> Option<R> {
+    let name = g.to_vec()
+    let .Some(x) = st.groups.remove(name) else { return .None }
+    let out = f(mut x)
+    st.groups.insert(name, move x)
+    .Some(move out)
+}
+
+priv fn advance_group(mut st: Stream, g: [u8], id: Sid) {
+    let _ = with_group(mut st, g) { x => x.last = std.num.max(x.last, id) }
+}
+
+priv fn forget_pending(mut st: Stream, g: [u8], id: Sid) {
+    let _ = with_group(mut st, g) { x => x.pending.remove(id) is .Some(_) }
+}
+
+/// Notes that consumer `who` was seen, making it if it is new.
+priv fn seen(mut s: State, slot: u64, k: [u8], g: [u8], who: [u8]) {
+    let now = s.now
+    let fresh = with_group(mut s.streams[slot], g) { x =>
+        let new = x.consumers.get_view(who.to_vec()) is .None
+        x.consumers.insert(who.to_vec(), now)
+        new
+    } ?? false
+    if fresh {
+        s.dirty += 1
+        notify(mut s, 't', "xgroup-createconsumer", k)
+    }
+}
+
+/// Entries read by a group whose last id moves to `id`, or -1 when deletions make it unknowable.
+priv fn read_after(st: Stream, g: Group, id: Sid) -> i64 {
+    if g.read >= 0 && !st.holed(id) { g.read + 1 } else { estimate(st, id) }
+}
+
+/// How many entries were ever added up to `id`, when that can be told.
+priv fn estimate(st: Stream, id: Sid) -> i64 {
+    let n = st.len()
+    if st.added == 0 { return 0 }
+    if id == st.last || (n == 0 && id < st.last) { return st.added.to_i64() }
+    if id > st.last { return -1 }
+    let first = st.at(0).id
+    if st.max_deleted == NO_SID || st.max_deleted < first {
+        if id < first { return (st.added - n).to_i64() }
+        if id == first { return (st.added - n).to_i64() + 1 }
+    }
+    -1
+}
+
+priv fn cmd_xreadgroup(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if !a.is(1, "group") { return .Err(.Msg("ERR Missing GROUP option for XREADGROUP")) }
+    let g = a.at(2)
+    let who = a.at(3)
+    let q = read_args(a, 4, true)?
+    let slots: Vec<u64> = []
+    for j in 0..q.n { slots.push(group_slot(mut s, a.at(q.at + j), g, " in XREADGROUP with GROUP option")?) }
+    let fresh: Vec<bool> = []
+    let from: Vec<Sid> = []
+    for j in 0..q.n {
+        let w = a.at(q.at + q.n + j)
+        if w.eq(b"$") { return .Err(.Msg("ERR The $$ ID is meaningless in the context of XREADGROUP: you want to read the history of this consumer by specifying a proper ID, or use the > ID to get new messages. The $$ ID would just return an empty result set.")) }
+        fresh.push(w.eq(b">"))
+        from.push(if w.eq(b">") { Sid {} } else { parse_sid(w, 0)? })
+    }
+    // New entries are only sent when there are some; a consumer's history always is, even empty.
+    let hits: Vec<(u64, u64, u64)> = []
+    for j in 0..q.n {
+        if !fresh[j] {
+            hits.push((j, 0, 0))
+            continue
+        }
+        let last = with_group(mut s.streams[slots[j]], g) { x => x.last } ?? Sid {}
+        let x = s.streams[slots[j]].below(last, true)
+        let n = s.streams[slots[j]].len() - x
+        if q.count > 0 { n = std.num.min(n, q.count) }
+        if n > 0 { hits.push((j, x, n)) }
+    }
+    if hits.len() == 0 {
+        if q.wait >= 0 { return .Err(.Block(q.wait)) }
+        r.null_array()
+        return .Ok(())
+    }
+    if r.resp3 { r.map(hits.len()) } else { r.array(hits.len()) }
+    for h in hits {
+        let slot = slots[h.0]
+        seen(mut s, slot, a.at(q.at + h.0), g, who)
+        if !r.resp3 { r.array(2) }
+        r.bulk(a.at(q.at + h.0))
+        if fresh[h.0] { deliver(mut s, slot, a.at(q.at + h.0), g, who, h.1, h.2, q.noack, mut r) } else { history(mut s, slot, g, who, from[h.0], q.count, mut r) }
+    }
+    .Ok(())
+}
+
+/// Sends entries `x..x + n` to consumer `who` and remembers them as pending.
+priv fn deliver(mut s: State, slot: u64, k: [u8], g: [u8], who: [u8], x: u64, n: u64, noack: bool, mut r: Reply) {
+    r.array(n)
+    let now = s.now
+    for i in x..x + n {
+        let id = s.streams[slot].at(i).id
+        push_entry(mut r, s.streams[slot].at(i))
+        let .Some(group) = s.streams[slot].groups.remove(g.to_vec()) else { continue }
+        group.read = read_after(s.streams[slot], group, id)
+        group.last = id
+        if !noack {
+            group.pending.insert(id, Pending { who: who.to_vec(), at: now, times: 1 })
+        }
+        let read = group.read
+        s.streams[slot].groups.insert(g.to_vec(), move group)
+        if noack { continue }
+        rewrite(mut s, "XCLAIM", [k, g, who, b"0", id.show(), b"TIME", int_bytes(now), b"RETRYCOUNT", b"1", b"FORCE", b"JUSTID", b"LASTID", id.show()])
+        if i + 1 == x + n { rewrite(mut s, "XGROUP", [b"SETID", k, g, id.show(), b"ENTRIESREAD", int_bytes(read)]) }
+    }
+    if noack {
+        let y = s.streams[slot].at(x + n - 1).id
+        rewrite(mut s, "XGROUP", [b"SETID", k, g, y.show()])
+    }
+    s.dirty += n
+}
+
+/// Sends what `who` was given after `from` and has not acknowledged.
+priv fn history(mut s: State, slot: u64, g: [u8], who: [u8], from: Sid, count: u64, mut r: Reply) {
+    let ids: Vec<Sid> = with_group(mut s.streams[slot], g) { x =>
+        let out: Vec<Sid> = []
+        x.pending.for_each { id, p => if id > from && p.who.view_of().eq(who) && (count == 0 || out.len() < count) { out.push(id) } }
+        out
+    } ?? []
+    r.array(ids.len())
+    for id in ids {
+        match s.streams[slot].find(id) {
+            .Some(i) => push_entry(mut r, s.streams[slot].at(i)),
+            .None => {
+                // Deleted since it was delivered.
+                r.array(2)
+                push_sid(mut r, id)
+                r.null_array()
+            },
+        }
+    }
+}
+
+priv fn cmd_xack(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let ids: Vec<Sid> = []
+    for i in 3..a.len() { ids.push(parse_sid(a.at(i), 0)?) }
+    let n: u64 = 0
+    if slot_of(mut s, a.at(1), .Stream)? is .Some(slot) {
+        n = with_group(mut s.streams[slot], a.at(2)) { x =>
+            let gone: u64 = 0
+            for id in ids {
+                if x.pending.remove(id) is .Some(_) { gone += 1 }
+            }
+            gone
+        } ?? 0
+    }
+    s.dirty += n
+    r.count(n)
+    .Ok(())
+}
+
+priv fn cmd_xgroup(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let n = a.len()
+    if a.is(1, "help") && n == 2 {
+        help(mut r, "XGROUP", ["CREATE <key> <groupname> <id|$$> [option]", "    Create a new consumer group."])
+        return .Ok(())
+    }
+    let create = a.is(1, "create") && n >= 5
+    let setid = a.is(1, "setid") && n >= 5
+    let destroy = a.is(1, "destroy") && n == 4
+    let add = a.is(1, "createconsumer") && n == 5
+    let drop = a.is(1, "delconsumer") && n == 5
+    if !create && !setid && !destroy && !add && !drop { return sub_error(a, "XGROUP", ["create", "setid", "destroy", "createconsumer", "delconsumer"]) }
+    let k = a.at(2)
+    let g = a.at(3)
+    let mk = false
+    let read: i64 = -1
+    let i: u64 = 5
+    while (create || setid) && i < n {
+        if create && a.is(i, "mkstream") {
+            mk = true
+            i += 1
+        } else if a.is(i, "entriesread") && i + 1 < n {
+            read = a.int(i + 1)?
+            if read < -1 { return .Err(.Msg("ERR value for ENTRIESREAD must be positive or -1")) }
+            i += 2
+        } else {
+            return sub_error(a, "XGROUP", ["create", "setid"])
+        }
+    }
+    let found = slot_of(mut s, k, .Stream)?
+    if found is .None && !mk {
+        return .Err(.Msg("ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically."))
+    }
+    let id = Sid {}
+    if create || setid {
+        if a.at(4).eq(b"$") {
+            if found is .Some(x) { id = s.streams[x].last }
+        } else {
+            id = parse_sid(a.at(4), 0)?
+        }
+    }
+    let slot = slot_for(mut s, k, .Stream)?
+    let have = s.streams[slot].groups.get_view(g.to_vec()) is .Some(_)
+    if create {
+        if have { return .Err(.Msg("BUSYGROUP Consumer Group name already exists")) }
+        s.streams[slot].groups.insert(g.to_vec(), Group { last: id, read })
+        changed(mut s, k)
+        notify(mut s, 't', "xgroup-create", k)
+        r.ok()
+        return .Ok(())
+    }
+    if destroy {
+        let gone = s.streams[slot].groups.remove(g.to_vec()) is .Some(_)
+        if gone {
+            changed(mut s, k)
+            notify(mut s, 't', "xgroup-destroy", k)
+            signal(mut s, k)
+        }
+        r.flag(gone)
+        return .Ok(())
+    }
+    if !have { return .Err(.Msg("NOGROUP No such consumer group '${lossy(g)}' for key name '${lossy(k)}'")) }
+    if setid {
+        let _ = with_group(mut s.streams[slot], g) { x =>
+            x.last = id
+            x.read = read
+        }
+        changed(mut s, k)
+        notify(mut s, 't', "xgroup-setid", k)
+        r.ok()
+    } else if add {
+        let now = s.now
+        let fresh = with_group(mut s.streams[slot], g) { x =>
+            let new = x.consumers.get_view(a.at(4).to_vec()) is .None
+            if new { x.consumers.insert(a.at(4).to_vec(), now) }
+            new
+        } ?? false
+        if fresh {
+            changed(mut s, k)
+            notify(mut s, 't', "xgroup-createconsumer", k)
+        }
+        r.flag(fresh)
+    } else {
+        let lost = with_group(mut s.streams[slot], g) { x =>
+            if x.consumers.remove(a.at(4).to_vec()) is .None { return 0 }
+            let ids: Vec<Sid> = []
+            x.pending.for_each { id, p => if p.who.view_of().eq(a.at(4)) { ids.push(id) } }
+            for id in ids { let _ = x.pending.remove(id) }
+            ids.len()
+        } ?? 0
+        changed(mut s, k)
+        notify(mut s, 't', "xgroup-delconsumer", k)
+        r.count(lost)
+    }
+    .Ok(())
+}
+
+priv fn cmd_xpending(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let idle: i64 = 0
+    let at: u64 = 3
+    if a.len() > 4 && a.is(3, "idle") {
+        idle = a.int(4)?
+        at = 5
+    }
+    if a.len() != 3 && (a.len() < at + 3 || a.len() > at + 4) { return .Err(.Syntax) }
+    let slot = group_slot(mut s, a.at(1), a.at(2), "")?
+    let now = s.now
+    if a.len() == 3 {
+        let sum: (u64, Option<Sid>, Option<Sid>, Vec<(Vec<u8>, u64)>) = with_group(mut s.streams[slot], a.at(2)) { x =>
+            let first: Option<Sid> = .None
+            let last: Option<Sid> = .None
+            let per: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new()
+            x.pending.for_each { id, p =>
+                if first is .None { first = .Some(id) }
+                last = .Some(id)
+                let had: u64 = match per.get_view(p.who) {
+                    .Some(n) => n,
+                    .None => 0,
+                }
+                per.insert(p.who.clone(), had + 1)
+            }
+            let list: Vec<(Vec<u8>, u64)> = []
+            per.for_each { who, n => list.push((who.clone(), n)) }
+            (x.pending.len(), first, last, move list)
+        } ?? (0, .None, .None, [])
+        r.array(4)
+        r.count(sum.0)
+        match sum.1 {
+            .Some(id) => push_sid(mut r, id),
+            .None => r.null(),
+        }
+        match sum.2 {
+            .Some(id) => push_sid(mut r, id),
+            .None => r.null(),
+        }
+        if sum.3.len() == 0 { r.null_array() } else { r.array(sum.3.len()) }
+        for c in sum.3 {
+            r.array(2)
+            r.bulk(c.0)
+            r.text("${c.1}")
+        }
+        return .Ok(())
+    }
+    let from = sid_bound(a.at(at), false)?
+    let to = sid_bound(a.at(at + 1), true)?
+    let most = std.num.max(a.int(at + 2)?, 0).to_u64()
+    let only: Option<Vec<u8>> = if a.len() == at + 4 { .Some(a.at(at + 3).to_vec()) } else { .None }
+    let hits: Vec<(Sid, Vec<u8>, i64, u64)> = with_group(mut s.streams[slot], a.at(2)) { x =>
+        let out: Vec<(Sid, Vec<u8>, i64, u64)> = []
+        x.pending.for_each { id, p =>
+            let mine = match only {
+                .Some(w) => w == p.who,
+                .None => true,
+            }
+            if mine && id >= from && id <= to && now - p.at >= idle && out.len() < most { out.push((id, p.who.clone(), now - p.at, p.times)) }
+        }
+        out
+    } ?? []
+    r.array(hits.len())
+    for h in hits {
+        r.array(4)
+        push_sid(mut r, h.0)
+        r.bulk(h.1)
+        r.int(h.2)
+        r.count(h.3)
+    }
+    .Ok(())
+}
+
+/// How a claim rewrites the pending entries it takes.
+@derive(Copy)
+pub struct Claim {
+    idle: i64
+    /// When the new delivery counts from.
+    at: i64
+    /// The delivery count to set, or -1 to add one.
+    times: i64 = -1
+    force: bool = false
+    just_id: bool = false
+}
+
+/// Moves pending entry `id` to consumer `who`. Whether it was taken.
+priv fn claim(mut s: State, slot: u64, k: [u8], g: [u8], who: [u8], id: Sid, c: Claim) -> bool {
+    let exists = s.streams[slot].find(id) is .Some(_)
+    let now = s.now
+    let took = with_group(mut s.streams[slot], g) { x =>
+        let old = x.pending.remove(id)
+        let times: u64 = 0
+        match move old {
+            .Some(p) => {
+                if !exists { return false }
+                if now - p.at < c.idle {
+                    x.pending.insert(id, move p)
+                    return false
+                }
+                times = p.times
+            },
+            .None => if !c.force || !exists { return false },
+        }
+        let count = if c.times >= 0 { c.times.to_u64() } else if c.just_id { times } else { times + 1 }
+        x.pending.insert(id, Pending { who: who.to_vec(), at: c.at, times: count })
+        true
+    } ?? false
+    if took {
+        s.dirty += 1
+        rewrite(mut s, "XCLAIM", [k, g, who, b"0", id.show(), b"TIME", int_bytes(c.at), b"FORCE", b"JUSTID"])
+    }
+    took
+}
+
+priv fn push_claimed(s: State, slot: u64, ids: Vec<Sid>, just_id: bool, mut r: Reply) {
+    r.array(ids.len())
+    for id in ids {
+        if just_id { push_sid(mut r, id) } else if s.streams[slot].find(id) is .Some(i) { push_entry(mut r, s.streams[slot].at(i)) }
+    }
+}
+
+priv fn cmd_xclaim(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let found = slot_of(mut s, a.at(1), .Stream)?
+    let slot = group_slot(mut s, a.at(1), a.at(2), "")?
+    let _ = found
+    let .Some(idle) = parse_int(a.at(4)) else { return .Err(.Msg("ERR Invalid min-idle-time argument for XCLAIM")) }
+    let c = Claim { idle: std.num.max(idle, 0), at: s.now }
+    let ids: Vec<Sid> = []
+    let i: u64 = 5
+    while i < a.len() {
+        let .Ok(id) = parse_sid(a.at(i), 0) else { break }
+        ids.push(id)
+        i += 1
+    }
+    let last: Option<Sid> = .None
+    while i < a.len() {
+        if a.is(i, "force") {
+            c.force = true
+        } else if a.is(i, "justid") {
+            c.just_id = true
+        } else if a.is(i, "idle") && i + 1 < a.len() {
+            c.at = std.num.min(s.now - std.num.max(a.int(i + 1)?, 0), s.now)
+            i += 1
+        } else if a.is(i, "time") && i + 1 < a.len() {
+            c.at = std.num.min(a.int(i + 1)?, s.now)
+            i += 1
+        } else if a.is(i, "retrycount") && i + 1 < a.len() {
+            c.times = a.int(i + 1)?
+            if c.times < 0 { return .Err(.Msg("ERR Invalid RETRYCOUNT option argument for XCLAIM")) }
+            i += 1
+        } else if a.is(i, "lastid") && i + 1 < a.len() {
+            last = .Some(parse_sid(a.at(i + 1), 0)?)
+            i += 1
+        } else {
+            return .Err(.Msg("ERR Unrecognized XCLAIM option '${lossy(a.at(i))}'"))
+        }
+        i += 1
+    }
+    if ids.len() == 0 { return .Err(.Msg(BAD_SID)) }
+    if last is .Some(id) {
+        advance_group(mut s.streams[slot], a.at(2), id)
+    }
+    let took: Vec<Sid> = []
+    for id in ids {
+        if claim(mut s, slot, a.at(1), a.at(2), a.at(3), id, c) { took.push(id) }
+    }
+    if took.len() > 0 { seen(mut s, slot, a.at(1), a.at(2), a.at(3)) }
+    push_claimed(s, slot, took, c.just_id, mut r)
+    .Ok(())
+}
+
+priv fn cmd_xautoclaim(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let .Some(idle) = parse_int(a.at(4)) else { return .Err(.Msg("ERR Invalid min-idle-time argument for XAUTOCLAIM")) }
+    let from = sid_bound(a.at(5), false)?
+    let count: u64 = 100
+    let just = false
+    let i: u64 = 6
+    while i < a.len() {
+        if a.is(i, "count") && i + 1 < a.len() {
+            let n = a.int(i + 1)?
+            if n <= 0 { return .Err(.Msg("ERR COUNT must be > 0")) }
+            count = n.to_u64()
+            i += 2
+        } else if a.is(i, "justid") {
+            just = true
+            i += 1
+        } else {
+            return .Err(.Syntax)
+        }
+    }
+    let slot = group_slot(mut s, a.at(1), a.at(2), "")?
+    let c = Claim { idle: std.num.max(idle, 0), at: s.now, just_id: just }
+    // At most ten pending entries are looked at for each one asked for.
+    let seen_ids: Vec<Sid> = with_group(mut s.streams[slot], a.at(2)) { x =>
+        let out: Vec<Sid> = []
+        x.pending.for_each { id, _ => if id >= from && out.len() <= count * 10 { out.push(id) } }
+        out
+    } ?? []
+    seen(mut s, slot, a.at(1), a.at(2), a.at(3))
+    let took: Vec<Sid> = []
+    let gone: Vec<Sid> = []
+    let j: u64 = 0
+    while j < seen_ids.len() && j < count * 10 && took.len() + gone.len() < count {
+        let id = seen_ids[j]
+        if s.streams[slot].find(id) is .None {
+            forget_pending(mut s.streams[slot], a.at(2), id)
+            rewrite(mut s, "XACK", [a.at(1), a.at(2), id.show()])
+            s.dirty += 1
+            gone.push(id)
+        } else if claim(mut s, slot, a.at(1), a.at(2), a.at(3), id, c) {
+            took.push(id)
+        }
+        j += 1
+    }
+    r.array(3)
+    push_sid(mut r, if j < seen_ids.len() { seen_ids[j] } else { Sid {} })
+    push_claimed(s, slot, took, just, mut r)
+    r.array(gone.len())
+    for id in gone { push_sid(mut r, id) }
+    .Ok(())
+}
+
+/// Entries the group has yet to read, when that can be told.
+priv fn lag(st: Stream, g: Group) -> Option<i64> {
+    if st.added == 0 { return .Some(0) }
+    let read = if g.read >= 0 && !st.holed(g.last) { g.read } else { estimate(st, g.last) }
+    if read < 0 { .None } else { .Some(st.added.to_i64() - read) }
+}
+
+priv fn push_lag(mut r: Reply, n: Option<i64>) {
+    match n {
+        .Some(x) => r.int(x),
+        .None => r.null(),
+    }
+}
+
+priv fn cmd_xinfo(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let n = a.len()
+    let stream = a.is(1, "stream") && (n == 3 || n == 4 || n == 6)
+    let groups = a.is(1, "groups") && n == 3
+    let consumers = a.is(1, "consumers") && n == 4
+    if !stream && !groups && !consumers { return sub_error(a, "XINFO", ["stream", "groups", "consumers"]) }
+    let k = a.at(2)
+    let .Some(slot) = slot_of(mut s, k, .Stream)? else { return .Err(.NoKey) }
+    let now = s.now
+    if consumers {
+        if s.streams[slot].groups.get_view(a.at(3).to_vec()) is .None { return .Err(.Msg("NOGROUP No such consumer group '${lossy(a.at(3))}' for key name '${lossy(k)}'")) }
+        let rows: Vec<(Vec<u8>, u64, i64)> = with_group(mut s.streams[slot], a.at(3)) { g =>
+            let out: Vec<(Vec<u8>, u64, i64)> = []
+            g.consumers.for_each { who, at => out.push((who.clone(), pending_of(g, who), now - at)) }
+            out
+        } ?? []
+        r.array(rows.len())
+        for c in rows {
+            r.map(3)
+            r.text("name")
+            r.bulk(c.0)
+            r.text("pending")
+            r.count(c.1)
+            r.text("idle")
+            r.int(c.2)
+        }
+        return .Ok(())
+    }
+    let st = s.streams[slot]
+    if groups {
+        r.array(st.groups.len())
+        st.groups.for_each { name, g =>
+            r.map(6)
+            r.text("name")
+            r.bulk(name)
+            r.text("consumers")
+            r.count(g.consumers.len())
+            r.text("pending")
+            r.count(g.pending.len())
+            r.text("last-delivered-id")
+            push_sid(mut r, g.last)
+            r.text("entries-read")
+            if g.read < 0 { r.null() } else { r.int(g.read) }
+            r.text("lag")
+            push_lag(mut r, lag(st, g))
+        }
+        return .Ok(())
+    }
+    let full = n > 3
+    if full && !a.is(3, "full") { return .Err(.Syntax) }
+    let most: u64 = 10
+    if n == 6 {
+        if !a.is(4, "count") { return .Err(.Syntax) }
+        most = std.num.max(a.int(5)?, 0).to_u64()
+    }
+    // The radix tree isn't kept here: the figures are what Redis's would be with full nodes.
+    let nodes = (st.len() + s.node_max - 1) / s.node_max
+    r.map(if full { 9 } else { 10 })
+    r.text("length")
+    r.count(st.len())
+    r.text("radix-tree-keys")
+    r.count(nodes)
+    r.text("radix-tree-nodes")
+    r.count(nodes + 1)
+    r.text("last-generated-id")
+    push_sid(mut r, st.last)
+    r.text("max-deleted-entry-id")
+    push_sid(mut r, st.max_deleted)
+    r.text("entries-added")
+    r.count(st.added)
+    r.text("recorded-first-entry-id")
+    push_sid(mut r, if st.len() > 0 { st.at(0).id } else { Sid {} })
+    if !full {
+        r.text("groups")
+        r.count(st.groups.len())
+        r.text("first-entry")
+        if st.len() > 0 { push_entry(mut r, st.at(0)) } else { r.null() }
+        r.text("last-entry")
+        if st.len() > 0 { push_entry(mut r, st.at(st.len() - 1)) } else { r.null() }
+        return .Ok(())
+    }
+    r.text("entries")
+    let show = if most == 0 { st.len() } else { std.num.min(most, st.len()) }
+    r.array(show)
+    for i in 0..show { push_entry(mut r, st.at(i)) }
+    r.text("groups")
+    r.array(st.groups.len())
+    st.groups.for_each { name, g =>
+        r.map(7)
+        r.text("name")
+        r.bulk(name)
+        r.text("last-delivered-id")
+        push_sid(mut r, g.last)
+        r.text("entries-read")
+        if g.read < 0 { r.null() } else { r.int(g.read) }
+        r.text("lag")
+        push_lag(mut r, lag(st, g))
+        r.text("pel-count")
+        r.count(g.pending.len())
+        r.text("pel")
+        r.array(if most == 0 { g.pending.len() } else { std.num.min(most, g.pending.len()) })
+        let sent: u64 = 0
+        g.pending.for_each { id, p =>
+            if most == 0 || sent < most {
+                sent += 1
+                r.array(4)
+                push_sid(mut r, id)
+                r.bulk(p.who)
+                r.int(p.at)
+                r.count(p.times)
+            }
+        }
+        r.text("consumers")
+        r.array(g.consumers.len())
+        g.consumers.for_each { who, at =>
+            let mine = pending_of(g, who)
+            r.map(4)
+            r.text("name")
+            r.bulk(who)
+            r.text("seen-time")
+            r.int(at)
+            r.text("pel-count")
+            r.count(mine)
+            r.text("pel")
+            r.array(if most == 0 { mine } else { std.num.min(most, mine) })
+            let out: u64 = 0
+            g.pending.for_each { id, p =>
+                if p.who == who && (most == 0 || out < most) {
+                    out += 1
+                    r.array(3)
+                    push_sid(mut r, id)
+                    r.int(p.at)
+                    r.count(p.times)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn pending_of(g: Group, who: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    g.pending.for_each { _, p => if p.who == who { n += 1 } }
+    n
+}

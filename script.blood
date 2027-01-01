@@ -1,0 +1,267 @@
+namespace bredis
+
+// shortcut: a script may run this many steps, about five seconds' work, and is then ended, keeping
+// what it wrote so far; add SCRIPT KILL and a busy reply if scripts need longer
+const SCRIPT_STEPS: u64 = 2500000000
+
+/// Runs `redis.call` on the server state a script was started on.
+priv layer ScriptHost(s: view std.sync.Shared<std.sync.Mutex<State>>): lua.Host needs { lua.Host } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> {
+        if name == "__sha1hex" {
+            let text: [u8] = if args.len() > 0 { lua.Value.as_bytes_view(args[0]) ?? [] } else { [] }
+            return [lua.Value.from_str(std.enc.hex_str(std.crypto.sha1(text)))]
+        }
+        [std.sync.Shared.with_mutex(s) { st => script_call(mut st, args) }]
+    }
+    fn print(_line: str) {}
+}
+
+/// A loaded script. The interpreter doesn't tell the line of an error, which is only known when
+/// there is just one: `line` is `:1` then, and empty otherwise.
+struct Script {
+    chunk: lua.Chunk
+    line: str
+}
+
+priv fn lua_error(why: str) -> lua.Value { .Table([lua.Entry { key: lua.Value.from_str("err"), value: lua.Value.from_str(why) }]) }
+
+/// One command from a script, its reply as a Lua value.
+priv fn script_call(mut s: State, args: [lua.Value]) -> lua.Value needs { lua.Host } {
+    if args.len() == 0 { return lua_error("ERR Please specify at least one argument for this redis lib call") }
+    let o = Owned {}
+    for v in args {
+        match v {
+            .Str(b) => o.push(b),
+            .Num(x) => o.push(if x == x.trunc() && x.abs() < 1.0e15 { int_bytes(x.to_i64()) } else { g17_bytes(x) }),
+            _ => return lua_error("ERR Lua redis lib command arguments must be strings or integers"),
+        }
+    }
+    let a = o.args()
+    let .Some(i) = s.commands.find(a.at(0)) else { return lua_error("ERR Unknown Redis command called from script") }
+    let flags = s.commands.specs[i].flags
+    if !arity_ok(s.commands.specs[i].arity, a.len()) { return lua_error("ERR Wrong number of args calling Redis command from script") }
+    if flags & F_NOSCRIPT != 0 { return lua_error("ERR This Redis command is not allowed from script") }
+    if flags & F_WRITE != 0 {
+        if s.script_ro { return lua_error("ERR Write commands are not allowed from read-only scripts.") }
+        if s.refuse.len() > 0 { return lua_error(s.refuse) }
+    }
+    if s.monitors > 0 && flags & F_ADMIN == 0 { feed_monitors(mut s, a) }
+    let r = Reply { buf: std.bytes.Bytes.new() }
+    call(mut s, i, a, mut r)
+    let at: u64 = 0
+    to_lua(r.buf.view_of(), mut at)
+}
+
+priv fn g17_bytes(x: f64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_g17(mut b, x)
+    b.view_of().to_vec()
+}
+
+/// The reply at `at` in `b`, which this server wrote, as Redis shows replies to scripts.
+priv fn to_lua(b: [u8], mut at: u64) -> lua.Value {
+    let eol = std.bytes.find_byte(b, at, b.len(), '\r')
+    let kind = b[at]
+    let line = b[at + 1..eol]
+    at = eol + 2
+    match kind {
+        '+' => .Table([lua.Entry { key: lua.Value.from_str("ok"), value: .Str(line.to_vec()) }]),
+        '-' => .Table([lua.Entry { key: lua.Value.from_str("err"), value: .Str(line.to_vec()) }]),
+        ':' => .Num((parse_int(line) ?? 0).to_f64()),
+        '$' => {
+            let n = parse_int(line) ?? -1
+            if n < 0 { return .Bool(false) }
+            let from = at
+            at += n.to_u64() + 2
+            .Str(b[from..from + n.to_u64()].to_vec())
+        },
+        _ => {
+            let n = parse_int(line) ?? -1
+            if n < 0 { return .Bool(false) }
+            let out: Vec<lua.Entry> = []
+            for i in 0..n.to_u64() { out.push(lua.Entry { key: .Num((i + 1).to_f64()), value: to_lua(b, mut at) }) }
+            .Table(move out)
+        },
+    }
+}
+
+/// Writes a script's result as Redis converts it: numbers lose their fraction, arrays end at
+/// their first nil, and tables with `err` or `ok` become errors and statuses.
+priv fn from_lua(v: lua.Value, mut r: Reply) {
+    match v {
+        .Nil | .Function => r.null(),
+        .Bool(b) => if b { r.int(1) } else { r.null() },
+        .Num(x) => r.int(if x.is_nan() { -9223372036854775808 } else { x.trunc().to_i64() }),
+        .Str(b) => r.bulk(b),
+        .Table(items) => {
+            if lua.Value.get_view(v, "err") is .Some(e) {
+                r.err(lossy(lua.Value.as_bytes_view(e) ?? []))
+                return
+            }
+            if lua.Value.get_view(v, "ok") is .Some(e) {
+                r.status(lossy(lua.Value.as_bytes_view(e) ?? []))
+                return
+            }
+            let place: Vec<u64> = Vec.filled(items.len() + 1, 0)
+            for i in 0..items.len() {
+                if items[i].key is .Num(k) {
+                    if k >= 1.0 && k <= items.len().to_f64() && k == k.trunc() && !(items[i].value is .Nil) { place[k.to_u64() - 1] = i + 1 }
+                }
+            }
+            let n: u64 = 0
+            while place[n] != 0 { n += 1 }
+            r.array(n)
+            for i in 0..n { from_lua(items[place[i] - 1].value, mut r) }
+        },
+    }
+}
+
+priv fn new_vm(s: State) -> lua.Vm fails { lua.Error } {
+    let vm = lua.Vm.with_hash_key(s.key, lua.Limits { max_steps: SCRIPT_STEPS, max_mem_bytes: 1 << 30, max_tables: 1 << 24 })?
+    vm.register_fn("__call")?
+    vm.register_fn("__sha1hex")?
+    let _ = vm.eval(PRELUDE)?
+    vm
+}
+
+/// A syntax error without the interpreter's own name for the script.
+priv fn syntax_text(m: str) -> str { if m.starts_with("[string]:") { m[9..m.len()].clone() } else { m.clone() } }
+
+/// Compiles `src` and keeps it under its SHA-1, which it gives back.
+priv fn load_script(mut s: State, src: [u8]) -> Result<str, Fail> {
+    let sha = std.enc.hex_str(std.crypto.sha1(src))
+    if s.scripts.get_view_str(sha) is .Some(_) { return .Ok(sha) }
+    let bad = try {
+        // On its own first, so the wrapping below can't be closed early.
+        let _ = lua.compile(src)?
+        let whole = b"return __run(function() ".to_vec()
+        whole.push_bytes(src)
+        whole.push_str("\nend)")
+        s.scripts.insert(sha.clone(), Script { chunk: lua.compile(whole)?, line: if std.bytes.find_byte(src, 0, src.len(), '\n') < src.len() { "" } else { ":1" } })
+        ""
+    } catch { e => "ERR Error compiling script (new function): user_script:${syntax_text(e.message)}" }
+    if bad.len() > 0 { .Err(.Msg(bad)) } else { .Ok(sha) }
+}
+
+/// What a finished script left: its value, or its error when that isn't empty.
+pub struct Outcome {
+    value: lua.Value = .Nil
+    error: str = ""
+}
+
+priv fn hosted(mut vm: lua.Vm, chunk: lua.Chunk, s: std.sync.Shared<std.sync.Mutex<State>>) -> lua.Value needs { lua.Host } fails { lua.Error } {
+    provide { ScriptHost(s) } { vm.run_with_host(chunk)? }
+}
+
+/// Runs the script `sha` with its keys and arguments from word 3 on.
+priv fn run_script(mut s: State, a: Args, sha: str, keys: u64) -> Outcome needs { lua.Host } {
+    let vm = std.mem.replace(mut s.vm, .None)
+    let script = match s.scripts.remove(sha) {
+        .Some(c) => c,
+        .None => return Outcome { error: "NOSCRIPT No matching script. Please use EVAL." },
+    }
+    let out = Outcome {}
+    try {
+        let vm = match move vm {
+            .Some(x) => x,
+            .None => new_vm(s)?,
+        }
+        vm.set_global("KEYS", list_of(a, 3, 3 + keys))?
+        vm.set_global("ARGV", list_of(a, 3 + keys, a.len()))?
+        // The script's host needs the state for itself, so it is lent out whole.
+        let husk = State.husk(s.key)
+        let shared = std.sync.Shared.new_mutex(std.mem.replace(mut s, move husk))
+        let got: Result<lua.Value, str> = try {
+            .Ok(hosted(mut vm, script.chunk, shared)?)
+        } catch { e => .Err(e.message.clone()) }
+        match move std.sync.Shared.try_unwrap_mutex(move shared) {
+            .Ok(back) => { let _ = std.mem.replace(mut s, move back) },
+            .Err(held) => {
+                std.sync.Shared.release_mutex(move held)
+                assert false
+            },
+        }
+        vm.collect()
+        s.vm = .Some(move vm)
+        match move got {
+            .Ok(v) => finish(v, script.line, mut out),
+            .Err(e) => out.error = "ERR $e",
+        }
+    } catch { e => out.error = "ERR ${e.message}" }
+    if out.error.len() > 0 { out.error = "${out.error} script: $sha, on @user_script${script.line}." }
+    s.scripts.insert(sha.clone(), move script)
+    out
+}
+
+/// Reads `__run`'s answer: whether the script returned, and its value or error.
+priv fn finish(v: lua.Value, line: str, mut out: Outcome) {
+    let .Table(parts) = v else { return }
+    let fine = false
+    let raised = false
+    for p in parts {
+        if p.key == .Num(1.0) { fine = p.value == .Bool(true) }
+        if p.key == .Num(3.0) { raised = true }
+        if p.key == .Num(2.0) { out.value = p.value.clone() }
+    }
+    if fine { return }
+    let text = lossy(lua.Value.as_bytes_view(out.value) ?? [])
+    out.error = if raised { text } else { "ERR user_script$line: $text" }
+}
+
+priv fn list_of(a: Args, from: u64, to: u64) -> lua.Value {
+    let out: Vec<lua.Entry> = []
+    for i in from..to { out.push(lua.Entry { key: .Num((i - from + 1).to_f64()), value: .Str(a.at(i).to_vec()) }) }
+    .Table(move out)
+}
+
+priv fn eval(mut s: State, a: Args, by_sha: bool, read_only: bool, mut r: Reply) -> Result<(), Fail> needs { lua.Host } {
+    // Before the commands the script runs, not after.
+    if s.monitors > 0 { feed_monitors(mut s, a) }
+    let keys = a.int(2)?
+    if keys < 0 { return .Err(.Msg("ERR Number of keys can't be negative")) }
+    if keys.to_u64() > a.len() - 3 { return .Err(.Msg("ERR Number of keys can't be greater than number of args")) }
+    let sha = if by_sha { lower_str(a.at(1)) } else { load_script(mut s, a.at(1))? }
+    if s.scripts.get_view_str(sha) is .None { return .Err(.Msg("NOSCRIPT No matching script. Please use EVAL.")) }
+    let db = s.clients[s.cid].db
+    let was = s.in_script
+    let logged = std.mem.take(mut s.aof)
+    s.in_script = true
+    s.script_ro = read_only
+    let out = run_script(mut s, a, sha, keys.to_u64())
+    s.in_script = was
+    s.script_ro = false
+    wrap_log(mut s, move logged)
+    // A script's SELECT is its own.
+    s.clients[s.cid].db = db
+    s.cur = db
+    if out.error.len() > 0 { return .Err(.Msg(out.error.clone())) }
+    from_lua(out.value, mut r)
+    .Ok(())
+}
+
+priv fn cmd_eval(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> needs { lua.Host } { eval(mut s, a, false, false, mut r) }
+
+priv fn cmd_evalsha(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> needs { lua.Host } { eval(mut s, a, true, false, mut r) }
+
+priv fn cmd_eval_ro(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> needs { lua.Host } { eval(mut s, a, false, true, mut r) }
+
+priv fn cmd_evalsha_ro(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> needs { lua.Host } { eval(mut s, a, true, true, mut r) }
+
+priv fn cmd_script(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.is(1, "load") && a.len() == 3 {
+        r.text(load_script(mut s, a.at(2))?)
+    } else if a.is(1, "exists") && a.len() > 2 {
+        r.array(a.len() - 2)
+        for i in 2..a.len() { r.flag(s.scripts.get_view_str(lower_str(a.at(i))) is .Some(_)) }
+    } else if a.is(1, "flush") && a.len() <= 3 {
+        if a.len() == 3 && !a.is(2, "sync") && !a.is(2, "async") { return .Err(.Msg("ERR SCRIPT FLUSH only support SYNC|ASYNC option")) }
+        s.scripts = Map.new()
+        s.vm = .None
+        r.ok()
+    } else if a.is(1, "kill") && a.len() == 2 {
+        return .Err(.Msg("NOTBUSY No scripts in execution right now."))
+    } else {
+        return sub_error(a, "SCRIPT", ["load", "exists", "flush", "kill"])
+    }
+    .Ok(())
+}

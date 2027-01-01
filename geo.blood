@@ -1,0 +1,342 @@
+namespace bredis
+
+priv const LAT_MAX: f64 = 85.05112878
+priv const EARTH: f64 = 6372797.560856
+
+@derive(Copy)
+pub struct Spot {
+    lon: f64
+    lat: f64
+}
+
+/// Spreads the low 32 bits of `x` over the even bits.
+priv fn spread(x: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..32u64 { out |= ((x >> i) & 1) << (i * 2) }
+    out
+}
+
+priv fn gather(x: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..32u64 { out |= ((x >> (i * 2)) & 1) << i }
+    out
+}
+
+/// The 52-bit interleaved cell of `p`, with latitudes running to `lat_max`.
+priv fn geo_cell(p: Spot, lat_max: f64) -> u64 {
+    let y = ((p.lat + lat_max) / (lat_max * 2.0) * 67108864.0).to_u64()
+    let x = ((p.lon + 180.0) / 360.0 * 67108864.0).to_u64()
+    spread(y) | (spread(x) << 1)
+}
+
+/// The middle of cell `bits`.
+priv fn geo_spot(bits: u64) -> Spot {
+    let y = gather(bits).to_f64()
+    let x = gather(bits >> 1).to_f64()
+    let lat_lo = -LAT_MAX + y / 67108864.0 * (LAT_MAX * 2.0)
+    let lat_hi = -LAT_MAX + (y + 1.0) / 67108864.0 * (LAT_MAX * 2.0)
+    let lon_lo = -180.0 + x / 67108864.0 * 360.0
+    let lon_hi = -180.0 + (x + 1.0) / 67108864.0 * 360.0
+    Spot { lon: std.f64.clamp((lon_lo + lon_hi) / 2.0, -180.0, 180.0), lat: std.f64.clamp((lat_lo + lat_hi) / 2.0, -LAT_MAX, LAT_MAX) }
+}
+
+priv fn rad(x: f64) -> f64 { x * (std.f64.PI / 180.0) }
+
+priv fn lat_metres(a: f64, b: f64) -> f64 { EARTH * (rad(b) - rad(a)).abs() }
+
+priv fn metres(a: Spot, b: Spot) -> f64 {
+    let v = ((rad(b.lon) - rad(a.lon)) / 2.0).sin()
+    if v == 0.0 { return lat_metres(a.lat, b.lat) }
+    let u = ((rad(b.lat) - rad(a.lat)) / 2.0).sin()
+    let x = u * u + rad(a.lat).cos() * rad(b.lat).cos() * v * v
+    2.0 * EARTH * x.sqrt().asin()
+}
+
+priv fn unit(a: Args, i: u64) -> Result<f64, Fail> {
+    if a.is(i, "m") {
+        .Ok(1.0)
+    } else if a.is(i, "km") {
+        .Ok(1000.0)
+    } else if a.is(i, "ft") {
+        .Ok(0.3048)
+    } else if a.is(i, "mi") {
+        .Ok(1609.34)
+    } else {
+        .Err(.Msg("ERR unsupported unit provided. please use M, KM, FT, MI"))
+    }
+}
+
+priv fn spot_args(a: Args, i: u64) -> Result<Spot, Fail> {
+    let p = Spot { lon: a.float(i)?, lat: a.float(i + 1)? }
+    if p.lon < -180.0 || p.lon > 180.0 || p.lat < -LAT_MAX || p.lat > LAT_MAX {
+        return .Err(.Msg("ERR invalid longitude,latitude pair ${std.text.fmt_f64_fixed(p.lon, 6)},${std.text.fmt_f64_fixed(p.lat, 6)}"))
+    }
+    .Ok(p)
+}
+
+priv fn cmd_geoadd(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let i: u64 = 2
+    let o = Owned {}
+    o.push("ZADD")
+    o.push(a.at(1))
+    while i < a.len() && (a.is(i, "nx") || a.is(i, "xx") || a.is(i, "ch")) {
+        o.push(a.at(i))
+        i += 1
+    }
+    if i == a.len() || (a.len() - i) % 3 != 0 { return .Err(.Syntax) }
+    while i < a.len() {
+        o.push(int_bytes(geo_cell(spot_args(a, i)?, LAT_MAX).to_i64()))
+        o.push(a.at(i + 2))
+        i += 3
+    }
+    cmd_zadd(mut s, o.args(), mut r)
+}
+
+priv fn spot_of(s: State, slot: Option<u64>, m: [u8]) -> Option<Spot> {
+    let .Some(z) = slot else { return .None }
+    let .Some(x) = s.zsets[z].score(m) else { return .None }
+    .Some(geo_spot(x.to_u64()))
+}
+
+priv fn push_metres(mut r: Reply, x: f64) { r.text(std.text.fmt_f64_fixed(x, 4)) }
+
+priv fn push_spot(mut r: Reply, p: Spot) {
+    r.array(2)
+    if r.resp3 {
+        r.buf.push_byte(',')
+        r.buf.push_bytes(human_float(p.lon))
+        r.buf.push_str("\r\n,")
+        r.buf.push_bytes(human_float(p.lat))
+        r.buf.push_str("\r\n")
+        return
+    }
+    r.bulk(human_float(p.lon))
+    r.bulk(human_float(p.lat))
+}
+
+priv fn cmd_geopos(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let slot = slot_of(mut s, a.at(1), .ZSet)?
+    r.array(a.len() - 2)
+    for i in 2..a.len() {
+        match spot_of(s, slot, a.at(i)) {
+            .Some(p) => push_spot(mut r, p),
+            .None => r.null_array(),
+        }
+    }
+    .Ok(())
+}
+
+priv fn cmd_geohash(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let slot = slot_of(mut s, a.at(1), .ZSet)?
+    let letters = "0123456789bcdefghjkmnpqrstuvwxyz"
+    r.array(a.len() - 2)
+    for i in 2..a.len() {
+        let .Some(p) = spot_of(s, slot, a.at(i)) else {
+            r.null()
+            continue
+        }
+        // Standard geohashes run latitudes to 90.
+        let bits = geo_cell(p, 90.0)
+        let out: Vec<u8> = []
+        for j in 0..11u64 { out.push(letters.byte(if j == 10 { 0 } else { (bits >> (47 - j * 5)) & 31 })) }
+        r.bulk(out)
+    }
+    .Ok(())
+}
+
+priv fn cmd_geodist(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if a.len() > 5 { return .Err(.Syntax) }
+    let per = if a.len() == 5 { unit(a, 4)? } else { 1.0 }
+    let slot = slot_of(mut s, a.at(1), .ZSet)?
+    let x = spot_of(s, slot, a.at(2))
+    let y = spot_of(s, slot, a.at(3))
+    if x is .Some(p) {
+        if y is .Some(q) {
+            push_metres(mut r, metres(p, q) / per)
+            return .Ok(())
+        }
+    }
+    r.null()
+    .Ok(())
+}
+
+/// What a radius or box query asks for.
+pub struct GeoQuery {
+    center: Option<Spot> = .None
+    /// Metres; a box has `box_w` and `box_h` instead.
+    radius: f64 = -1.0
+    box_w: f64 = -1.0
+    box_h: f64 = -1.0
+    per: f64 = 1.0
+    dist: bool = false
+    hash: bool = false
+    coord: bool = false
+    sort: i64 = 0
+    count: u64 = 0
+    any: bool = false
+    store: Option<Vec<u8>> = .None
+    store_dist: bool = false
+}
+
+pub struct GeoHit {
+    m: Vec<u8>
+    at: Spot
+    d: f64
+    bits: f64
+}
+
+/// Reads the options from word `i`. `old` is the `GEORADIUS` family, which takes its shape from
+/// fixed words and may store.
+priv fn geo_options(mut s: State, a: Args, from: u64, slot: Option<u64>, old: bool, read_only: bool, storing: bool, mut q: GeoQuery) -> Result<(), Fail> {
+    let i = from
+    while i < a.len() {
+        if a.is(i, "withdist") && !storing {
+            q.dist = true
+        } else if a.is(i, "withhash") && !storing {
+            q.hash = true
+        } else if a.is(i, "withcoord") && !storing {
+            q.coord = true
+        } else if a.is(i, "any") {
+            q.any = true
+        } else if a.is(i, "asc") {
+            q.sort = 1
+        } else if a.is(i, "desc") {
+            q.sort = -1
+        } else if a.is(i, "count") && i + 1 < a.len() {
+            let n = a.int(i + 1)?
+            if n <= 0 { return .Err(.Msg("ERR COUNT must be > 0")) }
+            q.count = n.to_u64()
+            i += 1
+        } else if old && !read_only && (a.is(i, "store") || a.is(i, "storedist")) && i + 1 < a.len() {
+            q.store = .Some(a.at(i + 1).to_vec())
+            q.store_dist = a.is(i, "storedist")
+            i += 1
+        } else if !old && a.is(i, "frommember") && i + 1 < a.len() && q.center is .None {
+            q.center = .Some(member_spot(s, slot, a.at(i + 1))?)
+            i += 1
+        } else if !old && a.is(i, "fromlonlat") && i + 2 < a.len() && q.center is .None {
+            q.center = .Some(spot_args(a, i + 1)?)
+            i += 2
+        } else if !old && a.is(i, "byradius") && i + 2 < a.len() && q.radius < 0.0 && q.box_w < 0.0 {
+            q.radius = radius(a, i + 1, "ERR need numeric radius", "ERR radius cannot be negative")?
+            q.per = unit(a, i + 2)?
+            i += 2
+        } else if !old && a.is(i, "bybox") && i + 3 < a.len() && q.radius < 0.0 && q.box_w < 0.0 {
+            q.box_w = radius(a, i + 1, "ERR need numeric width", "ERR height or width cannot be negative")?
+            q.box_h = radius(a, i + 2, "ERR need numeric height", "ERR height or width cannot be negative")?
+            q.per = unit(a, i + 3)?
+            i += 3
+        } else if !old && storing && a.is(i, "storedist") {
+            q.store_dist = true
+        } else {
+            return .Err(.Syntax)
+        }
+        i += 1
+    }
+    let cmd = lower_str(a.at(0))
+    if q.store is .Some(_) && !storing && (q.dist || q.hash || q.coord) {
+        return .Err(.Msg("ERR STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORD options"))
+    }
+    if !old && q.center is .None && !(slot is .None) { return .Err(.Msg("ERR exactly one of FROMMEMBER or FROMLONLAT can be specified for $cmd")) }
+    if !old && q.radius < 0.0 && q.box_w < 0.0 { return .Err(.Msg("ERR exactly one of BYRADIUS and BYBOX can be specified for $cmd")) }
+    if q.any && q.count == 0 { return .Err(.Msg("ERR the ANY argument requires COUNT argument")) }
+    if q.count > 0 && q.sort == 0 && !q.any { q.sort = 1 }
+    .Ok(())
+}
+
+priv fn radius(a: Args, i: u64, bad: str, negative: str) -> Result<f64, Fail> {
+    let .Some(x) = parse_float(a.at(i)) else { return .Err(.Msg(bad.clone())) }
+    if x < 0.0 { return .Err(.Msg(negative.clone())) }
+    .Ok(x)
+}
+
+priv fn member_spot(s: State, slot: Option<u64>, m: [u8]) -> Result<Spot, Fail> {
+    if slot is .None { return .Ok(Spot { lon: 0.0, lat: 0.0 }) }
+    match spot_of(s, slot, m) {
+        .Some(p) => .Ok(p),
+        .None => .Err(.Msg("ERR could not decode requested zset member")),
+    }
+}
+
+/// The members `q` matches, sorted and cut as it asks.
+priv fn geo_find(s: State, slot: Option<u64>, q: GeoQuery) -> Vec<GeoHit> {
+    let hits: Vec<GeoHit> = []
+    let center = q.center ?? Spot { lon: 0.0, lat: 0.0 }
+    let per = q.per
+    if slot is .Some(z) {
+        // shortcut: measures every member; walk only the nearby cells once sets reach ~100k points
+        s.zsets[z].walk(0, s.zsets[z].len(), false) { m, bits =>
+            let p = geo_spot(bits.to_u64())
+            let inside = if q.radius >= 0.0 {
+                metres(center, p) <= q.radius * per
+            } else {
+                lat_metres(p.lat, center.lat) <= q.box_h * per / 2.0 && metres(Spot { lon: p.lon, lat: p.lat }, Spot { lon: center.lon, lat: p.lat }) <= q.box_w * per / 2.0
+            }
+            if inside && !(q.any && hits.len() >= q.count) { hits.push(GeoHit { m: m.to_vec(), at: p, d: metres(center, p), bits }) }
+        }
+    }
+    if q.sort != 0 {
+        hits.sort_by { x, y =>
+            let c = if x.d < y.d { Ordering.Less } else if x.d > y.d { Ordering.Greater } else { Ordering.Equal }
+            if q.sort > 0 { c } else { c.reverse() }
+        }
+    }
+    if q.count > 0 { hits.truncate(q.count) }
+    hits
+}
+
+priv fn geo_answer(mut s: State, slot: Option<u64>, q: GeoQuery, mut r: Reply) -> Result<(), Fail> {
+    let hits = geo_find(s, slot, q)
+    let per = q.per
+    if q.store is .Some(dest) {
+        let items: Vec<(Vec<u8>, f64)> = []
+        for h in hits { items.push((h.m.clone(), if q.store_dist { h.d / per } else { h.bits })) }
+        return store_zset(mut s, dest, items, "geosearchstore", mut r)
+    }
+    let extra: u64 = (if q.dist { 1 } else { 0 }) + (if q.hash { 1 } else { 0 }) + (if q.coord { 1 } else { 0 })
+    r.array(hits.len())
+    for h in hits {
+        if extra > 0 { r.array(extra + 1) }
+        r.bulk(h.m)
+        if q.dist { push_metres(mut r, h.d / per) }
+        if q.hash { r.int(h.bits.to_i64()) }
+        if q.coord { push_spot(mut r, h.at) }
+    }
+    .Ok(())
+}
+
+priv fn cmd_geosearch(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let slot = slot_of(mut s, a.at(1), .ZSet)?
+    let q = GeoQuery {}
+    geo_options(mut s, a, 2, slot, false, true, false, mut q)?
+    geo_answer(mut s, slot, q, mut r)
+}
+
+priv fn cmd_geosearchstore(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    let slot = slot_of(mut s, a.at(2), .ZSet)?
+    let q = GeoQuery { store: .Some(a.at(1).to_vec()) }
+    geo_options(mut s, a, 3, slot, false, false, true, mut q)?
+    geo_answer(mut s, slot, q, mut r)
+}
+
+priv fn georadius(mut s: State, a: Args, read_only: bool, mut r: Reply) -> Result<(), Fail> {
+    let slot = slot_of(mut s, a.at(1), .ZSet)?
+    let q = GeoQuery { center: .Some(spot_args(a, 2)?), radius: radius(a, 4, "ERR need numeric radius", "ERR radius cannot be negative")?, per: unit(a, 5)? }
+    geo_options(mut s, a, 6, slot, true, read_only, false, mut q)?
+    geo_answer(mut s, slot, q, mut r)
+}
+
+priv fn georadius_member(mut s: State, a: Args, read_only: bool, mut r: Reply) -> Result<(), Fail> {
+    let slot = slot_of(mut s, a.at(1), .ZSet)?
+    let q = GeoQuery { center: .Some(member_spot(s, slot, a.at(2))?), radius: radius(a, 3, "ERR need numeric radius", "ERR radius cannot be negative")?, per: unit(a, 4)? }
+    geo_options(mut s, a, 5, slot, true, read_only, false, mut q)?
+    geo_answer(mut s, slot, q, mut r)
+}
+
+priv fn cmd_georadius(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { georadius(mut s, a, false, mut r) }
+
+priv fn cmd_georadius_ro(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { georadius(mut s, a, true, mut r) }
+
+priv fn cmd_georadiusbymember(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { georadius_member(mut s, a, false, mut r) }
+
+priv fn cmd_georadiusbymember_ro(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> { georadius_member(mut s, a, true, mut r) }
