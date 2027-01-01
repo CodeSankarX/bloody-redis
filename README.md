@@ -69,7 +69,8 @@ Memory for the same data, the whole process:
 Small collections are packed in Redis's own listpack and intset layouts, up to the same limits
 (`hash-max-listpack-entries` and the like). Keys, and the entries of larger collections, keep name and
 value together in one record, on a page of records of that size; a collection of up to about 1 kB is in
-its key's record too. Memory freed by deleting is used again but hardly returned to the system.
+its key's record too. Memory freed by deleting goes back to the system within about
+20 seconds on macOS.
 
 ## What is missing
 

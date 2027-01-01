@@ -190,6 +190,16 @@ priv fn Store.widen(mut t: Store) {
     }
 }
 
+/// Halves the parts of `index`, leaving them at most a quarter full.
+priv fn Store.narrow(mut t: Store) {
+    let half = t.index.len() / 2
+    let upper: Vec<Vec<u64>> = []
+    for _ in 0..half { upper.push(t.index.try_pop() ?? []) }
+    for part in upper {
+        for x in part { if x != 0 { t.enter(x) } }
+    }
+}
+
 /// Puts a record on its shelf: where that is.
 priv fn Store.shelve(mut t: Store, x: [u8]) -> u64 {
     let shelf = shelf_of(x.len())
@@ -332,6 +342,7 @@ pub fn Store.drop(mut t: Store, i: u64) {
     let _ = t.refs[last / PART].try_pop()
     if last % PART == 0 { let _ = t.refs.try_pop() }
     t.n = last
+    if t.index.len() > 1 && last * 8 < t.index.len() * PART { t.narrow() }
 }
 
 /// Whether an entry now at `at` that belongs at `want` may sit at `gap` instead.
@@ -403,5 +414,6 @@ test "a store behaves like the standard map" {
     }
     while t.len() > 0 { t.drop(rng.below(t.len())) }
     for shelf in t.shelves { assert shelf.len() == 0 }
+    assert t.index.len() == 1 && t.refs.len() == 0
     assert t.longs.len() == 0 && t.find(b"1") is .None
 }
