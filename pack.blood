@@ -1,0 +1,288 @@
+namespace bredis
+
+/// Values packed into one run of bytes with nothing between them, in the layout of Redis's
+/// listpack, so snapshots copy them as they are. Each element is its type and length, its text or
+/// number, and its size again at the end for reading backwards. Elements are named by the offset
+/// they start at.
+pub struct Pack {
+    body: Vec<u8> = []
+    n: u64 = 0
+}
+
+/// One element: the text at `from..to`, or the number `num`; the next one starts at `next`.
+@derive(Copy)
+pub struct Item {
+    text: bool
+    from: u64
+    to: u64
+    num: i64
+    next: u64
+}
+
+/// A word to look for. Packs hold every canonical integer as a number, so that is how it is
+/// compared.
+@derive(Copy)
+pub struct Want {
+    word: [u8]
+    num: Option<i64>
+}
+
+/// When a packed collection becomes a full one: past `n` entries or a value over `size` bytes.
+@derive(Copy)
+pub struct Limits {
+    n: u64
+    size: u64
+    /// For the full collection's hashing.
+    key: std.crypto.SipKey
+}
+
+pub fn Want.of(w: [u8]) -> Want from { w } { Want { word: w, num: parse_int(w) } }
+
+/// How many bytes the length `size` takes at the end of an element, by Redis's own limits, which
+/// are one short of what seven bits a byte could hold.
+priv fn back_size(size: u64) -> u64 {
+    if size < 128 { 1 } else if size < 16383 { 2 } else if size < 2097151 { 3 } else if size < 268435455 { 4 } else { 5 }
+}
+
+priv fn end_item(mut b: Vec<u8>, from: u64) {
+    let size = b.len() - from
+    let n = back_size(size)
+    for k in 0..n {
+        let part = ((size >> (7 * (n - 1 - k))) & 127).to_u8()
+        b.push(if k == 0 { part } else { part | 128 })
+    }
+}
+
+priv fn encode_num(mut b: Vec<u8>, x: i64) {
+    let from = b.len()
+    let low = x.to_u64()
+    if x >= 0 && x < 128 {
+        b.push(x.to_u8())
+    } else if x >= -4096 && x < 4096 {
+        b.push((192 | ((low >> 8) & 31)).to_u8())
+        b.push((low & 255).to_u8())
+    } else {
+        let (kind, size): (u8, u64) = if x >= -32768 && x < 32768 { (241, 2) } else if x >= -8388608 && x < 8388608 { (242, 3) } else if x >= -2147483648 && x < 2147483648 { (243, 4) } else { (244, 8) }
+        b.push(kind)
+        push_low(mut b, low, size)
+    }
+    end_item(mut b, from)
+}
+
+/// The lowest `size` bytes of `x`, lowest first.
+priv fn push_low(mut b: Vec<u8>, x: u64, size: u64) {
+    for k in 0..size { b.push(((x >> (8 * k)) & 255).to_u8()) }
+}
+
+/// Makes room for `extra` more bytes. Left to itself a buffer doubles; asked for a size, it takes
+/// the nearest the allocator has, in steps of a third to a half.
+priv fn room(mut b: Vec<u8>, extra: u64) {
+    if b.len() + extra <= b.cap() { return }
+    let wide = Vec.with_capacity_u8(b.len() + extra)
+    wide.push_bytes(b)
+    b = move wide
+}
+
+priv fn encode(mut b: Vec<u8>, w: [u8]) {
+    // A number never takes more than its digits and two bytes.
+    room(mut b, w.len() + (if w.len() < 64 { 2 } else { 10 }))
+    if parse_int(w) is .Some(x) { return encode_num(mut b, x) }
+    let from = b.len()
+    let n = w.len()
+    if n < 64 {
+        b.push((128 | n).to_u8())
+    } else if n < 4096 {
+        b.push((224 | (n >> 8)).to_u8())
+        b.push((n & 255).to_u8())
+    } else {
+        b.push(240)
+        b.push_u32_le(n.to_u32())
+    }
+    b.push_bytes(w)
+    end_item(mut b, from)
+}
+
+/// Puts `with` in place of bytes `from..to`.
+priv fn splice(mut b: Vec<u8>, from: u64, to: u64, with: [u8]) {
+    let n = b.len()
+    let end = from + with.len()
+    if end > to {
+        room(mut b, end - to)
+        b.resize_u8(n + end - to, 0)
+    }
+    b.copy_within(end, to, n - to)
+    b.truncate(n + end - to)
+    b.copy_from_slice(from, with, 0, with.len())
+}
+
+pub fn Pack.add(mut p: Pack, w: [u8]) {
+    encode(mut p.body, w)
+    p.n += 1
+}
+
+pub fn Pack.add_num(mut p: Pack, x: i64) {
+    encode_num(mut p.body, x)
+    p.n += 1
+}
+
+/// Puts `w` before the element at `at`, which may be the end.
+pub fn Pack.insert(mut p: Pack, at: u64, w: [u8]) {
+    if at == p.body.len() { return p.add(w) }
+    let b: Vec<u8> = []
+    encode(mut b, w)
+    splice(mut p.body, at, at, b)
+    p.n += 1
+}
+
+pub fn Pack.set(mut p: Pack, at: u64, w: [u8]) {
+    let b: Vec<u8> = []
+    encode(mut b, w)
+    splice(mut p.body, at, p.item(at).next, b)
+}
+
+/// Removes the `n` elements at `from..to`.
+pub fn Pack.cut(mut p: Pack, from: u64, to: u64, n: u64) {
+    splice(mut p.body, from, to, [])
+    p.n -= n
+}
+
+pub fn Pack.item(p: Pack, at: u64) -> Item {
+    let b = p.body.view_of()
+    let x = b[at].to_u64()
+    if x < 128 { return num_item(at, 1, x.to_i64()) }
+    if x < 192 { return text_item(at, 1, x & 63) }
+    if x < 224 {
+        let v = (((x & 31) << 8) | b[at + 1].to_u64()).to_i64()
+        return num_item(at, 2, if v >= 4096 { v - 8192 } else { v })
+    }
+    if x < 240 { return text_item(at, 2, ((x & 15) << 8) | b[at + 1].to_u64()) }
+    match x {
+        240 => text_item(at, 5, std.bytes.load_u32_le(b, at + 1).to_u64()),
+        241 => num_item(at, 3, std.bytes.load_i16_le(b, at + 1).to_i64()),
+        242 => num_item(at, 4, std.bytes.load_i24_le(b, at + 1).to_i64()),
+        243 => num_item(at, 5, std.bytes.load_i32_le(b, at + 1).to_i64()),
+        _ => num_item(at, 9, std.bytes.load_i64_le(b, at + 1)),
+    }
+}
+
+@inline
+priv fn num_item(at: u64, size: u64, num: i64) -> Item { Item { text: false, from: at, to: at, num, next: at + size + 1 } }
+
+@inline
+priv fn text_item(at: u64, head: u64, n: u64) -> Item {
+    Item { text: true, from: at + head, to: at + head + n, num: 0, next: at + head + n + back_size(head + n) }
+}
+
+/// Where the element that ends at `at` starts.
+pub fn Pack.before(p: Pack, at: u64) -> u64 {
+    let i = at - 1
+    let size: u64 = 0
+    let shift: u64 = 0
+    while p.body[i] >= 128 {
+        size |= (p.body[i] & 127).to_u64() << shift
+        shift += 7
+        i -= 1
+    }
+    i - (size | (p.body[i].to_u64() << shift))
+}
+
+/// The element as text; a number is spelled out in `tmp`.
+@inline
+pub fn Pack.word(p: Pack, it: Item, mut tmp: Vec<u8>) -> [u8] from { p, tmp } {
+    if it.text { return p.body.view_range(it.from, it.to) }
+    tmp.clear()
+    tmp.push_i64(it.num)
+    tmp.view_of()
+}
+
+pub fn Pack.owned(p: Pack, at: u64) -> Vec<u8> {
+    let it = p.item(at)
+    if it.text { p.body.view_range(it.from, it.to).to_vec() } else { int_bytes(it.num) }
+}
+
+@inline
+pub fn Pack.holds(p: Pack, it: Item, w: Want) -> bool {
+    match w.num {
+        .Some(x) => !it.text && it.num == x,
+        .None => it.text && it.to - it.from == w.word.len() && p.body.view_range(it.from, it.to).eq(w.word),
+    }
+}
+
+/// The start of the element after the one at `at`, without reading it.
+@inline
+priv fn Pack.hop(p: Pack, at: u64) -> u64 {
+    let x = p.body[at].to_u64()
+    if x < 128 { at + 2 } else if x < 192 { at + 2 + (x & 63) } else { p.item(at).next }
+}
+
+/// The first of every `step` elements that is `w`.
+pub fn Pack.find(p: Pack, w: Want, step: u64) -> Option<u64> {
+    let at: u64 = 0
+    // A short text's first byte is its length, which rules most elements out.
+    let short = w.num is .None && w.word.len() < 64
+    let head = (128 | (w.word.len() & 63)).to_u8()
+    while at < p.body.len() {
+        if short {
+            if p.body[at] == head && p.body.view_range(at + 1, at + 1 + w.word.len()).eq(w.word) { return .Some(at) }
+        } else if p.holds(p.item(at), w) {
+            return .Some(at)
+        }
+        for _ in 0..step { at = p.hop(at) }
+    }
+    .None
+}
+
+/// Where element `i` starts, counting from the nearer end.
+pub fn Pack.seek(p: Pack, i: u64) -> u64 {
+    if i > p.n / 2 {
+        let at = p.body.len()
+        for _ in i..p.n { at = p.before(at) }
+        return at
+    }
+    let at: u64 = 0
+    for _ in 0..i { at = p.hop(at) }
+    at
+}
+
+/// The whole listpack, as snapshots hold it.
+pub fn Pack.blob(p: Pack) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(p.body.len() + 7)
+    b.push_u32_le((p.body.len() + 7).to_u32())
+    b.push_u16_le(std.num.min(p.n, 65535).to_u16())
+    b.push_bytes(p.body)
+    b.push(255)
+    b
+}
+
+test "packs read the same from both ends" {
+    let words: Vec<Vec<u8>> = []
+    for x in [0i64, 127, 128, -1, 4095, -4096, 4096, 32767, -32768, 32768, 8388607, -8388608, 8388608, 2147483647, -2147483648, 2147483648, 9223372036854775807, -9223372036854775808] { words.push(int_bytes(x)) }
+    for n in [0u64, 1, 63, 64, 125, 126, 4095, 4096, 16377, 16378, 16379, 20000] { words.push(Vec.filled(n, 'x')) }
+    words.push(b"007")
+    let p = Pack {}
+    for w in words { p.add(w) }
+    let at: u64 = 0
+    for i in 0..words.len() {
+        assert p.owned(at) == words[i]
+        assert p.seek(i) == at
+        assert p.find(Want.of(words[i]), 1) == .Some(at)
+        at = p.item(at).next
+        assert p.before(at) == p.seek(i)
+    }
+    assert at == p.body.len()
+    // The outside reader agrees.
+    assert (unpack(p.blob()) ?? []) == words
+}
+
+test "packs change in place" {
+    let p = Pack {}
+    for w in ["a", "5", "ccc"] { p.add(w) }
+    p.set(p.seek(1), "a much longer one")
+    p.insert(0, "first")
+    p.insert(p.body.len(), "last")
+    p.set(p.seek(3), "1")
+    p.cut(p.seek(1), p.seek(2), 1)
+    let out = ""
+    for i in 0..p.n { out.push("${lossy(p.owned(p.seek(i)))},") }
+    assert out == "first,a much longer one,1,last,"
+}

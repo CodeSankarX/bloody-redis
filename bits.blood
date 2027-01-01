@@ -19,12 +19,12 @@ priv fn cmd_setbit(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let on = a.int_or(3, -1)
     if on != 0 && on != 1 { return .Err(.Msg("ERR bit is not an integer or out of range")) }
     let i = string_for(mut s, a.at(1))?
-    let es = s.dbs[s.cur].map.values_view_mut()
-    let v = std.mem.take(mut es[i].data)
-    if v.len() <= at / 8 { v.resize_u8(at / 8 + 1, 0) }
-    let old = bit_at(v, at)
-    put_bit(mut v, at, on.to_u8())
-    es[i].data = move v
+    let n = s.dbs[s.cur].text(i).len()
+    if n <= at / 8 { s.dbs[s.cur].map.extend(i, [], at / 8 + 1 - n) }
+    let old = bit_at(s.dbs[s.cur].text(i), at)
+    let byte: Vec<u8> = [s.dbs[s.cur].text(i)[at / 8]]
+    put_bit(mut byte, at % 8, on.to_u8())
+    s.dbs[s.cur].map.write(i, HEAD + at / 8, byte)
     changed(mut s, a.at(1))
     notify(mut s, '$', "setbit", a.at(1))
     r.int(old.to_i64())

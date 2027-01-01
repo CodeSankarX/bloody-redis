@@ -74,10 +74,17 @@ priv fn push_g17(mut out: std.bytes.Bytes, x: f64) {
     for i in 0..e {
         if sci.byte(i) != '.' { digits.push(sci.byte(i)) }
     }
-    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
     let exp: i64 = 0
     for i in e + 2..sci.len() { exp = exp * 10 + (sci.byte(i) - '0').to_i64() }
     if sci.byte(e + 1) == '-' { exp = -exp }
+    // `fmt_f64_sci` rounds a tie up, C to the even digit. A tie has one digit more than these 17,
+    // so that many halvings of an odd number.
+    if exp < 17 && exp > -9 {
+        let odd = x.abs() * (1u64 << (17 - exp).to_u64()).to_f64()
+        let last = digits.len() - 1
+        if odd.trunc() == odd && odd.to_i64() % 2 == 1 && (digits[last] - '0') % 2 == 1 { digits[last] -= 1 }
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
     if x < 0.0 { out.push_byte('-') }
     let n = digits.len()
     if exp < -4 || exp >= 17 {
@@ -106,9 +113,11 @@ priv fn push_g17(mut out: std.bytes.Bytes, x: f64) {
 /// `x` the way `INCRBYFLOAT` stores it: 17 places, trailing zeros dropped.
 priv fn human_float(x: f64) -> Vec<u8> {
     let s = ""
-    s.push_f64_trimmed(x, 17)
-    if s == "-0" { s = "0" }
-    bytes_of(s)
+    s.push_f64_ties_even(x, 17)
+    let b = bytes_of(s)
+    while b[b.len() - 1] == '0' { b.truncate(b.len() - 1) }
+    if b[b.len() - 1] == '.' { b.truncate(b.len() - 1) }
+    if b == b"-0" { b"0" } else { b }
 }
 
 priv fn bytes_of(s: str) -> Vec<u8> { std.bytes.of_str(s) }
@@ -217,4 +226,15 @@ test "glob patterns" {
     assert glob(b"KEY", b"key", true)
     assert !glob(b"key", b"keys", false)
     assert glob(b"", b"", false)
+}
+
+test "scores print as C prints them" {
+    let cases: Vec<(f64, str)> = [(1125899906842624.25, "1125899906842624.2"), (1125899906842624.75, "1125899906842624.8"), (0.0011425018310546875, "0.0011425018310546875"), (0.1, "0.10000000000000001"), (1.0e17, "1e+17"), (-2.5, "-2.5")]
+    for it in cases {
+        let b = std.bytes.Bytes.new()
+        push_g17(mut b, it.0)
+        assert lossy(b.view_of()) == it.1
+    }
+    assert human_float(10000001003.141590118408203125) == b"10000001003.14159011840820312"
+    assert human_float(-0.0) == b"0" && human_float(100.0) == b"100"
 }

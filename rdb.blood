@@ -1,6 +1,6 @@
 namespace bredis
 
-// Redis's snapshot format, version 10. Values are written in its plainest encodings; every
+// Redis's snapshot format, version 10. Packed collections are written as they are held; every
 // encoding Redis 7.0 writes is read.
 
 const RDB_VERSION: u64 = 10
@@ -59,73 +59,14 @@ priv fn raw_sid(mut b: std.bytes.Bytes, id: Sid) {
     b.push_u64_be(id.seq)
 }
 
-/// A listpack being written.
-pub struct Pack {
-    body: std.bytes.Bytes = std.bytes.Bytes.new()
-    n: u64 = 0
-}
-
-/// Ends an element of `size` bytes with its length, so the list can be read backwards.
-priv fn pack_back(mut p: Pack, size: u64) {
-    if size < 128 {
-        p.body.push_byte(size.to_u8())
-    } else {
-        let parts: Vec<u8> = []
-        let x = size
-        while x > 0 {
-            parts.push((x & 127).to_u8())
-            x >>= 7
-        }
-        let i = parts.len()
-        while i > 0 {
-            i -= 1
-            p.body.push_byte(if i + 1 == parts.len() { parts[i] } else { parts[i] | 128 })
-        }
-    }
-    p.n += 1
-}
-
-priv fn pack_str(mut p: Pack, v: [u8]) {
-    let mark = p.body.len()
-    if v.len() < 64 {
-        p.body.push_byte((128 | v.len()).to_u8())
-    } else if v.len() < 4096 {
-        p.body.push_byte((224 | (v.len() >> 8)).to_u8())
-        p.body.push_byte((v.len() & 255).to_u8())
-    } else {
-        p.body.push_byte(240)
-        p.body.push_u32_le(v.len().to_u32())
-    }
-    p.body.push_bytes(v)
-    pack_back(mut p, p.body.len() - mark)
-}
-
-priv fn pack_int(mut p: Pack, x: i64) {
-    if x >= 0 && x < 128 {
-        p.body.push_byte(x.to_u8())
-        return pack_back(mut p, 1)
-    }
-    p.body.push_byte(244)
-    p.body.push_u64_le(x.to_u64())
-    pack_back(mut p, 9)
-}
-
-priv fn put_pack(mut b: std.bytes.Bytes, p: Pack) {
-    put_len(mut b, p.body.len() + 7)
-    b.push_u32_le((p.body.len() + 7).to_u32())
-    b.push_u16_le(std.num.min(p.n, 65535).to_u16())
-    b.push_bytes(p.body.view_of())
-    b.push_byte(255)
-}
-
-/// The type byte for `kind`, as [[put_value]] writes it.
-priv fn type_byte(kind: Kind) -> u8 {
+/// The type byte for the value in `slot`, as [[put_value]] writes it.
+priv fn type_byte(s: State, kind: Kind, slot: u64) -> u8 {
     match kind {
         .Str => 0,
-        .List => 1,
-        .Set => 2,
-        .Hash => 4,
-        .ZSet => 5,
+        .List => 18,
+        .Set => if s.sets[slot].packed() { 11 } else { 2 },
+        .Hash => if s.hashes[slot].packed() { 16 } else { 4 },
+        .ZSet => if s.zsets[slot].packed() { 17 } else { 5 },
         .Stream => 19,
     }
 }
@@ -134,30 +75,34 @@ priv fn put_value(s: State, mut b: std.bytes.Bytes, kind: Kind, slot: u64, data:
     match kind {
         .Str => put_str(mut b, data),
         .List => {
-            let n = s.lists[slot].len()
-            put_len(mut b, n)
-            for i in 0..n { put_str(mut b, s.lists[slot].at(i)) }
-        },
-        .Set => {
-            put_len(mut b, s.sets[slot].len())
-            for m in s.sets[slot].keys_view() { put_str(mut b, m) }
-        },
-        .Hash => {
-            let ks = s.hashes[slot].keys_view()
-            let vs = s.hashes[slot].values_view()
-            put_len(mut b, ks.len())
-            for i in 0..ks.len() {
-                put_str(mut b, ks[i])
-                put_str(mut b, vs[i])
+            put_len(mut b, s.lists[slot].nodes.len())
+            for p in s.lists[slot].nodes {
+                put_len(mut b, 2)
+                put_str(mut b, p.blob())
             }
         },
-        .ZSet => {
-            let ks = s.zsets[slot].map.keys_view()
-            let vs = s.zsets[slot].map.values_view()
-            put_len(mut b, ks.len())
-            for i in 0..ks.len() {
-                put_str(mut b, ks[i])
-                b.push_u64_le(vs[i].to_bits())
+        .Set => if s.sets[slot].packed() {
+            let v: Vec<u8> = []
+            v.push_u32_le(s.sets[slot].ints.width.to_u32())
+            v.push_u32_le(s.sets[slot].len().to_u32())
+            v.push_bytes(s.sets[slot].ints.body)
+            put_str(mut b, v)
+        } else {
+            put_len(mut b, s.sets[slot].len())
+            s.sets[slot].each { m => put_str(mut b, m) }
+        },
+        .Hash => if s.hashes[slot].packed() { put_str(mut b, s.hashes[slot].pack.blob()) } else {
+            put_len(mut b, s.hashes[slot].len())
+            s.hashes[slot].each { f, v =>
+                put_str(mut b, f)
+                put_str(mut b, v)
+            }
+        },
+        .ZSet => if s.zsets[slot].packed() { put_str(mut b, s.zsets[slot].pack.blob()) } else {
+            put_len(mut b, s.zsets[slot].len())
+            s.zsets[slot].span(0, s.zsets[slot].len()) { m, x =>
+                put_str(mut b, m)
+                b.push_u64_le(x.to_bits())
             }
         },
         .Stream => put_stream(mut b, s.streams[slot]),
@@ -215,11 +160,11 @@ priv fn put_node(mut b: std.bytes.Bytes, st: Stream, from: u64, to: u64) {
     let p = Pack {}
     let head = st.at(from).words.args()
     let fields = head.len() / 2
-    pack_int(mut p, (to - from).to_i64())
-    pack_int(mut p, 0)
-    pack_int(mut p, fields.to_i64())
-    for f in 0..fields { pack_str(mut p, head.at(f * 2)) }
-    pack_int(mut p, 0)
+    p.add_num((to - from).to_i64())
+    p.add_num(0)
+    p.add_num(fields.to_i64())
+    for f in 0..fields { p.add(head.at(f * 2)) }
+    p.add_num(0)
     for i in from..to {
         let id = st.at(i).id
         let a = st.at(i).words.args()
@@ -227,18 +172,18 @@ priv fn put_node(mut b: std.bytes.Bytes, st: Stream, from: u64, to: u64) {
         if same {
             for f in 0..fields { same = same && a.at(f * 2).eq(head.at(f * 2)) }
         }
-        pack_int(mut p, if same { 2 } else { 0 })
-        pack_int(mut p, sid_gap(id.ms, base.ms))
-        pack_int(mut p, sid_gap(id.seq, base.seq))
-        if !same { pack_int(mut p, (a.len() / 2).to_i64()) }
+        p.add_num(if same { 2 } else { 0 })
+        p.add_num(sid_gap(id.ms, base.ms))
+        p.add_num(sid_gap(id.seq, base.seq))
+        if !same { p.add_num((a.len() / 2).to_i64()) }
         for w in 0..a.len() {
-            if !same || w % 2 == 1 { pack_str(mut p, a.at(w)) }
+            if !same || w % 2 == 1 { p.add(a.at(w)) }
         }
-        pack_int(mut p, if same { fields.to_i64() + 3 } else { a.len().to_i64() + 4 })
+        p.add_num(if same { fields.to_i64() + 3 } else { a.len().to_i64() + 4 })
     }
     b.push_byte(16)
     raw_sid(mut b, base)
-    put_pack(mut b, p)
+    put_str(mut b, p.blob())
 }
 
 @overflow(wrap)
@@ -257,22 +202,23 @@ priv fn snapshot(s: State) -> std.bytes.Bytes {
         put_str(mut b, aux.1)
     }
     for i in 0..s.dbs.len() {
-        let ks = s.dbs[i].map.keys_view()
-        let es = s.dbs[i].map.values_view()
-        if ks.len() == 0 { continue }
+        let n = s.dbs[i].map.len()
+        if n == 0 { continue }
         b.push_byte(254)
         put_len(mut b, i)
         b.push_byte(251)
-        put_len(mut b, ks.len())
+        put_len(mut b, n)
         put_len(mut b, s.dbs[i].expires.len())
-        for j in 0..ks.len() {
-            if s.dbs[i].expires.index_of_slice_opt(ks[j]) is .Some(x) {
+        for j in 0..n {
+            let k = s.dbs[i].map.name(j)
+            let m = s.dbs[i].meta(j)
+            if s.dbs[i].expiry(k) is .Some(t) {
                 b.push_byte(252)
-                b.push_u64_le(s.dbs[i].expires.values_view()[x].to_u64())
+                b.push_u64_le(t.to_u64())
             }
-            b.push_byte(type_byte(es[j].kind))
-            put_str(mut b, ks[j])
-            put_value(s, mut b, es[j].kind, es[j].slot, es[j].data)
+            b.push_byte(type_byte(s, m.kind, m.slot))
+            put_str(mut b, k)
+            put_value(s, mut b, m.kind, m.slot, s.dbs[i].text(j))
         }
     }
     b.push_byte(255)
@@ -386,7 +332,7 @@ priv fn unpack(d: [u8]) -> Vec<Vec<u8>> fails { Corrupt } {
             fail Corrupt { why: "it has a bad listpack" }
         }
         let size = c.i - from
-        let _ = take(mut c, if size < 128 { 1 } else if size < 16384 { 2 } else if size < 2097152 { 3 } else if size < 268435456 { 4 } else { 5 })?
+        let _ = take(mut c, back_size(size))?
     }
 }
 
@@ -408,9 +354,9 @@ priv fn take_value(mut s: State, mut c: Cursor, kind: u8) -> Entry fails { Corru
                 let packed = if kind == 18 { take_len(mut c)? == 2 } else { false }
                 let v = take_str(mut c)?
                 if packed {
-                    for x in unpack(v)? { s.lists[slot].push(false, x.clone()) }
+                    for x in unpack(v)? { s.lists[slot].push(false, x, s.list_fill) }
                 } else {
-                    s.lists[slot].push(false, move v)
+                    s.lists[slot].push(false, v, s.list_fill)
                 }
             }
             Entry { kind: .List, slot, used }
@@ -418,7 +364,7 @@ priv fn take_value(mut s: State, mut c: Cursor, kind: u8) -> Entry fails { Corru
         2 | 11 => {
             let slot = new_slot(mut s, .Set)
             if kind == 2 {
-                for _ in 0..take_count(mut c)? { s.sets[slot].insert(take_str(mut c)?, ()) }
+                for _ in 0..take_count(mut c)? { let _ = s.sets[slot].add(take_str(mut c)?, s.set_max) }
             } else {
                 let v = take_str(mut c)?
                 let d = Cursor { b: v.view_of() }
@@ -430,7 +376,7 @@ priv fn take_value(mut s: State, mut c: Cursor, kind: u8) -> Entry fails { Corru
                         8 => take_u64(mut d)?.to_i64(),
                         _ => fail Corrupt { why: "it has a bad intset" },
                     }
-                    s.sets[slot].insert(int_bytes(x), ())
+                    let _ = s.sets[slot].add(int_bytes(x), s.set_max)
                 }
             }
             Entry { kind: .Set, slot, used }
@@ -440,12 +386,12 @@ priv fn take_value(mut s: State, mut c: Cursor, kind: u8) -> Entry fails { Corru
             if kind == 4 {
                 for _ in 0..take_count(mut c)? {
                     let k = take_str(mut c)?
-                    s.hashes[slot].insert(move k, take_str(mut c)?)
+                    let _ = set_field(mut s, slot, k, take_str(mut c)?)
                 }
             } else {
                 let v = unpack(take_str(mut c)?)?
                 if v.len() % 2 != 0 { fail Corrupt { why: "it has a bad hash" } }
-                for i in 0..v.len() / 2 { s.hashes[slot].insert(v[i * 2].clone(), v[i * 2 + 1].clone()) }
+                s.hashes[slot].fill(v, s.hash_max)
             }
             Entry { kind: .Hash, slot, used }
         },
@@ -456,12 +402,12 @@ priv fn take_value(mut s: State, mut c: Cursor, kind: u8) -> Entry fails { Corru
                     let m = take_str(mut c)?
                     let x = f64.from_bits(take_u64(mut c)?)
                     if x.is_nan() { fail Corrupt { why: "it has a bad score" } }
-                    let _ = s.zsets[slot].put(m, x)
+                    let _ = s.zsets[slot].put(m, x, s.zset_max)
                 }
             } else {
                 let v = unpack(take_str(mut c)?)?
                 if v.len() % 2 != 0 { fail Corrupt { why: "it has a bad sorted set" } }
-                for i in 0..v.len() / 2 { let _ = s.zsets[slot].put(v[i * 2], to_score(v[i * 2 + 1])?) }
+                for i in 0..v.len() / 2 { let _ = s.zsets[slot].put(v[i * 2], to_score(v[i * 2 + 1])?, s.zset_max) }
             }
             Entry { kind: .ZSet, slot, used }
         },
@@ -610,8 +556,8 @@ priv fn load_snapshot(mut s: State, d: [u8]) -> u64 fails { Corrupt } {
                 if dead {
                     free_slot(mut s, e.kind, e.slot)
                 } else {
-                    if until is .Some(t) { s.dbs[db].expires.insert(k.clone(), t) }
-                    s.dbs[db].map.insert(move k, move e)
+                    if until is .Some(t) { let _ = s.dbs[db].expires.put(k, le_bytes(t.to_u64()), []) }
+                    s.dbs[db].insert(k, e)
                 }
                 until = .None
             },
@@ -624,10 +570,10 @@ priv fn cmd_dump(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         r.null()
         return .Ok(())
     }
-    let e = s.dbs[s.cur].map.values_view()[i]
+    let m = s.dbs[s.cur].meta(i)
     let b = std.bytes.Bytes.new()
-    b.push_byte(type_byte(e.kind))
-    put_value(s, mut b, e.kind, e.slot, e.data)
+    b.push_byte(type_byte(s, m.kind, m.slot))
+    put_value(s, mut b, m.kind, m.slot, s.dbs[s.cur].text(i))
     b.push_u16_le(RDB_VERSION.to_u16())
     b.push_u64_le(crc64(b.view_of()))
     r.bulk(b.view_of())
@@ -688,7 +634,7 @@ priv fn cmd_restore(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         r.ok()
         return .Ok(())
     }
-    s.dbs[s.cur].map.insert(k.to_vec(), move e)
+    s.dbs[s.cur].insert(k, e)
     if ttl > 0 { set_expiry(mut s, k, at) }
     changed(mut s, k)
     signal(mut s, k)

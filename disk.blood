@@ -318,8 +318,8 @@ priv fn sweep(mut s: State) {
                 let left = s.dbs[db].expires.len()
                 if left == 0 { break }
                 let i = s.rng.below(left)
-                if s.dbs[db].expires.values_view()[i] <= s.now {
-                    let k = s.dbs[db].expires.keys_view()[i].clone()
+                if s.dbs[db].until(i) <= s.now {
+                    let k = s.dbs[db].expires.name(i).to_vec()
                     let _ = find(mut s, k)
                     gone += 1
                 }

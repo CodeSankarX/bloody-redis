@@ -141,10 +141,11 @@ def run(port):
     say("8 clients counting", c.do(["get", "shared"]))
 
     # Expiry on its own, without anyone asking for the keys.
+    before = c.do(["dbsize"])
     for n in range(500):
         c.do(["set", "t%d" % n, 1, "px", 50])
-    before = c.do(["dbsize"]); time.sleep(1)
-    say("expired unasked", before - c.do(["dbsize"]))
+    time.sleep(1)
+    say("left after expiring unasked", c.do(["dbsize"]) - before)
     return out
 
 

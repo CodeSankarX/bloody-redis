@@ -1,38 +1,41 @@
 namespace bredis
 
-/// One member in score order: its score and its index in [[ZSet]]'s map.
+/// One member in score order: its score and its index in [[Ladder]]'s map.
 @derive(Copy)
 pub struct Rung {
     score: f64
     id: u64
 }
 
-/// A sorted set: members with scores by hash, and the same members in order, in runs short enough
+/// A large sorted set: members with scores by hash, and the same members in order, in runs short enough
 /// that an insert moves little memory. Ranks count whole runs at a time.
-pub struct ZSet {
-    map: std.SecureMap<Vec<u8>, f64>
+pub struct Ladder {
+    map: Store
     runs: Vec<Vec<Rung>>
 }
 
 priv const RUN_MAX: u64 = 256
 
-pub fn ZSet.new(key: std.crypto.SipKey) -> ZSet { ZSet { map: std.SecureMap.with_key(key), runs: [] } }
+pub fn Ladder.new(key: std.crypto.SipKey) -> Ladder { Ladder { map: Store.new(key), runs: [] } }
 
 @inline
-pub fn ZSet.len(z: ZSet) -> u64 { z.map.len() }
+pub fn Ladder.len(z: Ladder) -> u64 { z.map.len() }
 
-pub fn ZSet.score(z: ZSet, m: [u8]) -> Option<f64> {
-    let .Some(i) = z.map.index_of_slice_opt(m) else { return .None }
-    .Some(z.map.values_view()[i])
+pub fn Ladder.score(z: Ladder, m: [u8]) -> Option<f64> {
+    let .Some(i) = z.map.find(m) else { return .None }
+    .Some(z.score_at(i))
 }
 
-priv fn before(z: ZSet, r: Rung, score: f64, m: [u8]) -> bool {
+@inline
+priv fn Ladder.score_at(z: Ladder, i: u64) -> f64 { f64.from_bits(std.bytes.load_u64_le(z.map.value(i), 0)) }
+
+priv fn before(z: Ladder, r: Rung, score: f64, m: [u8]) -> bool {
     if r.score != score { return r.score < score }
-    std.bytes.cmp(z.map.keys_view()[r.id], m) == .Less
+    std.bytes.cmp(z.map.name(r.id), m) == .Less
 }
 
 /// Where `(score, m)` is or belongs: its run and its place there.
-priv fn locate(z: ZSet, score: f64, m: [u8]) -> (u64, u64) {
+priv fn locate(z: Ladder, score: f64, m: [u8]) -> (u64, u64) {
     let lo: u64 = 0
     let hi = z.runs.len()
     while lo < hi {
@@ -51,7 +54,7 @@ priv fn locate(z: ZSet, score: f64, m: [u8]) -> (u64, u64) {
     (lo, a)
 }
 
-priv fn place(mut z: ZSet, at: (u64, u64), r: Rung) {
+priv fn place(mut z: Ladder, at: (u64, u64), r: Rung) {
     let n = z.runs.len()
     if n == 0 {
         z.runs.push([r])
@@ -69,7 +72,7 @@ priv fn place(mut z: ZSet, at: (u64, u64), r: Rung) {
     }
 }
 
-priv fn unplace(mut z: ZSet, at: (u64, u64)) {
+priv fn unplace(mut z: Ladder, at: (u64, u64)) {
     let _ = z.runs[at.0].remove_copy(at.1) ?? Rung { score: 0.0, id: 0 }
     let len = z.runs[at.0].len()
     if len == 0 {
@@ -80,40 +83,39 @@ priv fn unplace(mut z: ZSet, at: (u64, u64)) {
 }
 
 /// Sets `m`'s score. Whether `m` is new.
-pub fn ZSet.put(mut z: ZSet, m: [u8], to: f64) -> bool {
+pub fn Ladder.put(mut z: Ladder, m: [u8], to: f64) -> bool {
     // Negative zero would print as `-0`.
     let score = to + 0.0
-    if z.map.index_of_slice_opt(m) is .Some(i) {
-        let old = z.map.values_view()[i]
+    if z.map.find(m) is .Some(i) {
+        let old = z.score_at(i)
         if old == score { return false }
         unplace(mut z, locate(z, old, m))
-        let vs = z.map.values_view_mut()
-        vs[i] = score
+        z.map.set(i, le_bytes(score.to_bits()), [])
         place(mut z, locate(z, score, m), Rung { score, id: i })
         return false
     }
     let at = locate(z, score, m)
     let id = z.map.len()
-    z.map.insert(m.to_vec(), score)
+    let _ = z.map.put(m, le_bytes(score.to_bits()), [])
     place(mut z, at, Rung { score, id })
     true
 }
 
-pub fn ZSet.remove(mut z: ZSet, m: [u8]) -> bool {
-    let .Some(i) = z.map.index_of_slice_opt(m) else { return false }
-    unplace(mut z, locate(z, z.map.values_view()[i], m))
+pub fn Ladder.remove(mut z: Ladder, m: [u8]) -> bool {
+    let .Some(i) = z.map.find(m) else { return false }
+    unplace(mut z, locate(z, z.score_at(i), m))
     // The map moves its last member into the gap, so that member's rung follows it.
     let last = z.map.len() - 1
     if i != last {
-        let (ri, k) = locate(z, z.map.values_view()[last], z.map.keys_view()[last])
+        let (ri, k) = locate(z, z.score_at(last), z.map.name(last))
         z.runs[ri][k].id = i
     }
-    let _ = z.map.remove(m.to_vec())
+    z.map.drop(i)
     true
 }
 
 /// How many members come before `(score, m)`.
-pub fn ZSet.rank(z: ZSet, score: f64, m: [u8]) -> u64 {
+pub fn Ladder.rank(z: Ladder, score: f64, m: [u8]) -> u64 {
     let (ri, i) = locate(z, score, m)
     let n = i
     for k in 0..ri { n += z.runs[k].len() }
@@ -121,12 +123,11 @@ pub fn ZSet.rank(z: ZSet, score: f64, m: [u8]) -> u64 {
 }
 
 /// How many members `below` holds for; it must hold for a prefix of the order.
-pub fn ZSet.count(z: ZSet, below: |f64, [u8]| -> bool) -> u64 {
-    let keys = z.map.keys_view()
+pub fn Ladder.count(z: Ladder, below: |f64, [u8]| -> bool) -> u64 {
     let n: u64 = 0
     for run in z.runs {
         let last = run[run.len() - 1]
-        if below(last.score, keys[last.id]) {
+        if below(last.score, z.map.name(last.id)) {
             n += run.len()
             continue
         }
@@ -134,7 +135,7 @@ pub fn ZSet.count(z: ZSet, below: |f64, [u8]| -> bool) -> u64 {
         let b = run.len()
         while a < b {
             let mid = (a + b) / 2
-            if below(run[mid].score, keys[run[mid].id]) { a = mid + 1 } else { b = mid }
+            if below(run[mid].score, z.map.name(run[mid].id)) { a = mid + 1 } else { b = mid }
         }
         return n + a
     }
@@ -142,7 +143,7 @@ pub fn ZSet.count(z: ZSet, below: |f64, [u8]| -> bool) -> u64 {
 }
 
 /// Visits `n` members from rank `from`, upwards, or downwards when `rev`.
-pub fn ZSet.walk(z: ZSet, from: u64, n: u64, rev: bool, f: |[u8], f64| -> ()) {
+pub fn Ladder.walk(z: Ladder, from: u64, n: u64, rev: bool, f: |[u8], f64| -> ()) {
     if n == 0 || from >= z.len() { return }
     let ri: u64 = 0
     let i = from
@@ -150,11 +151,10 @@ pub fn ZSet.walk(z: ZSet, from: u64, n: u64, rev: bool, f: |[u8], f64| -> ()) {
         i -= z.runs[ri].len()
         ri += 1
     }
-    let keys = z.map.keys_view()
     let left = n
     loop {
         let r = z.runs[ri][i]
-        f(keys[r.id], r.score)
+        f(z.map.name(r.id), r.score)
         left -= 1
         if left == 0 { return }
         if rev {
@@ -175,23 +175,157 @@ pub fn ZSet.walk(z: ZSet, from: u64, n: u64, rev: bool, f: |[u8], f64| -> ()) {
     }
 }
 
-test "a sorted set keeps order, ranks and ids through churn" {
-    let z = ZSet.new(std.crypto.SipKey.from_bytes(b"0123456789abcdef"))
-    let rng = std.rand.seeded(7)
-    for step in 0..6000u64 {
-        let m = int_bytes(rng.below(900).to_i64())
-        if step % 3 == 2 { let _ = z.remove(m) } else { let _ = z.put(m, rng.below(50).to_f64()) }
-    }
+/// A sorted set: members and scores in turn in one pack, lowest first, while small, then a
+/// [[Ladder]] for good.
+pub struct ZSet {
+    pack: Pack = Pack {}
+    /// The ladder, once there is one.
+    full: Vec<Ladder> = []
+}
+
+@inline
+pub fn ZSet.packed(z: ZSet) -> bool { z.full.len() == 0 }
+
+@inline
+pub fn ZSet.len(z: ZSet) -> u64 { if z.packed() { z.pack.n / 2 } else { z.full[0].len() } }
+
+priv fn score_of(p: Pack, at: u64) -> f64 {
+    let it = p.item(at)
+    if it.text { parse_float(p.body.view_range(it.from, it.to)) ?? 0.0 } else { it.num.to_f64() }
+}
+
+pub fn ZSet.score(z: ZSet, m: [u8]) -> Option<f64> {
+    if !z.packed() { return z.full[0].score(m) }
+    let .Some(at) = z.pack.find(Want.of(m), 2) else { return .None }
+    .Some(score_of(z.pack, z.pack.item(at).next))
+}
+
+/// How many members `below` holds for, and where the next one starts.
+priv fn prefix(p: Pack, below: |f64, [u8]| -> bool) -> (u64, u64) {
+    let tmp: Vec<u8> = []
+    let at: u64 = 0
     let n: u64 = 0
-    let sorted = true
-    let prev: (f64, Vec<u8>) = (-1.0, [])
-    z.walk(0, z.len(), false) { m, score =>
-        if score < prev.0 || (score == prev.0 && std.bytes.cmp(m, prev.1) != .Greater) { sorted = false }
-        if z.score(m) != .Some(score) || z.rank(score, m) != n { sorted = false }
-        prev = (score, m.to_vec())
+    while at < p.body.len() {
+        let it = p.item(at)
+        if !below(score_of(p, it.next), p.word(it, mut tmp)) { break }
+        at = p.item(it.next).next
         n += 1
     }
-    assert sorted
-    assert n == z.len() && n > 300
-    assert z.count({ s, _ => s < 25.0 }) + z.count({ s, _ => s < 50.0 }) - z.count({ s, _ => s < 25.0 }) == n
+    (n, at)
+}
+
+@inline
+priv fn lower(x: f64, a: [u8], y: f64, b: [u8]) -> bool { x < y || (x == y && std.bytes.cmp(a, b) == .Less) }
+
+/// Sets `m`'s score. Whether `m` is new.
+pub fn ZSet.put(mut z: ZSet, m: [u8], to: f64, max: Limits) -> bool {
+    if z.packed() {
+        // Negative zero would print as `-0`.
+        let score = to + 0.0
+        let old = z.pack.find(Want.of(m), 2)
+        if old is .Some(at) {
+            let next = z.pack.item(at).next
+            if score_of(z.pack, next) == score { return false }
+            z.pack.cut(at, z.pack.item(next).next, 2)
+        }
+        if old is .Some(_) || (z.len() < max.n && m.len() <= max.size) {
+            let (_, at) = prefix(z.pack) { x, w => lower(x, w, score, m) }
+            z.pack.insert(at, m)
+            let next = z.pack.item(at).next
+            if score.trunc() == score && score.abs() <= 4611686018427387904.0 {
+                z.pack.insert(next, int_bytes(score.to_i64()))
+            } else {
+                let b = std.bytes.Bytes.new()
+                push_g17(mut b, score)
+                z.pack.insert(next, b.view_of())
+            }
+            return old is .None
+        }
+        z.spread(max.key)
+    }
+    z.full[0].put(m, to)
+}
+
+/// Becomes a [[Ladder]].
+pub fn ZSet.spread(mut z: ZSet, key: std.crypto.SipKey) {
+    let big = Ladder.new(key)
+    z.walk(0, z.len(), false) { m, x => let _ = big.put(m, x) }
+    z.full = [move big]
+    z.pack = Pack {}
+}
+
+pub fn ZSet.remove(mut z: ZSet, m: [u8]) -> bool {
+    if !z.packed() { return z.full[0].remove(m) }
+    let .Some(at) = z.pack.find(Want.of(m), 2) else { return false }
+    z.pack.cut(at, z.pack.item(z.pack.item(at).next).next, 2)
+    true
+}
+
+/// How many members come before `(score, m)`.
+pub fn ZSet.rank(z: ZSet, score: f64, m: [u8]) -> u64 {
+    if !z.packed() { return z.full[0].rank(score, m) }
+    prefix(z.pack) { x, w => lower(x, w, score, m) }.0
+}
+
+/// How many members `below` holds for; it must hold for a prefix of the order.
+pub fn ZSet.count(z: ZSet, below: |f64, [u8]| -> bool) -> u64 {
+    if z.packed() { prefix(z.pack, below).0 } else { z.full[0].count(below) }
+}
+
+/// Visits `n` members from rank `from`, upwards, or downwards when `rev`.
+pub fn ZSet.walk(z: ZSet, from: u64, n: u64, rev: bool, f: |[u8], f64| -> ()) {
+    if !z.packed() { return z.full[0].walk(from, n, rev, f) }
+    if n == 0 || from >= z.len() { return }
+    let tmp: Vec<u8> = []
+    let at = z.pack.seek(from * 2)
+    for _ in 0..n {
+        let it = z.pack.item(at)
+        f(z.pack.word(it, mut tmp), score_of(z.pack, it.next))
+        if rev {
+            if at == 0 { return }
+            at = z.pack.before(z.pack.before(at))
+        } else {
+            at = z.pack.item(it.next).next
+            if at == z.pack.body.len() { return }
+        }
+    }
+}
+
+/// Visits places `from..to` of an order that only a change to the set changes, which a full set
+/// finds faster than ranks.
+pub fn ZSet.span(z: ZSet, from: u64, to: u64, f: |[u8], f64| -> ()) {
+    if z.packed() { return z.walk(from, to - from, false, f) }
+    for i in from..to { f(z.full[0].map.name(i), z.full[0].score_at(i)) }
+}
+
+test "a sorted set keeps order, ranks and ids through churn" {
+    let key = std.crypto.SipKey.from_bytes(b"0123456789abcdef")
+    // Full from the start, packed throughout, and packed at first.
+    for size in [0u64, 2000, 200] {
+        let max = Limits { n: size, size: 64, key }
+        let z = ZSet {}
+        let rng = std.rand.seeded(7)
+        for step in 0..6000u64 {
+            let m = int_bytes(rng.below(900).to_i64())
+            if step % 3 == 2 { let _ = z.remove(m) } else { let _ = z.put(m, rng.below(50).to_f64() / 4.0, max) }
+        }
+        assert z.packed() == (size == 2000)
+        let n: u64 = 0
+        let sorted = true
+        let prev: (f64, Vec<u8>) = (-1.0, [])
+        z.walk(0, z.len(), false) { m, score =>
+            if score < prev.0 || (score == prev.0 && std.bytes.cmp(m, prev.1) != .Greater) { sorted = false }
+            if z.score(m) != .Some(score) || z.rank(score, m) != n { sorted = false }
+            prev = (score, m.to_vec())
+            n += 1
+        }
+        assert sorted
+        assert n == z.len() && n > 300
+        z.walk(n - 1, n, true) { m, score =>
+            n -= 1
+            if z.rank(score, m) != n { sorted = false }
+        }
+        assert sorted && n == 0
+        assert z.count({ s, _ => s < 50.0 }) == z.len()
+    }
 }

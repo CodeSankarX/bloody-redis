@@ -33,7 +33,7 @@ priv fn cmd_touch(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
 
 priv fn kind_at(mut s: State, k: [u8]) -> Option<Kind> {
     let .Some(i) = find(mut s, k) else { return .None }
-    .Some(s.dbs[s.cur].map.values_view()[i].kind)
+    .Some(s.dbs[s.cur].meta(i).kind)
 }
 
 priv fn cmd_type(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
@@ -160,7 +160,7 @@ priv fn rename(mut s: State, a: Args, nx: bool, mut r: Reply) -> Result<(), Fail
         let _ = remove_key(mut s, to)
     }
     let at = expiry(s, from)
-    if detach(mut s, from) is .Some(e) { s.dbs[s.cur].map.insert(to.to_vec(), move e) }
+    if detach(mut s, from) is .Some(e) { s.dbs[s.cur].insert(to, e) }
     if at is .Some(t) { set_expiry(mut s, to, t) }
     changed(mut s, from)
     touch(mut s, to)
@@ -195,8 +195,8 @@ priv fn cmd_move(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     }
     let at = expiry(s, k)
     if detach(mut s, k) is .Some(e) {
-        s.dbs[to].map.insert(k.to_vec(), move e)
-        if at is .Some(t) { s.dbs[to].expires.insert(k.to_vec(), t) }
+        s.dbs[to].insert(k, e)
+        if at is .Some(t) { let _ = s.dbs[to].expires.put(k, le_bytes(t.to_u64()), []) }
     }
     changed(mut s, k)
     notify(mut s, 'g', "move_from", k)
@@ -244,10 +244,8 @@ priv fn cmd_copy(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         r.int(0)
         return .Ok(())
     }
-    let es = s.dbs[from].map.values_view()
-    let kind = es[at].kind
-    let old = es[at].slot
-    let data = es[at].data.clone()
+    let m = s.dbs[from].meta(at)
+    let data = if m.kind == .Str { s.dbs[from].text(at).to_vec() } else { [] }
     let ttl = expiry(s, a.at(1))
     s.cur = to
     if find(mut s, a.at(2)) is .Some(_) {
@@ -258,8 +256,8 @@ priv fn cmd_copy(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         }
         let _ = remove_key(mut s, a.at(2))
     }
-    let slot = clone_slot(mut s, kind, old)
-    s.dbs[to].map.insert(a.at(2).to_vec(), Entry { kind, slot, used: s.now / 1000, data: move data })
+    let slot = clone_slot(mut s, m.kind, m.slot)
+    s.dbs[to].insert(a.at(2), Entry { kind: m.kind, slot, used: s.now / 1000, data: move data })
     if ttl is .Some(t) { set_expiry(mut s, a.at(2), t) }
     changed(mut s, a.at(2))
     signal(mut s, a.at(2))
@@ -271,20 +269,21 @@ priv fn cmd_copy(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
 
 /// Whether the key at index `i` of database `db` has expired.
 priv fn stale(s: State, db: u64, k: [u8]) -> bool {
-    if s.dbs[db].expires.len() == 0 { return false }
-    let .Some(i) = s.dbs[db].expires.index_of_slice_opt(k) else { return false }
-    s.dbs[db].expires.values_view()[i] <= s.now
+    match s.dbs[db].expiry(k) {
+        .Some(t) => t <= s.now,
+        .None => false,
+    }
 }
 
 priv fn cmd_keys(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let hits: Vec<u64> = []
-    let keys = s.dbs[s.cur].map.keys_view()
     let all = a.at(1).len() == 1 && a.at(1)[0] == '*'
-    for i in 0..keys.len() {
-        if (all || glob(a.at(1), keys[i], false)) && !stale(s, s.cur, keys[i]) { hits.push(i) }
+    for i in 0..s.dbs[s.cur].map.len() {
+        let k = s.dbs[s.cur].map.name(i)
+        if (all || glob(a.at(1), k, false)) && !stale(s, s.cur, k) { hits.push(i) }
     }
     r.array(hits.len())
-    for i in hits { r.bulk(keys[i]) }
+    for i in hits { r.bulk(s.dbs[s.cur].map.name(i)) }
     .Ok(())
 }
 
@@ -292,7 +291,7 @@ priv fn cmd_randomkey(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> 
     for _ in 0..100 {
         let n = s.dbs[s.cur].map.len()
         if n == 0 { break }
-        let k = s.dbs[s.cur].map.keys_view()[s.rng.below(n)].clone()
+        let k = s.dbs[s.cur].map.name(s.rng.below(n)).to_vec()
         if find(mut s, k) is .Some(_) {
             r.bulk(k)
             return .Ok(())
@@ -316,13 +315,16 @@ priv fn flush_db(mut s: State, i: u64) {
         for c in 0..s.clients.len() {
             let hit = false
             for w in s.clients[c].watching {
-                if w.0 == i && s.dbs[i].map.index_of_slice_opt(w.1) is .Some(_) { hit = true }
+                if w.0 == i && s.dbs[i].map.find(w.1) is .Some(_) { hit = true }
             }
             if hit { s.clients[c].cas_lost = true }
         }
     }
-    let db = std.mem.replace(mut s.dbs[i], Db { map: std.SecureMap.with_key(s.key), expires: std.SecureMap.with_key(s.key) })
-    for e in db.map.values_view() { free_slot(mut s, e.kind, e.slot) }
+    let db = std.mem.replace(mut s.dbs[i], Db.new(s.key))
+    for j in 0..n {
+        let m = db.meta(j)
+        free_slot(mut s, m.kind, m.slot)
+    }
     s.dirty += n
     s.cur = cur
 }
@@ -364,8 +366,9 @@ priv fn cmd_swapdb(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         if hit { s.clients[c].cas_lost = true }
     }
     if s.blocked > 0 {
-        for k in s.dbs[i].map.keys() { s.ready.push((i, k.clone())) }
-        for k in s.dbs[j].map.keys() { s.ready.push((j, k.clone())) }
+        for d in [i, j] {
+            for x in 0..s.dbs[d].map.len() { s.ready.push((d, s.dbs[d].map.name(x).to_vec())) }
+        }
     }
     r.ok()
     .Ok(())
@@ -431,48 +434,31 @@ priv fn cmd_scan(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let o = scan_opts(a, 1, true)?
     let (from, to) = scan_span(o, s.dbs[s.cur].map.len())
     let hits: Vec<u64> = []
-    let keys = s.dbs[s.cur].map.keys_view()
-    let es = s.dbs[s.cur].map.values_view()
     for i in from..to {
+        let k = s.dbs[s.cur].map.name(i)
         let typed = match o.kind {
-            .Some(t) => same_word(t, es[i].kind.name()),
+            .Some(t) => same_word(t, s.dbs[s.cur].meta(i).kind.name()),
             .None => true,
         }
-        if typed && fits(o, keys[i]) && !stale(s, s.cur, keys[i]) { hits.push(i) }
+        if typed && fits(o, k) && !stale(s, s.cur, k) { hits.push(i) }
     }
     r.array(2)
     r.text("$from")
     r.array(hits.len())
-    for i in hits { r.bulk(keys[i]) }
+    for i in hits { r.bulk(s.dbs[s.cur].map.name(i)) }
     .Ok(())
 }
 
 priv fn is_int(v: [u8]) -> bool { parse_int(v) is .Some(_) }
 
-/// The encoding Redis would report. bredis stores each kind one way; this answers from the same
-/// size limits Redis converts at.
+/// The encoding `OBJECT ENCODING` reports.
 priv fn encoding(s: State, kind: Kind, slot: u64, data: [u8]) -> str {
     match kind {
         .Str => if data.len() <= 20 && is_int(data) { "int" } else if data.len() <= 44 { "embstr" } else { "raw" },
         .List => "quicklist",
-        .Hash => {
-            let small = s.hashes[slot].len() <= limit_of(s, "hash-max-listpack-entries")
-            let most = limit_of(s, "hash-max-listpack-value")
-            for k in s.hashes[slot].keys_view() { small = small && k.len() <= most }
-            for v in s.hashes[slot].values_view() { small = small && v.len() <= most }
-            if small { "listpack" } else { "hashtable" }
-        },
-        .Set => {
-            let small = s.sets[slot].len() <= limit_of(s, "set-max-intset-entries")
-            for k in s.sets[slot].keys_view() { small = small && is_int(k) }
-            if small { "intset" } else { "hashtable" }
-        },
-        .ZSet => {
-            let small = s.zsets[slot].len() <= limit_of(s, "zset-max-listpack-entries")
-            let most = limit_of(s, "zset-max-listpack-value")
-            for k in s.zsets[slot].map.keys_view() { small = small && k.len() <= most }
-            if small { "listpack" } else { "skiplist" }
-        },
+        .Hash => if s.hashes[slot].packed() { "listpack" } else { "hashtable" },
+        .Set => if s.sets[slot].packed() { "intset" } else { "hashtable" },
+        .ZSet => if s.zsets[slot].packed() { "listpack" } else { "skiplist" },
         .Stream => "stream",
     }
 }
@@ -494,15 +480,16 @@ priv fn cmd_object(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         r.null()
         return .Ok(())
     }
-    let es = s.dbs[s.cur].map.values_view()
+    let m = s.dbs[s.cur].meta(i)
+    let data = s.dbs[s.cur].text(i)
     if a.is(1, "encoding") {
-        r.text(if es[i].raw { "raw" } else { encoding(s, es[i].kind, es[i].slot, es[i].data) })
+        r.text(if m.raw { "raw" } else { encoding(s, m.kind, m.slot, data) })
     } else if a.is(1, "refcount") {
         // Redis shares small integers, and says so with this count.
-        let n = if es[i].kind == .Str { parse_int(es[i].data) ?? -1 } else { -1 }
+        let n = if m.kind == .Str { parse_int(data) ?? -1 } else { -1 }
         r.int(if n >= 0 && n < 10000 { 2147483647 } else { 1 })
     } else if a.is(1, "idletime") {
-        r.int(std.num.max(s.now / 1000 - es[i].used, 0))
+        r.int(std.num.max(s.now / 1000 - m.used, 0))
     } else {
         return .Err(.Msg("ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust."))
     }
@@ -560,12 +547,16 @@ priv fn cmd_sort(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     }
     let items: Vec<Vec<u8>> = []
     if look(mut s, a.at(1)) is .Some(at) {
-        let es = s.dbs[s.cur].map.values_view()
-        let slot = es[at].slot
-        match es[at].kind {
-            .List => for j in 0..s.lists[slot].len() { items.push(s.lists[slot].at(j).to_vec()) },
-            .Set => for m in s.sets[slot].keys_view() { items.push(m.clone()) },
-            .ZSet => s.zsets[slot].walk(0, s.zsets[slot].len(), false) { m, _ => items.push(m.to_vec()) },
+        let m = s.dbs[s.cur].meta(at)
+        let slot = m.slot
+        match m.kind {
+            .List => s.lists[slot].walk(0, s.lists[slot].len()) { x => items.push(x.to_vec()) },
+            .Set => s.sets[slot].each { m => items.push(m.to_vec()) },
+            .ZSet => {
+                s.zsets[slot].walk(0, s.zsets[slot].len(), false) { m, _ => items.push(m.to_vec()) }
+                // Redis's SORT leaves a full sorted set behind, and OBJECT and DUMP show it.
+                if s.zsets[slot].packed() { s.zsets[slot].spread(s.key) }
+            },
             _ => return .Err(.WrongType),
         }
     }
@@ -618,7 +609,7 @@ priv fn cmd_sort(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let gone = remove_key(mut s, dest)
     if out.len() > 0 {
         let slot = slot_for(mut s, dest, .List)?
-        for v in out { s.lists[slot].push(false, v.clone() ?? []) }
+        for v in out { s.lists[slot].push(false, v.clone() ?? [], s.list_fill) }
         signal(mut s, dest)
         notify(mut s, 'l', "sortstore", dest)
     } else if gone {
@@ -646,8 +637,7 @@ priv fn pattern_value(mut s: State, p: [u8], item: [u8]) -> Option<Vec<u8>> {
     k.push_bytes(p[star + 1..if field { arrow } else { p.len() }])
     if field {
         let .Ok(.Some(slot)) = slot_of(mut s, k, .Hash) else { return .None }
-        let .Some(i) = s.hashes[slot].index_of_slice_opt(p[arrow + 2..]) else { return .None }
-        return .Some(s.hashes[slot].values_view()[i].clone())
+        return s.hashes[slot].get(p[arrow + 2..])
     }
     match string_at(mut s, k) {
         .Ok(.Some(v)) => .Some(v.to_vec()),

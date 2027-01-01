@@ -22,8 +22,8 @@ pub fn Kind.name(k: Kind) -> str {
     }
 }
 
-/// One key's value. Strings sit in `data`; every other kind is `slot` in that kind's arena in
-/// [[State]], so it can be edited in place.
+/// One key's value on its way in or out of a [[Db]]. Strings sit in `data`; every other kind is `slot`
+/// in that kind's arena in [[State]], so it can be edited in place.
 pub struct Entry {
     kind: Kind
     /// A string edited in place, which Redis then reports as `raw` whatever its size.
@@ -34,10 +34,70 @@ pub struct Entry {
     data: Vec<u8> = []
 }
 
+/// What a [[Db]] notes about a key's value.
+@derive(Copy)
+pub struct Meta {
+    kind: Kind
+    raw: bool
+    slot: u64
+    used: i64
+}
+
 pub struct Db {
-    map: std.SecureMap<Vec<u8>, Entry>
+    /// Key to value: a byte for the kind, with 128 added when `raw`, four for the last access, then
+    /// the string, or eight for the slot.
+    map: Store
     /// Key to expiry time, in Unix milliseconds.
-    expires: std.SecureMap<Vec<u8>, i64>
+    expires: Store
+}
+
+/// How many bytes of a value in [[Db]] come before the string.
+priv const HEAD: u64 = 5
+
+priv const KINDS: [Kind; 6] = [.Str, .List, .Hash, .Set, .ZSet, .Stream]
+
+pub fn Db.new(key: std.crypto.SipKey) -> Db { Db { map: Store.new(key), expires: Store.new(key) } }
+
+priv fn head(kind: Kind, raw: bool, used: i64) -> [u8; 5] {
+    let t = used.to_u64()
+    [kind_index(kind).to_u8() | (if raw { 128 } else { 0 }), (t & 255).to_u8(), ((t >> 8) & 255).to_u8(), ((t >> 16) & 255).to_u8(), ((t >> 24) & 255).to_u8()]
+}
+
+@inline
+pub fn Db.meta(d: Db, i: u64) -> Meta {
+    let v = d.map.value(i)
+    let kind = KINDS[(v[0] & 127).to_u64()]
+    Meta { kind, raw: v[0] >= 128, slot: if kind == .Str { 0 } else { std.bytes.load_u64_le(v, HEAD) }, used: std.bytes.load_u32_le(v, 1).to_i64() }
+}
+
+/// The string at entry `i`; for other kinds, nothing useful.
+@inline
+pub fn Db.text(d: Db, i: u64) -> [u8] from { d } { d.map.value(i)[HEAD..] }
+
+/// Makes entry `i` the string `v`.
+@inline
+pub fn Db.set_text(mut d: Db, i: u64, v: [u8], used: i64) { d.map.set(i, head(.Str, false, used), v) }
+
+/// Sets `k`, whatever it held; the caller sees to the slot that may leave unused.
+pub fn Db.insert(mut d: Db, k: [u8], e: Entry) {
+    let h = head(e.kind, e.raw, e.used)
+    if e.kind == .Str { let _ = d.map.put(k, h, e.data) } else { let _ = d.map.put(k, h, le_bytes(e.slot)) }
+}
+
+@inline
+pub fn Db.expiry(d: Db, k: [u8]) -> Option<i64> {
+    let .Some(i) = d.expires.find(k) else { return .None }
+    .Some(d.until(i))
+}
+
+/// When entry `i` of `expires` ends.
+@inline
+pub fn Db.until(d: Db, i: u64) -> i64 { std.bytes.load_i64_le(d.expires.value(i), 0) }
+
+priv fn le_bytes(x: u64) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(8)
+    b.push_u64_le(x)
+    b
 }
 
 /// Why a command stopped early; the dispatcher turns it into the reply.

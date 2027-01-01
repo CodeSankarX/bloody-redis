@@ -5,9 +5,8 @@ pub const MAX_STRING: u64 = 536870912
 /// The string at `k`.
 priv fn string_at(mut s: State, k: [u8]) -> Result<Option<[u8]>, Fail> from { s } {
     let .Some(i) = look(mut s, k) else { return .Ok(.None) }
-    let es = s.dbs[s.cur].map.values_view()
-    if es[i].kind != .Str { return .Err(.WrongType) }
-    .Ok(.Some(es[i].data.view_of()))
+    if s.dbs[s.cur].meta(i).kind != .Str { return .Err(.WrongType) }
+    .Ok(.Some(s.dbs[s.cur].text(i)))
 }
 
 /// Sets `k` to the string `v`, whatever it held. Keeps its expiry only when `keep`.
@@ -18,18 +17,12 @@ priv fn set_string(mut s: State, k: [u8], v: [u8], keep: bool) {
         drop_expired(mut s, k)
         if !keep { let _ = persist(mut s, k) }
     }
-    if s.dbs[cur].map.index_of_slice_opt(k) is .Some(i) {
-        let es = s.dbs[cur].map.values_view_mut()
-        let kind = es[i].kind
-        let slot = es[i].slot
-        es[i].data.clear()
-        es[i].data.push_bytes(v)
-        es[i].kind = .Str
-        es[i].raw = false
-        es[i].used = used
-        if kind != .Str { free_slot(mut s, kind, slot) }
+    if s.dbs[cur].map.find(k) is .Some(i) {
+        let m = s.dbs[cur].meta(i)
+        s.dbs[cur].set_text(i, v, used)
+        free_slot(mut s, m.kind, m.slot)
     } else {
-        s.dbs[cur].map.insert(k.to_vec(), Entry { kind: .Str, used, data: v.to_vec() })
+        let _ = s.dbs[cur].map.put(k, head(.Str, false, used), v)
         notify(mut s, 'n', "new", k)
     }
     changed(mut s, k)
@@ -38,12 +31,11 @@ priv fn set_string(mut s: State, k: [u8], v: [u8], keep: bool) {
 /// The string at `k` to edit in place, made empty when missing: its index in the database.
 priv fn string_for(mut s: State, k: [u8]) -> Result<u64, Fail> {
     if look(mut s, k) is .Some(i) {
-        let es = s.dbs[s.cur].map.values_view_mut()
-        if es[i].kind != .Str { return .Err(.WrongType) }
-        es[i].raw = true
+        if s.dbs[s.cur].meta(i).kind != .Str { return .Err(.WrongType) }
+        s.dbs[s.cur].map.write(i, 0, [128])
         return .Ok(i)
     }
-    s.dbs[s.cur].map.insert(k.to_vec(), Entry { kind: .Str, used: s.now / 1000 })
+    s.dbs[s.cur].insert(k, Entry { kind: .Str, used: s.now / 1000 })
     .Ok(s.dbs[s.cur].map.len() - 1)
 }
 
@@ -249,10 +241,10 @@ priv fn too_long() -> Fail { .Msg("ERR string exceeds maximum allowed size (prot
 
 priv fn cmd_append(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let i = string_for(mut s, a.at(1))?
-    let es = s.dbs[s.cur].map.values_view_mut()
-    if es[i].data.len() + a.at(2).len() > MAX_STRING { return .Err(too_long()) }
-    es[i].data.push_bytes(a.at(2))
-    r.count(es[i].data.len())
+    let n = s.dbs[s.cur].text(i).len() + a.at(2).len()
+    if n > MAX_STRING { return .Err(too_long()) }
+    s.dbs[s.cur].map.extend(i, a.at(2), 0)
+    r.count(n)
     changed(mut s, a.at(1))
     notify(mut s, '$', "append", a.at(1))
     .Ok(())
@@ -268,10 +260,7 @@ priv fn add_to(mut s: State, k: [u8], by: i64, mut r: Reply) -> Result<(), Fail>
     }
     let n = try { old.checked_add(by)? } catch { _ => return .Err(.Msg("ERR increment or decrement would overflow")) }
     let i = string_for(mut s, k)?
-    let es = s.dbs[s.cur].map.values_view_mut()
-    es[i].data.clear()
-    es[i].data.push_i64(n)
-    es[i].raw = false
+    s.dbs[s.cur].set_text(i, int_bytes(n), s.now / 1000)
     changed(mut s, k)
     notify(mut s, '$', "incrby", k)
     r.int(n)
@@ -346,11 +335,10 @@ priv fn cmd_setrange(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     }
     if off > MAX_STRING.to_i64() || off.to_u64() + v.len() > MAX_STRING { return .Err(too_long()) }
     let i = string_for(mut s, k)?
-    let es = s.dbs[s.cur].map.values_view_mut()
     let end = off.to_u64() + v.len()
-    if end > len { es[i].data.resize_u8(end, 0) }
-    es[i].data.copy_from_slice(off.to_u64(), v, 0, v.len())
-    r.count(es[i].data.len())
+    if end > len { s.dbs[s.cur].map.extend(i, [], end - len) }
+    s.dbs[s.cur].map.write(i, HEAD + off.to_u64(), v)
+    r.count(std.num.max(end, len))
     changed(mut s, k)
     notify(mut s, '$', "setrange", k)
     .Ok(())

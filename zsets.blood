@@ -20,10 +20,10 @@ pub enum Added {
     Nan
 }
 
-priv fn add_score(mut z: ZSet, m: [u8], by: f64, rule: AddRule) -> Added {
+priv fn add_score(mut z: ZSet, m: [u8], by: f64, rule: AddRule, max: Limits) -> Added {
     let .Some(old) = z.score(m) else {
         if rule.xx { return .Skipped }
-        let _ = z.put(m, by)
+        let _ = z.put(m, by, max)
         return .New(by)
     }
     if rule.nx { return .Skipped }
@@ -31,7 +31,7 @@ priv fn add_score(mut z: ZSet, m: [u8], by: f64, rule: AddRule) -> Added {
     if x.is_nan() { return .Nan }
     if (rule.gt && x <= old) || (rule.lt && x >= old) { return .Skipped }
     if x == old { return .Same(x) }
-    let _ = z.put(m, x)
+    let _ = z.put(m, x, max)
     .Changed(x)
 }
 
@@ -54,7 +54,7 @@ priv fn zadd(mut s: State, a: Args, at: u64, rule: AddRule, ch: bool, mut r: Rep
     let updated: i64 = 0
     let last: Option<f64> = .None
     for i in 0..n {
-        match add_score(mut s.zsets[slot], a.at(at + i * 2 + 1), scores[i], rule) {
+        match add_score(mut s.zsets[slot], a.at(at + i * 2 + 1), scores[i], rule, s.zset_max) {
             .New(x) => {
                 added += 1
                 last = .Some(x)
@@ -364,7 +364,7 @@ priv fn store_zset(mut s: State, k: [u8], items: Vec<(Vec<u8>, f64)>, event: str
     let gone = find(mut s, k) is .Some(_) && remove_key(mut s, k)
     if items.len() > 0 {
         let slot = slot_for(mut s, k, .ZSet)?
-        for it in items { let _ = s.zsets[slot].put(it.0, it.1) }
+        for it in items { let _ = s.zsets[slot].put(it.0, it.1, s.zset_max) }
         signal(mut s, k)
         notify(mut s, 'z', event, k)
     } else if gone {
@@ -515,9 +515,9 @@ priv fn inputs(mut s: State, a: Args, from: u64, to: u64) -> Result<Vec<Option<(
             out.push(.None)
             continue
         }
-        let es = s.dbs[s.cur].map.values_view()
-        if es[at].kind != .ZSet && es[at].kind != .Set { return .Err(.WrongType) }
-        out.push(.Some((es[at].kind, es[at].slot)))
+        let m = s.dbs[s.cur].meta(at)
+        if m.kind != .ZSet && m.kind != .Set { return .Err(.WrongType) }
+        out.push(.Some((m.kind, m.slot)))
     }
     .Ok(move out)
 }
@@ -525,14 +525,34 @@ priv fn inputs(mut s: State, a: Args, from: u64, to: u64) -> Result<Vec<Option<(
 priv fn input_score(s: State, from: Option<(Kind, u64)>, m: [u8]) -> Option<f64> {
     let .Some(i) = from else { return .None }
     if i.0 == .ZSet { return s.zsets[i.1].score(m) }
-    if s.sets[i.1].index_of_slice_opt(m) is .Some(_) { .Some(1.0) } else { .None }
+    if s.sets[i.1].has(m) { .Some(1.0) } else { .None }
 }
 
-priv fn input_members(s: State, from: Option<(Kind, u64)>) -> [Vec<u8>] from { s } {
-    match from {
-        .Some(i) => if i.0 == .ZSet { s.zsets[i.1].map.keys_view() } else { s.sets[i.1].keys_view() },
-        .None => s.sets_none.view_of(),
+priv fn each_input(s: State, from: Option<(Kind, u64)>, f: |[u8]| -> ()) {
+    let .Some(i) = from else { return }
+    if i.0 == .ZSet { s.zsets[i.1].span(0, s.zsets[i.1].len()) { m, _ => f(m) } } else { s.sets[i.1].each(f) }
+}
+
+/// What `op` makes of member `m`'s scores, `.None` when it leaves `m` out.
+priv fn combined(s: State, from: Vec<Option<(Kind, u64)>>, weights: Vec<f64>, how: Merge, op: Algebra, m: [u8]) -> Option<f64> {
+    let total: Option<f64> = .None
+    for x in 0..from.len() {
+        let .Some(v) = input_score(s, from[x], m) else {
+            if op is .Inter { return .None }
+            continue
+        }
+        if op is .Diff {
+            if x > 0 { return .None }
+            total = .Some(v)
+            continue
+        }
+        let w = if (v * weights[x]).is_nan() { 0.0 } else { v * weights[x] }
+        total = .Some(match total {
+            .Some(t) => merge(how, t, w),
+            .None => w,
+        })
     }
+    total
 }
 
 @derive(Copy)
@@ -586,29 +606,14 @@ priv fn zcombine(mut s: State, a: Args, at: u64, op: Algebra, store: bool) -> Re
             return .Err(.Syntax)
         }
     }
-    let z = ZSet.new(s.key)
+    let z = ZSet {}
+    let full = Limits { n: 0, size: 0, key: s.key }
     let walk: u64 = if op is .Union { from.len() } else { 1 }
     for j in 0..walk {
-        for m in input_members(s, from[j]) {
-            if z.map.index_of_slice_opt(m) is .Some(_) { continue }
-            let total: Option<f64> = .None
-            let keep = true
-            for x in 0..from.len() {
-                let .Some(v) = input_score(s, from[x], m) else {
-                    if op is .Inter { keep = false }
-                    continue
-                }
-                if op is .Diff {
-                    if x == 0 { total = .Some(v) } else { keep = false }
-                    continue
-                }
-                let w = if (v * weights[x]).is_nan() { 0.0 } else { v * weights[x] }
-                total = .Some(match total {
-                    .Some(t) => merge(how, t, w),
-                    .None => w,
-                })
+        each_input(s, from[j]) { m =>
+            if z.score(m) is .None {
+                if combined(s, from, weights, how, op, m) is .Some(t) { let _ = z.put(m, t, full) }
             }
-            if keep && total is .Some(t) { let _ = z.put(m, t) }
         }
     }
     .Ok((collect(z, Range { by: .Rank { from: 0, to: -1 } }), scores))
@@ -648,11 +653,10 @@ priv fn cmd_zintercard(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> 
     let limit = card_limit(a, 2 + n)?
     let from = inputs(mut s, a, 2, 2 + n)?
     let hits: u64 = 0
-    for m in input_members(s, from[0]) {
-        let all = true
+    each_input(s, from[0]) { m =>
+        let all = limit == 0 || hits < limit
         for f in from { all = all && input_score(s, f, m) is .Some(_) }
         if all { hits += 1 }
-        if limit > 0 && hits == limit { break }
     }
     r.count(hits)
     .Ok(())
@@ -667,15 +671,24 @@ priv fn cmd_zrandmember(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail>
     }
     let hits = picks(mut s.rng, s.zsets[slot].len(), count)
     if a.len() == 2 {
-        r.bulk(s.zsets[slot].map.keys_view()[hits[0]])
+        s.zsets[slot].span(hits[0], hits[0] + 1) { m, _ => r.bulk(m) }
         return .Ok(())
     }
     let scores = a.len() == 4
     r.array(if scores && !r.resp3 { hits.len() * 2 } else { hits.len() })
+    // A walk to each of many places in a pack would take too long.
+    let all: Vec<(Vec<u8>, f64)> = if s.zsets[slot].packed() { collect(s.zsets[slot], Range { by: .Rank { from: 0, to: -1 } }) } else { [] }
     for i in hits {
         if scores && r.resp3 { r.array(2) }
-        r.bulk(s.zsets[slot].map.keys_view()[i])
-        if scores { r.double(s.zsets[slot].map.values_view()[i]) }
+        if s.zsets[slot].packed() {
+            r.bulk(all[i].0)
+            if scores { r.double(all[i].1) }
+        } else {
+            s.zsets[slot].span(i, i + 1) { m, x =>
+                r.bulk(m)
+                if scores { r.double(x) }
+            }
+        }
     }
     .Ok(())
 }
@@ -686,15 +699,12 @@ priv fn cmd_zscan(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let next: u64 = 0
     if slot_of(mut s, a.at(1), .ZSet)? is .Some(slot) {
         let n = s.zsets[slot].len()
-        let (from, to) = scan_small(o, n)
+        let (from, to) = scan_small(o, n, s.zsets[slot].packed())
         next = from
         if n <= 128 {
             s.zsets[slot].walk(0, n, false) { m, x => if fits(o, m) { hits.push((m.to_vec(), x)) } }
         } else {
-            for i in from..to {
-                let m = s.zsets[slot].map.keys_view()[i].view_of()
-                if fits(o, m) { hits.push((m.to_vec(), s.zsets[slot].map.values_view()[i])) }
-            }
+            s.zsets[slot].span(from, to) { m, x => if fits(o, m) { hits.push((m.to_vec(), x)) } }
         }
     }
     r.array(2)

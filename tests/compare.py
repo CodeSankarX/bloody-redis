@@ -21,7 +21,11 @@ class Conn:
         self.s.sendall(b"*%d\r\n" % len(words) + b"".join(b"$%d\r\n%s\r\n" % (len(w), w) for w in words))
 
     def read(self):
-        line = self.f.readline()
+        try:
+            line = self.f.readline()
+        except ConnectionResetError:
+            # How a close looks when it crosses a command on its way.
+            line = b""
         if not line:
             return "<closed>"
         k, rest = line[:1], line[1:-2]
@@ -59,6 +63,8 @@ class Conn:
 UNORDERED = {"smembers", "sunion", "sinter", "sdiff", "keys", "hkeys", "hvals", "spop"}
 # Parts of a reply that differ by design: key specifications are left out of COMMAND INFO.
 WAIVED = [["command", "info", "get"]]
+# Snapshot types whose bytes must match: intset, packed hash, packed sorted set, list.
+PACKED = {11, 16, 17, 18}
 # The two Lua compilers word a syntax error differently.
 WAIVED_ERRORS = "ERR Error compiling script"
 PAIRS = {"hgetall"}
@@ -80,6 +86,12 @@ def norm(words, r):
         return sorted(r)
     if words[:2] == ["config", "get"] and isinstance(r, list):
         return sorted(zip(r[::2], r[1::2]))
+    if name == "dump" and isinstance(r, bytes) and r[0] not in PACKED:
+        # Hash tables keep their own order.
+        return r[:1]
+    if words[:2] == ["object", "encoding"] and r in (b"raw", b"embstr", b"int"):
+        # Strings have one form in bredis, and the name is worked out from the text.
+        return b"string"
     if words in WAIVED:
         return [x[:7] for x in r]
     if isinstance(r, Err) and r.startswith(WAIVED_ERRORS):
@@ -160,10 +172,23 @@ def scripted(p):
                 p.both(words, who)
 
 
+LIMITS = [("hash-max-listpack-entries", 512, 4), ("hash-max-listpack-value", 64, 9), ("set-max-intset-entries", 512, 3), ("zset-max-listpack-entries", 128, 4),
+          ("zset-max-listpack-value", 64, 64), ("list-max-listpack-size", -2, 3)]
+
+
 def fuzz(p, n, seed):
     """Random commands over a few keys of every type, so type errors and edge cases come up too."""
     r = random.Random(seed)
     p.reset()
+    # Odd seeds use the usual limits for packed collections; even ones tiny limits, so that
+    # collections outgrow their packs all the time.
+    tiny = seed % 2 == 0
+    for name, usual, small in LIMITS:
+        for c in p.get(""):
+            c.do(["config", "set", name, small if tiny else usual])
+    # bredis never compresses.
+    was = p.get("")[0].do(["config", "get", "rdbcompression"])[1]
+    p.get("")[0].do(["config", "set", "rdbcompression", "no"])
     K = ["k%d" % i for i in range(12)]
     k = lambda: r.choice(K)
     # HyperLogLogs keep to their own keys: the two servers lay the same counts out differently.
@@ -183,6 +208,7 @@ def fuzz(p, n, seed):
     sid = lambda: r.choice(["0", "1", "1-1", "2-3", "5", "3-2", "7-0"])
     make = [
         lambda: ["set", k(), v()] + r.choice([[], [], ["nx"], ["xx"], ["get"], ["xx", "get"], ["keepttl"], ["ex", "100"]]),
+        lambda: ["object", "encoding", k()], lambda: ["dump", k()], lambda: ["dump", k()],
         lambda: ["get", k()], lambda: ["getdel", k()], lambda: ["getset", k(), v()], lambda: ["append", k(), v()], lambda: ["strlen", k()],
         lambda: ["incr", k()], lambda: ["decrby", k(), i()], lambda: ["incrbyfloat", k(), f()],
         lambda: ["getrange", k(), i(), i()], lambda: ["setrange", k(), r.choice([0, 1, 5, 20]), v()], lambda: ["mget"] + some(k), lambda: ["mset", k(), v(), k(), v()], lambda: ["msetnx", k(), v(), k(), v()],
@@ -221,6 +247,10 @@ def fuzz(p, n, seed):
     for key in K:
         for c in (["type"], ["get"], ["lrange", 0, -1], ["hgetall"], ["smembers"], ["zrange", 0, -1, "withscores"], ["xrange", "-", "+"]):
             p.both([c[0], key] + c[1:])
+    for name, usual, _ in LIMITS:
+        for c in p.get(""):
+            c.do(["config", "set", name, usual])
+    p.get("")[0].do(["config", "set", "rdbcompression", was])
 
 
 if __name__ == "__main__":

@@ -67,11 +67,9 @@ pub struct SlowEntry {
 pub struct State {
     dbs: Vec<Db> = []
     lists: Vec<List> = []
-    hashes: Vec<std.SecureMap<Vec<u8>, Vec<u8>>> = []
-    sets: Vec<std.SecureMap<Vec<u8>, ()>> = []
+    hashes: Vec<Hash> = []
+    sets: Vec<Members> = []
     zsets: Vec<ZSet> = []
-    /// No members, for reading a missing set.
-    sets_none: Vec<Vec<u8>> = []
     streams: Vec<Stream> = []
     /// Free arena slots, by [[Kind]].
     spare: [Vec<u64>; 6]
@@ -149,6 +147,11 @@ pub struct State {
     notify: str = ""
     slow_us: i64 = 10000
     node_max: u64 = 100
+    /// Where packed collections turn into full ones.
+    hash_max: Limits
+    set_max: Limits
+    zset_max: Limits
+    list_fill: i64 = -2
     need_pass: bool = false
 }
 
@@ -167,11 +170,14 @@ pub fn State.new(key: std.crypto.SipKey, seed: u64) -> State {
         rng: std.rand.seeded(seed),
         spare: [[], [], [], [], [], []],
         commands: Table.new(),
+        hash_max: Limits { n: 0, size: 0, key },
+        set_max: Limits { n: 0, size: 0, key },
+        zset_max: Limits { n: 0, size: 0, key },
         channels: std.SecureMap.with_key(key),
         shards: std.SecureMap.with_key(key),
     }
     for _ in 0..16 {
-        s.dbs.push(Db { map: std.SecureMap.with_key(key), expires: std.SecureMap.with_key(key) })
+        s.dbs.push(Db.new(key))
     }
     load_defaults(mut s)
     s
@@ -184,6 +190,9 @@ pub fn State.husk(key: std.crypto.SipKey) -> State {
         rng: std.rand.seeded(0),
         spare: [[], [], [], [], [], []],
         commands: Table { specs: [], slots: [] },
+        hash_max: Limits { n: 0, size: 0, key },
+        set_max: Limits { n: 0, size: 0, key },
+        zset_max: Limits { n: 0, size: 0, key },
         channels: std.SecureMap.with_key(key),
         shards: std.SecureMap.with_key(key),
     }
@@ -191,27 +200,34 @@ pub fn State.husk(key: std.crypto.SipKey) -> State {
 
 /// Deletes `k` from the current database. Watchers are told; the caller counts `dirty`.
 priv fn remove_key(mut s: State, k: [u8]) -> bool {
-    let .Some(e) = detach(mut s, k) else { return false }
-    free_slot(mut s, e.kind, e.slot)
+    let .Some(i) = s.dbs[s.cur].map.find(k) else { return false }
+    let m = s.dbs[s.cur].meta(i)
+    let _ = persist(mut s, k)
+    s.dbs[s.cur].map.drop(i)
+    free_slot(mut s, m.kind, m.slot)
     touch(mut s, k)
     true
 }
 
 /// Takes `k`'s entry and expiry out of the current database, leaving its arena slot alive.
+// shortcut: copies a string, so renaming or moving one of 100 MB takes milliseconds; hand over its
+// block if that matters.
 priv fn detach(mut s: State, k: [u8]) -> Option<Entry> {
-    let owned = k.to_vec()
-    let cur = s.cur
-    if s.dbs[cur].expires.len() > 0 { let _ = s.dbs[cur].expires.remove(owned) }
-    s.dbs[cur].map.remove(owned)
+    let .Some(i) = s.dbs[s.cur].map.find(k) else { return .None }
+    let m = s.dbs[s.cur].meta(i)
+    let data = if m.kind == .Str { s.dbs[s.cur].text(i).to_vec() } else { [] }
+    let _ = persist(mut s, k)
+    s.dbs[s.cur].map.drop(i)
+    .Some(Entry { kind: m.kind, raw: m.raw, slot: m.slot, used: m.used, data: move data })
 }
 
 priv fn free_slot(mut s: State, kind: Kind, slot: u64) {
     match kind {
         .Str => return,
         .List => s.lists[slot] = List {},
-        .Hash => s.hashes[slot] = std.SecureMap.with_key(s.key),
-        .Set => s.sets[slot] = std.SecureMap.with_key(s.key),
-        .ZSet => s.zsets[slot] = ZSet.new(s.key),
+        .Hash => s.hashes[slot] = Hash {},
+        .Set => s.sets[slot] = Members {},
+        .ZSet => s.zsets[slot] = ZSet {},
         .Stream => s.streams[slot] = Stream {},
     }
     s.spare[kind_index(kind)].push(slot)
@@ -238,15 +254,15 @@ priv fn new_slot(mut s: State, kind: Kind) -> u64 {
             s.lists.len() - 1
         },
         .Hash => {
-            s.hashes.push(std.SecureMap.with_key(s.key))
+            s.hashes.push(Hash {})
             s.hashes.len() - 1
         },
         .Set => {
-            s.sets.push(std.SecureMap.with_key(s.key))
+            s.sets.push(Members {})
             s.sets.len() - 1
         },
         .ZSet => {
-            s.zsets.push(ZSet.new(s.key))
+            s.zsets.push(ZSet {})
             s.zsets.len() - 1
         },
         .Stream => {
@@ -260,7 +276,7 @@ priv fn new_slot(mut s: State, kind: Kind) -> u64 {
 @inline
 priv fn find(mut s: State, k: [u8]) -> Option<u64> {
     if s.dbs[s.cur].expires.len() > 0 { drop_expired(mut s, k) }
-    s.dbs[s.cur].map.index_of_slice_opt(k)
+    s.dbs[s.cur].map.find(k)
 }
 
 priv fn drop_expired(mut s: State, k: [u8]) {
@@ -272,16 +288,13 @@ priv fn drop_expired(mut s: State, k: [u8]) {
     notify(mut s, 'x', "expired", k)
 }
 
-priv fn expiry(s: State, k: [u8]) -> Option<i64> {
-    let .Some(i) = s.dbs[s.cur].expires.index_of_slice_opt(k) else { return .None }
-    .Some(s.dbs[s.cur].expires.values_view()[i])
-}
+priv fn expiry(s: State, k: [u8]) -> Option<i64> { s.dbs[s.cur].expiry(k) }
 
-priv fn set_expiry(mut s: State, k: [u8], at: i64) { s.dbs[s.cur].expires.insert(k.to_vec(), at) }
+priv fn set_expiry(mut s: State, k: [u8], at: i64) { let _ = s.dbs[s.cur].expires.put(k, le_bytes(at.to_u64()), []) }
 
 priv fn persist(mut s: State, k: [u8]) -> bool {
     if s.dbs[s.cur].expires.len() == 0 { return false }
-    s.dbs[s.cur].expires.remove(k.to_vec()) is .Some(_)
+    s.dbs[s.cur].expires.remove(k)
 }
 
 /// Like [[find]], counting a hit or a miss and noting the access.
@@ -292,24 +305,27 @@ priv fn look(mut s: State, k: [u8]) -> Option<u64> {
         return .None
     }
     s.stat_hits += 1
-    let es = s.dbs[s.cur].map.values_view_mut()
-    es[i].used = s.now / 1000
+    let now = s.now / 1000
+    if s.dbs[s.cur].meta(i).used != now {
+        let t = le_bytes(now.to_u64())
+        s.dbs[s.cur].map.write(i, 1, t[0..4])
+    }
     .Some(i)
 }
 
 /// The arena slot of the `kind` at `k`.
 priv fn slot_of(mut s: State, k: [u8], kind: Kind) -> Result<Option<u64>, Fail> {
     let .Some(i) = look(mut s, k) else { return .Ok(.None) }
-    let es = s.dbs[s.cur].map.values_view()
-    if es[i].kind != kind { return .Err(.WrongType) }
-    .Ok(.Some(es[i].slot))
+    let m = s.dbs[s.cur].meta(i)
+    if m.kind != kind { return .Err(.WrongType) }
+    .Ok(.Some(m.slot))
 }
 
 /// The arena slot of the `kind` at `k`, made empty when the key is missing.
 priv fn slot_for(mut s: State, k: [u8], kind: Kind) -> Result<u64, Fail> {
     if slot_of(mut s, k, kind)? is .Some(slot) { return .Ok(slot) }
     let slot = new_slot(mut s, kind)
-    s.dbs[s.cur].map.insert(k.to_vec(), Entry { kind, slot, used: s.now / 1000 })
+    s.dbs[s.cur].insert(k, Entry { kind, slot, used: s.now / 1000 })
     notify(mut s, 'n', "new", k)
     .Ok(slot)
 }
@@ -317,7 +333,7 @@ priv fn slot_for(mut s: State, k: [u8], kind: Kind) -> Result<u64, Fail> {
 /// Replaces whatever `k` held with the `kind` value in `slot`, dropping its expiry.
 priv fn store_slot(mut s: State, k: [u8], kind: Kind, slot: u64) {
     let _ = remove_key(mut s, k)
-    s.dbs[s.cur].map.insert(k.to_vec(), Entry { kind, slot, used: s.now / 1000 })
+    s.dbs[s.cur].insert(k, Entry { kind, slot, used: s.now / 1000 })
 }
 
 /// Records a change to `k`: counts it for persistence and fails other clients' watches.

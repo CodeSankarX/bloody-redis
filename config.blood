@@ -20,6 +20,7 @@ priv fn settings() -> Vec<(str, str, str)> {
         ("slowlog-max-len", "128", "i"),
         ("timeout", "0", "i"),
         ("maxclients", "10000", "i"),
+        ("list-max-listpack-size", "-2", "i"),
         ("hash-max-listpack-entries", "512", "i"),
         ("hash-max-listpack-value", "64", "i"),
         ("set-max-intset-entries", "512", "i"),
@@ -58,6 +59,10 @@ priv fn apply_config(mut s: State) {
     s.notify = setting(s, "notify-keyspace-events")
     s.slow_us = std.num.parse_i64(setting(s, "slowlog-log-slower-than")) ?? -1
     s.node_max = std.num.max(limit_of(s, "stream-node-max-entries"), 1)
+    s.hash_max = Limits { n: limit_of(s, "hash-max-listpack-entries"), size: limit_of(s, "hash-max-listpack-value"), key: s.key }
+    s.set_max = Limits { n: limit_of(s, "set-max-intset-entries"), size: 0, key: s.key }
+    s.zset_max = Limits { n: limit_of(s, "zset-max-listpack-entries"), size: limit_of(s, "zset-max-listpack-value"), key: s.key }
+    s.list_fill = std.num.parse_i64(setting(s, "list-max-listpack-size")) ?? -2
     s.need_pass = setting(s, "requirepass").len() > 0
 }
 

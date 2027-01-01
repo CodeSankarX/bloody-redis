@@ -1,0 +1,130 @@
+namespace bredis
+
+/// A hash: fields and values in turn in one pack while small, then a hash table for good.
+pub struct Hash {
+    pack: Pack = Pack {}
+    /// The table, once there is one.
+    full: Vec<Store> = []
+}
+
+pub fn Hash.packed(h: Hash) -> bool { h.full.len() == 0 }
+
+pub fn Hash.len(h: Hash) -> u64 { if h.packed() { h.pack.n / 2 } else { h.full[0].len() } }
+
+/// Calls `use` with field `f`'s value. Whether there is one.
+pub fn Hash.with(h: Hash, f: [u8], use_it: |[u8]| -> ()) -> bool {
+    if h.packed() {
+        let .Some(at) = h.pack.find(Want.of(f), 2) else { return false }
+        let tmp: Vec<u8> = []
+        use_it(h.pack.word(h.pack.item(h.pack.item(at).next), mut tmp))
+        return true
+    }
+    let .Some(i) = h.full[0].find(f) else { return false }
+    use_it(h.full[0].value(i))
+    true
+}
+
+pub fn Hash.has(h: Hash, f: [u8]) -> bool { h.with(f) { _ => } }
+
+pub fn Hash.get(h: Hash, f: [u8]) -> Option<Vec<u8>> {
+    let out: Option<Vec<u8>> = .None
+    let _ = h.with(f) { v => out = .Some(v.to_vec()) }
+    out
+}
+
+/// Sets field `f`. Whether it is new.
+pub fn Hash.set(mut h: Hash, f: [u8], v: [u8], max: Limits) -> bool {
+    if h.packed() {
+        if f.len() <= max.size && v.len() <= max.size {
+            if h.pack.find(Want.of(f), 2) is .Some(at) {
+                h.pack.set(h.pack.item(at).next, v)
+                return false
+            }
+            h.pack.add(f)
+            h.pack.add(v)
+            if h.len() > max.n { h.spread(max.key) }
+            return true
+        }
+        h.spread(max.key)
+    }
+    h.full[0].put(f, v, [])
+}
+
+priv fn Hash.spread(mut h: Hash, key: std.crypto.SipKey) {
+    let map = Store.new(key)
+    h.each { f, v => let _ = map.put(f, v, []) }
+    h.full = [move map]
+    h.pack = Pack {}
+}
+
+pub fn Hash.remove(mut h: Hash, f: [u8]) -> bool {
+    if !h.packed() { return h.full[0].remove(f) }
+    let .Some(at) = h.pack.find(Want.of(f), 2) else { return false }
+    h.pack.cut(at, h.pack.item(h.pack.item(at).next).next, 2)
+    true
+}
+
+/// Visits the fields at places `from..to` of no particular order.
+pub fn Hash.walk(h: Hash, from: u64, to: u64, f: |[u8], [u8]| -> ()) {
+    if !h.packed() {
+        for i in from..to { f(h.full[0].name(i), h.full[0].value(i)) }
+        return
+    }
+    if from >= to { return }
+    let at = h.pack.seek(from * 2)
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    for _ in from..to {
+        let k = h.pack.item(at)
+        let v = h.pack.item(k.next)
+        f(h.pack.word(k, mut a), h.pack.word(v, mut b))
+        at = v.next
+    }
+}
+
+pub fn Hash.each(h: Hash, f: |[u8], [u8]| -> ()) { h.walk(0, h.len(), f) }
+
+/// Takes over `v`, fields and values in turn, from a snapshot.
+pub fn Hash.fill(mut h: Hash, v: Vec<Vec<u8>>, max: Limits) {
+    if v.len() / 2 <= max.n && distinct(v, max.key) {
+        // Nothing to look up, which would take a long time for many large hashes.
+        let small = true
+        for w in v { small = small && w.len() <= max.size }
+        if small {
+            for w in v { h.pack.add(w) }
+            return
+        }
+    }
+    for i in 0..v.len() / 2 { let _ = h.set(v[i * 2], v[i * 2 + 1], max) }
+}
+
+/// Whether every other word, from the first, is there once.
+priv fn distinct(v: Vec<Vec<u8>>, key: std.crypto.SipKey) -> bool {
+    let seen: std.SecureMap<Vec<u8>, ()> = std.SecureMap.with_key(key)
+    for i in 0..v.len() / 2 { seen.insert(v[i * 2].clone(), ()) }
+    seen.len() == v.len() / 2
+}
+
+test "a hash behaves the same packed and full" {
+    let key = std.crypto.SipKey.from_bytes([7; 16])
+    let small = Limits { n: 1000, size: 64, key }
+    let large = Limits { n: 0, size: 64, key }
+    let a = Hash {}
+    let b = Hash {}
+    let rng = std.rand.seeded(3)
+    for step in 0..3000u64 {
+        let f = if step % 5 == 0 { bytes_of("name${rng.below(20)}") } else { int_bytes(rng.below(60).to_i64()) }
+        if step % 4 == 3 {
+            assert a.remove(f) == b.remove(f)
+        } else {
+            let v = Vec.filled(rng.below(40), 'v')
+            if step % 3 == 0 { v = int_bytes(step.to_i64() * 1000003) }
+            assert a.set(f, v, small) == b.set(f, v, large)
+        }
+        assert a.get(f) == b.get(f) && a.len() == b.len()
+    }
+    assert a.packed() && !b.packed() && a.len() > 30
+    let same = true
+    a.each { f, v => same = same && b.get(f) == .Some(v.to_vec()) }
+    assert same
+}

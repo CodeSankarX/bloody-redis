@@ -1,0 +1,397 @@
+namespace bredis
+
+/// A hash table from bytes to bytes that keeps each key and its value side by side in one record,
+/// with no allocation of their own. Records of like size share pages, and the last one moves into
+/// any gap, so pages have no holes. Long records get a block each.
+///
+/// Entries are numbered from 0 without gaps; removing one gives its number to the last.
+pub struct Store {
+    key: std.crypto.SipKey
+    /// Open addressing: an entry's number plus one, above the low half of its key's hash, its tag.
+    /// 0 is free. One part that doubles up to [[PART]] slots, then twice as many parts each time:
+    /// growing in large blocks would leave as much memory behind as it uses.
+    index: Vec<Vec<u64>> = []
+    /// By number, in parts likewise, where the record is: its shelf, its place on the page and its page.
+    refs: Vec<Vec<u64>> = []
+    n: u64 = 0
+    /// Pages by shelf, each page full but the last.
+    shelves: Vec<Vec<Vec<u8>>> = []
+    longs: Vec<Vec<u8>> = []
+    /// Where records are put together.
+    spare: Vec<u8> = []
+}
+
+/// A record starts with its entry's number in four bytes and the sizes of key and value in two each,
+/// or the size of the key in four on [[LONG]].
+priv const TOP: u64 = 8
+
+priv const PAGE: u64 = 65536
+
+/// Slots in a full part of `index` or `refs`, which then is as large as a page.
+priv const PART: u64 = 8192
+
+/// The shelf for records over 1024 bytes.
+priv const LONG: u64 = 63
+
+/// Shelves are 8 bytes apart up to 128, then an eighth to a sixteenth.
+priv fn shelf_of(n: u64) -> u64 {
+    if n <= 128 { (n - 1) / 8 } else if n <= 256 { 15 + (n - 113) / 16 } else if n <= 512 { 23 + (n - 225) / 32 } else if n <= 1024 { 31 + (n - 449) / 64 } else { LONG }
+}
+
+/// The size of a record on `shelf`.
+@inline
+priv fn room_on(shelf: u64) -> u64 {
+    if shelf < 16 { (shelf + 1) * 8 } else if shelf < 24 { 128 + (shelf - 15) * 16 } else if shelf < 32 { 256 + (shelf - 23) * 32 } else { 512 + (shelf - 31) * 64 }
+}
+
+/// A record's shelf, page and start there. A long one's page is its place in `longs`.
+@inline
+priv fn spot(at: u64) -> (u64, u64, u64) {
+    let shelf = at & 63
+    if shelf == LONG { (shelf, at >> 6, 0) } else { (shelf, at >> 19, ((at >> 6) & 8191) * room_on(shelf)) }
+}
+
+pub fn Store.new(key: std.crypto.SipKey) -> Store { Store { key } }
+
+@inline
+pub fn Store.len(t: Store) -> u64 { t.n }
+
+@inline
+priv fn Store.at(t: Store, i: u64) -> u64 { t.refs[i / PART][i % PART] }
+
+@inline
+priv fn Store.move_to(mut t: Store, i: u64, at: u64) { t.refs[i / PART][i % PART] = at }
+
+/// The part of `index` for `tag`.
+@inline
+priv fn Store.part(t: Store, tag: u64) -> u64 { (tag / PART) & (t.index.len() - 1) }
+
+/// The key of entry `i`.
+@inline
+pub fn Store.name(t: Store, i: u64) -> [u8] from { t } {
+    let (shelf, page, at) = spot(t.at(i))
+    if shelf == LONG {
+        let b = t.longs[page].view_of()
+        return b[TOP..TOP + std.bytes.load_u32_le(b, 4).to_u64()]
+    }
+    let b = t.shelves[shelf][page].view_of()
+    b[at + TOP..at + TOP + std.bytes.load_u16_le(b, at + 4).to_u64()]
+}
+
+/// The value of entry `i`.
+@inline
+pub fn Store.value(t: Store, i: u64) -> [u8] from { t } {
+    let (shelf, page, at) = spot(t.at(i))
+    if shelf == LONG {
+        let b = t.longs[page].view_of()
+        return b[TOP + std.bytes.load_u32_le(b, 4).to_u64()..]
+    }
+    let b = t.shelves[shelf][page].view_of()
+    let from = at + TOP + std.bytes.load_u16_le(b, at + 4).to_u64()
+    b[from..from + std.bytes.load_u16_le(b, at + 6).to_u64()]
+}
+
+@inline
+pub fn Store.find(t: Store, k: [u8]) -> Option<u64> { if t.n == 0 { .None } else { t.seek(k, t.key.hash13(k) & 0xffffffff) } }
+
+priv fn Store.seek(t: Store, k: [u8], tag: u64) -> Option<u64> {
+    if t.index.len() == 0 { return .None }
+    let part = t.index[t.part(tag)].view_of()
+    let mask = part.len() - 1
+    let i = tag & mask
+    loop {
+        let x = part[i]
+        if x == 0 { return .None }
+        if x & 0xffffffff == tag && t.name((x >> 32) - 1).eq(k) { return .Some((x >> 32) - 1) }
+        i = (i + 1) & mask
+    }
+}
+
+/// Where in `index` entry `i` is.
+priv fn Store.slot(t: Store, i: u64) -> (u64, u64) {
+    let tag = t.key.hash13(t.name(i)) & 0xffffffff
+    let part = t.part(tag)
+    let mask = t.index[part].len() - 1
+    let at = tag & mask
+    while t.index[part][at] >> 32 != i + 1 { at = (at + 1) & mask }
+    (part, at)
+}
+
+/// Puts `x` in the first free slot for it.
+priv fn Store.enter(mut t: Store, x: u64) {
+    let tag = x & 0xffffffff
+    let part = t.part(tag)
+    let mask = t.index[part].len() - 1
+    let at = tag & mask
+    while t.index[part][at] != 0 { at = (at + 1) & mask }
+    t.index[part][at] = x
+}
+
+/// Sets `k`'s value to `a` followed by `b`. Whether `k` is new.
+pub fn Store.put(mut t: Store, k: [u8], a: [u8], b: [u8]) -> bool {
+    let tag = t.key.hash13(k) & 0xffffffff
+    if t.seek(k, tag) is .Some(i) {
+        t.set(i, a, b)
+        return false
+    }
+    t.add(k, tag, a, b)
+    true
+}
+
+priv fn Store.add(mut t: Store, k: [u8], tag: u64, a: [u8], b: [u8]) {
+    let i = t.n
+    // shortcut: 4 billion entries a table, as numbers have 32 bits; wider index slots past that.
+    if t.index.len() == 0 || (i + 1) * 4 > t.index.len() * t.index[0].len() * 3 { t.widen() }
+    let x = std.mem.take(mut t.spare)
+    begin(mut x, i, k, a.len() + b.len())
+    x.push_bytes(a)
+    x.push_bytes(b)
+    let at = t.shelve(x)
+    t.spare = move x
+    if i % PART == 0 { t.refs.push(if i == 0 { [] } else { Vec.with_capacity(PART) }) }
+    t.refs[i / PART].push(at)
+    t.n += 1
+    t.enter(((i + 1) << 32) | tag)
+}
+
+/// Starts a record in `x`, up to its value of `size` bytes.
+priv fn begin(mut x: Vec<u8>, i: u64, k: [u8], size: u64) {
+    x.clear()
+    x.push_u32_le(i.to_u32())
+    if shelf_of(TOP + k.len() + size) == LONG {
+        x.push_u32_le(k.len().to_u32())
+    } else {
+        x.push_u16_le(k.len().to_u16())
+        x.push_u16_le(size.to_u16())
+    }
+    x.push_bytes(k)
+}
+
+priv fn Store.widen(mut t: Store) {
+    let parts = t.index.len()
+    if parts == 0 {
+        t.index.push(Vec.filled(8, 0))
+        return
+    }
+    let size = t.index[0].len()
+    for _ in 0..(if size == PART { parts } else { 0 }) { t.index.push(Vec.filled(PART, 0)) }
+    for i in 0..parts {
+        let old = t.index[i].clone()
+        t.index[i] = Vec.filled(std.num.min(size * 2, PART), 0)
+        for x in old { if x != 0 { t.enter(x) } }
+    }
+}
+
+/// Puts a record on its shelf: where that is.
+priv fn Store.shelve(mut t: Store, x: [u8]) -> u64 {
+    let shelf = shelf_of(x.len())
+    if shelf == LONG {
+        t.longs.push(x.to_vec())
+        return LONG | ((t.longs.len() - 1) << 6)
+    }
+    let size = room_on(shelf)
+    while t.shelves.len() <= shelf { t.shelves.push([]) }
+    let page = t.shelves[shelf].len()
+    if page == 0 {
+        t.shelves[shelf].push([])
+    } else if t.shelves[shelf][page - 1].len() + size > PAGE {
+        t.shelves[shelf].push(Vec.with_capacity_u8(PAGE))
+    } else {
+        page -= 1
+    }
+    let at = t.shelves[shelf][page].len()
+    room(mut t.shelves[shelf][page], size)
+    t.shelves[shelf][page].push_bytes(x)
+    t.shelves[shelf][page].resize_u8(at + size, 0)
+    shelf | ((at / size) << 6) | (page << 19)
+}
+
+/// Gives up the record at `was`; the shelf's last one takes its place.
+priv fn Store.unshelve(mut t: Store, was: u64) {
+    let (shelf, page, at) = spot(was)
+    if shelf == LONG {
+        let _ = t.longs.swap_remove(page) ?? []
+        if page < t.longs.len() { t.move_to(std.bytes.load_u32_le(t.longs[page], 0).to_u64(), was) }
+        return
+    }
+    let size = room_on(shelf)
+    let last = t.shelves[shelf].len() - 1
+    let end = t.shelves[shelf][last].len() - size
+    if page == last {
+        if at != end { t.shelves[shelf][page].copy_within(at, end, size) }
+    } else {
+        let x = std.mem.take(mut t.spare)
+        x.clear()
+        x.push_bytes(t.shelves[shelf][last].view_range(end, end + size))
+        t.shelves[shelf][page].copy_from_slice(at, x, 0, size)
+        t.spare = move x
+    }
+    if page != last || at != end { t.move_to(std.bytes.load_u32_le(t.shelves[shelf][page], at).to_u64(), was) }
+    t.shelves[shelf][last].truncate(end)
+    if end == 0 { let _ = t.shelves[shelf].try_pop() }
+}
+
+/// Sets entry `i`'s value to `a` followed by `b`.
+pub fn Store.set(mut t: Store, i: u64, a: [u8], b: [u8]) {
+    let (shelf, page, at) = spot(t.at(i))
+    let n = t.name(i).len()
+    let from = at + TOP + n
+    let size = a.len() + b.len()
+    if shelf_of(TOP + n + size) == shelf {
+        if shelf != LONG {
+            t.shelves[shelf][page].copy_from_slice(from, a, 0, a.len())
+            t.shelves[shelf][page].copy_from_slice(from + a.len(), b, 0, b.len())
+            t.resized(shelf, page, at, size)
+            return
+        }
+        // A block much too big for the new value goes back.
+        if t.longs[page].cap() / 4 <= from + size {
+            t.longs[page].truncate(from)
+            t.longs[page].push_bytes(a)
+            t.longs[page].push_bytes(b)
+            return
+        }
+    }
+    let x = std.mem.take(mut t.spare)
+    begin(mut x, i, t.name(i), size)
+    x.push_bytes(a)
+    x.push_bytes(b)
+    t.replace(i, move x)
+}
+
+@inline
+priv fn Store.resized(mut t: Store, shelf: u64, page: u64, at: u64, size: u64) {
+    t.shelves[shelf][page][at + 6] = (size & 255).to_u8()
+    t.shelves[shelf][page][at + 7] = (size >> 8).to_u8()
+}
+
+/// Puts the record `x` in place of entry `i`'s.
+priv fn Store.replace(mut t: Store, i: u64, move x: Vec<u8>) {
+    t.unshelve(t.at(i))
+    t.move_to(i, t.shelve(x))
+    // Not worth keeping room for a long one.
+    if x.cap() <= 4096 { t.spare = move x }
+}
+
+/// Overwrites part of entry `i`'s value, from byte `from`.
+pub fn Store.write(mut t: Store, i: u64, from: u64, v: [u8]) {
+    let (shelf, page, at) = spot(t.at(i))
+    let to = at + TOP + t.name(i).len() + from
+    if shelf == LONG { t.longs[page].copy_from_slice(to, v, 0, v.len()) } else { t.shelves[shelf][page].copy_from_slice(to, v, 0, v.len()) }
+}
+
+/// Adds `v` and then `zeros` zero bytes to entry `i`'s value.
+pub fn Store.extend(mut t: Store, i: u64, v: [u8], zeros: u64) {
+    let (shelf, page, _) = spot(t.at(i))
+    if shelf == LONG {
+        t.longs[page].push_bytes(v)
+        t.longs[page].resize_u8(t.longs[page].len() + zeros, 0)
+        return
+    }
+    let x = std.mem.take(mut t.spare)
+    begin(mut x, i, t.name(i), t.value(i).len() + v.len() + zeros)
+    x.push_bytes(t.value(i))
+    x.push_bytes(v)
+    x.resize_u8(x.len() + zeros, 0)
+    t.replace(i, move x)
+}
+
+/// Removes entry `i`; the last entry takes its number.
+pub fn Store.drop(mut t: Store, i: u64) {
+    let (part, gap) = t.slot(i)
+    let mask = t.index[part].len() - 1
+    // Entries that were pushed along move back, so that searches needn't skip gaps.
+    let at = gap
+    loop {
+        at = (at + 1) & mask
+        let x = t.index[part][at]
+        if x == 0 { break }
+        if gap_reaches(x & mask, gap, at, mask) {
+            t.index[part][gap] = x
+            gap = at
+        }
+    }
+    t.index[part][gap] = 0
+    t.unshelve(t.at(i))
+    let last = t.n - 1
+    if i != last {
+        let (part, at) = t.slot(last)
+        t.index[part][at] = ((i + 1) << 32) | (t.index[part][at] & 0xffffffff)
+        t.move_to(i, t.at(last))
+        let (shelf, page, from) = spot(t.at(i))
+        if shelf == LONG { std.bytes.store_u32_le_slice(mut t.longs[page], from, i.to_u32()) } else { std.bytes.store_u32_le_slice(mut t.shelves[shelf][page], from, i.to_u32()) }
+    }
+    let _ = t.refs[last / PART].try_pop()
+    if last % PART == 0 { let _ = t.refs.try_pop() }
+    t.n = last
+}
+
+/// Whether an entry now at `at` that belongs at `home` may sit at `gap` instead.
+@inline
+@overflow(wrap)
+priv fn gap_reaches(home: u64, gap: u64, at: u64, mask: u64) -> bool { ((at - home) & mask) >= ((at - gap) & mask) }
+
+/// Removes `k`. Whether it was there.
+pub fn Store.remove(mut t: Store, k: [u8]) -> bool {
+    let .Some(i) = t.find(k) else { return false }
+    t.drop(i)
+    true
+}
+
+test "records go to the smallest shelf that holds them" {
+    for n in 8..1025u64 {
+        let shelf = shelf_of(n)
+        assert shelf < 40 && room_on(shelf) >= n && (shelf == 0 || room_on(shelf - 1) < n)
+    }
+    assert shelf_of(1025) == LONG
+}
+
+test "a store behaves like the standard map" {
+    let key = std.crypto.SipKey.from_bytes([7; 16])
+    let t = Store.new(key)
+    let m: std.SecureMap<Vec<u8>, Vec<u8>> = std.SecureMap.with_key(key)
+    let rng = std.rand.seeded(5)
+    for step in 0..90000u64 {
+        // Grows to thousands of keys, then shrinks to few.
+        let k = int_bytes(rng.below(40000).to_i64())
+        if rng.below(20) == 0 { k.resize_u8(k.len() + rng.below(1500), 'k') }
+        let v = Vec.filled(if rng.below(12) == 0 { rng.below(3000) } else { rng.below(60) }, 'a' + (step % 26).to_u8())
+        let op = rng.below(10)
+        let old: Option<Vec<u8>> = m.get_cloned(k)
+        if op < (if step < 60000 { 1 } else { 7 }) {
+            assert t.remove(k) == (m.remove(k) is .Some(_))
+        } else if op == 8 && old is .Some(was) {
+            let w = was.clone()
+            t.extend(t.find(k) ?? 0, v, 3)
+            w.push_bytes(v)
+            w.push_bytes([0, 0, 0])
+            m.insert(k.clone(), move w)
+        } else if op == 9 && old is .Some(was) {
+            let w = was.clone()
+            let from = rng.below(w.len() + 1)
+            t.write(t.find(k) ?? 0, from, v.view_range(0, std.num.min(v.len(), w.len() - from)))
+            w.copy_from_slice(from, v, 0, std.num.min(v.len(), w.len() - from))
+            m.insert(k.clone(), move w)
+        } else {
+            let cut = rng.below(v.len() + 1)
+            assert t.put(k, v.view_range(0, cut), v.view_range(cut, v.len())) == (old is .None)
+            m.insert(k.clone(), move v)
+        }
+        assert t.len() == m.len()
+        if step % 10000 == 9999 {
+            let bytes: u64 = 0
+            for i in 0..t.len() {
+                assert t.find(t.name(i)) == .Some(i)
+                assert m.get_cloned(t.name(i).to_vec()) == .Some(t.value(i).to_vec())
+                let (shelf, _, _) = spot(t.at(i))
+                if shelf != LONG { bytes += room_on(shelf) }
+            }
+            // No holes: the pages hold the records and nothing else.
+            for shelf in t.shelves { for p in shelf { bytes -= p.len() } }
+            assert bytes == 0
+        }
+    }
+    while t.len() > 0 { t.drop(rng.below(t.len())) }
+    for shelf in t.shelves { assert shelf.len() == 0 }
+    assert t.longs.len() == 0 && t.find(b"1") is .None
+}

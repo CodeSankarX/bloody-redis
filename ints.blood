@@ -1,0 +1,143 @@
+namespace bredis
+
+/// Integers in order, all as wide as the widest needs: Redis's intset.
+pub struct Ints {
+    /// Bytes for each: 2, 4 or 8.
+    width: u64 = 2
+    body: Vec<u8> = []
+}
+
+@inline
+pub fn Ints.len(s: Ints) -> u64 { s.body.len() / s.width }
+
+@inline
+pub fn Ints.at(s: Ints, i: u64) -> i64 {
+    match s.width {
+        2 => std.bytes.load_i16_le(s.body, i * 2).to_i64(),
+        4 => std.bytes.load_i32_le(s.body, i * 4).to_i64(),
+        _ => std.bytes.load_i64_le(s.body, i * 8),
+    }
+}
+
+/// Where `x` is or belongs.
+priv fn Ints.place(s: Ints, x: i64) -> u64 {
+    let a: u64 = 0
+    let b = s.len()
+    // Numbers often come in order.
+    if b > 0 && s.at(b - 1) < x { return b }
+    while a < b {
+        let mid = (a + b) / 2
+        if s.at(mid) < x { a = mid + 1 } else { b = mid }
+    }
+    a
+}
+
+pub fn Ints.has(s: Ints, x: i64) -> bool {
+    let i = s.place(x)
+    i < s.len() && s.at(i) == x
+}
+
+/// Whether `x` is new.
+pub fn Ints.add(mut s: Ints, x: i64) -> bool {
+    let need: u64 = if x >= -32768 && x < 32768 { 2 } else if x >= -2147483648 && x < 2147483648 { 4 } else { 8 }
+    if need > s.width {
+        let wide = Vec.with_capacity_u8((s.len() + 1) * need)
+        for i in 0..s.len() { push_low(mut wide, s.at(i).to_u64(), need) }
+        s.width = need
+        s.body = move wide
+    }
+    let i = s.place(x)
+    if i < s.len() && s.at(i) == x { return false }
+    let b: Vec<u8> = []
+    push_low(mut b, x.to_u64(), s.width)
+    splice(mut s.body, i * s.width, i * s.width, b)
+    true
+}
+
+pub fn Ints.remove(mut s: Ints, x: i64) -> bool {
+    let i = s.place(x)
+    if i == s.len() || s.at(i) != x { return false }
+    splice(mut s.body, i * s.width, (i + 1) * s.width, [])
+    true
+}
+
+/// A set: integers packed until it has too many or something else joins, then a hash table for
+/// good.
+pub struct Members {
+    ints: Ints = Ints {}
+    /// The table, once there is one.
+    full: Vec<Store> = []
+}
+
+pub fn Members.packed(s: Members) -> bool { s.full.len() == 0 }
+
+pub fn Members.len(s: Members) -> u64 { if s.packed() { s.ints.len() } else { s.full[0].len() } }
+
+pub fn Members.has(s: Members, m: [u8]) -> bool {
+    if !s.packed() { return s.full[0].find(m) is .Some(_) }
+    match parse_int(m) {
+        .Some(x) => s.ints.has(x),
+        .None => false,
+    }
+}
+
+/// Whether `m` is new.
+pub fn Members.add(mut s: Members, m: [u8], max: Limits) -> bool {
+    if s.packed() {
+        if parse_int(m) is .Some(x) {
+            if !s.ints.add(x) { return false }
+            if s.ints.len() > max.n { s.spread(max.key) }
+            return true
+        }
+        s.spread(max.key)
+    }
+    s.full[0].put(m, [], [])
+}
+
+priv fn Members.spread(mut s: Members, key: std.crypto.SipKey) {
+    let map = Store.new(key)
+    for i in 0..s.ints.len() { let _ = map.put(int_bytes(s.ints.at(i)), [], []) }
+    s.full = [move map]
+    s.ints = Ints {}
+}
+
+pub fn Members.remove(mut s: Members, m: [u8]) -> bool {
+    if !s.packed() { return s.full[0].remove(m) }
+    match parse_int(m) {
+        .Some(x) => s.ints.remove(x),
+        .None => false,
+    }
+}
+
+/// The member at place `i` of no particular order.
+pub fn Members.at(s: Members, i: u64) -> Vec<u8> { if s.packed() { int_bytes(s.ints.at(i)) } else { s.full[0].name(i).to_vec() } }
+
+/// Visits places `from..to`.
+pub fn Members.walk(s: Members, from: u64, to: u64, f: |[u8]| -> ()) {
+    if !s.packed() {
+        for i in from..to { f(s.full[0].name(i)) }
+        return
+    }
+    let tmp: Vec<u8> = []
+    for i in from..to {
+        tmp.clear()
+        tmp.push_i64(s.ints.at(i))
+        f(tmp)
+    }
+}
+
+pub fn Members.each(s: Members, f: |[u8]| -> ()) { s.walk(0, s.len(), f) }
+
+test "integer sets stay in order and widen" {
+    let s = Members {}
+    let max = Limits { n: 6, size: 0, key: std.crypto.SipKey.from_bytes([7; 16]) }
+    for x in ["5", "-3", "70000", "5", "-9223372036854775808", "0"] { let _ = s.add(x, max) }
+    assert s.len() == 5 && s.packed() && s.ints.width == 8
+    let out = ""
+    s.each { m => out.push("${lossy(m)},") }
+    assert out == "-9223372036854775808,-3,0,5,70000,"
+    assert s.remove("0") && !s.remove("0") && !s.remove("x") && s.has("70000") && !s.has("070000")
+    assert s.add("1", max) && s.add("2", max) && s.packed()
+    assert s.add("3", max) && !s.packed() && s.len() == 7
+    assert s.has("-3") && s.remove("-3") && !s.has("-3")
+}

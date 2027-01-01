@@ -318,7 +318,7 @@ priv fn info_section(s: State, name: str) -> str {
                 if n > 0 {
                     let total: i64 = 0
                     let m = s.dbs[i].expires.len()
-                    for t in s.dbs[i].expires.values_view() { total += std.num.max(t - s.now, 0) }
+                    for j in 0..m { total += std.num.max(s.dbs[i].until(j) - s.now, 0) }
                     let avg = if m == 0 { 0 } else { total / m.to_i64() }
                     out.push("db$i:keys=$n,expires=$m,avg_ttl=$avg\r\n")
                 }
@@ -579,23 +579,22 @@ priv fn weigh(s: State, kind: Kind, slot: u64, data: u64) -> u64 {
         .Str => data,
         .List => {
             let n: u64 = 0
-            for i in 0..s.lists[slot].len() { n += s.lists[slot].at(i).len() + 24 }
+            for p in s.lists[slot].nodes { n += p.body.len() + 39 }
             n
         },
         .Hash => {
-            let n: u64 = 0
-            for k in s.hashes[slot].keys_view() { n += k.len() + 32 }
-            for v in s.hashes[slot].values_view() { n += v.len() + 24 }
+            let n = s.hashes[slot].pack.body.len()
+            if !s.hashes[slot].packed() { s.hashes[slot].each { f, v => n += f.len() + v.len() + 56 } }
             n
         },
         .Set => {
-            let n: u64 = 0
-            for k in s.sets[slot].keys_view() { n += k.len() + 32 }
+            let n = s.sets[slot].ints.body.len()
+            if !s.sets[slot].packed() { s.sets[slot].each { m => n += m.len() + 32 } }
             n
         },
         .ZSet => {
-            let n: u64 = 0
-            for k in s.zsets[slot].map.keys_view() { n += k.len() + 56 }
+            let n = s.zsets[slot].pack.body.len()
+            if !s.zsets[slot].packed() { s.zsets[slot].span(0, s.zsets[slot].len()) { m, _ => n += m.len() + 56 } }
             n
         },
         .Stream => s.streams[slot].weight(),
@@ -609,8 +608,8 @@ priv fn cmd_memory(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
             r.null()
             return .Ok(())
         }
-        let e = s.dbs[s.cur].map.values_view()[i]
-        r.count(weigh(s, e.kind, e.slot, e.data.len()) + a.at(2).len() + 72)
+        let m = s.dbs[s.cur].meta(i)
+        r.count(weigh(s, m.kind, m.slot, s.dbs[s.cur].text(i).len()) + a.at(2).len() + 32)
     } else if a.is(1, "doctor") && a.len() == 2 {
         r.text("Hi Sam, I can't find any memory issue in your instance. I can only account for what occurs on this base.\n")
     } else if a.is(1, "purge") && a.len() == 2 {

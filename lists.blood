@@ -12,7 +12,7 @@ priv fn push_all(mut s: State, a: Args, head: bool, only_if: bool, mut r: Reply)
         return .Ok(())
     }
     let slot = slot_for(mut s, k, .List)?
-    for i in 2..a.len() { s.lists[slot].push(head, a.at(i).to_vec()) }
+    for i in 2..a.len() { s.lists[slot].push(head, a.at(i), s.list_fill) }
     r.count(s.lists[slot].len())
     changed(mut s, k)
     signal(mut s, k)
@@ -87,7 +87,7 @@ priv fn cmd_lrange(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     }
     let (x, y) = bounds(s.lists[slot].len(), from, to)
     r.array(y - x)
-    for i in x..y { r.bulk(s.lists[slot].at(i)) }
+    s.lists[slot].walk(x, y - x) { w => r.bulk(w) }
     .Ok(())
 }
 
@@ -112,7 +112,7 @@ priv fn cmd_lindex(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
 priv fn cmd_lset(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let .Some(slot) = slot_of(mut s, a.at(1), .List)? else { return .Err(.NoKey) }
     let .Some(i) = index(s.lists[slot].len(), a.int(2)?) else { return .Err(.Range) }
-    s.lists[slot].set(i, a.at(3).to_vec())
+    s.lists[slot].set(i, a.at(3), s.list_fill)
     changed(mut s, a.at(1))
     notify(mut s, 'l', "lset", a.at(1))
     r.ok()
@@ -126,16 +126,19 @@ priv fn cmd_linsert(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         return .Ok(())
     }
     let n = s.lists[slot].len()
-    for i in 0..n {
-        if s.lists[slot].at(i).eq(a.at(3)) {
-            s.lists[slot].insert(if a.is(2, "before") { i } else { i + 1 }, a.at(4).to_vec())
-            changed(mut s, a.at(1))
-            notify(mut s, 'l', "linsert", a.at(1))
-            r.count(n + 1)
-            return .Ok(())
-        }
+    let found: Option<u64> = .None
+    s.lists[slot].search(a.at(3), false, n) { i =>
+        found = .Some(i)
+        false
     }
-    r.int(-1)
+    let .Some(i) = found else {
+        r.int(-1)
+        return .Ok(())
+    }
+    s.lists[slot].insert(if a.is(2, "before") { i } else { i + 1 }, a.at(4), s.list_fill)
+    changed(mut s, a.at(1))
+    notify(mut s, 'l', "linsert", a.at(1))
+    r.count(n + 1)
     .Ok(())
 }
 
@@ -195,17 +198,13 @@ priv fn cmd_lpos(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     if slot_of(mut s, a.at(1), .List)? is .Some(slot) {
         let n = s.lists[slot].len()
         let skip = rank.abs() - 1
-        for step in 0..n {
-            if most > 0 && step.to_i64() >= most { break }
-            let at = if rank > 0 { step } else { n - 1 - step }
-            if s.lists[slot].at(at).eq(a.at(2)) {
-                if skip > 0 {
-                    skip -= 1
-                } else {
-                    hits.push(at)
-                    if count < 0 || (count > 0 && hits.len().to_i64() == count) { break }
-                }
+        s.lists[slot].search(a.at(2), rank < 0, if most > 0 { most.to_u64() } else { n }) { at =>
+            if skip > 0 {
+                skip -= 1
+                return true
             }
+            hits.push(at)
+            count == 0 || hits.len().to_i64() < count
         }
     }
     if count >= 0 {
@@ -227,7 +226,7 @@ priv fn move_item(mut s: State, a: Args, from_head: bool, to_head: bool, mut r: 
     r.bulk(x)
     // The same list may be both ends, so the push comes before an empty source is dropped.
     let to = slot_for(mut s, a.at(2), .List)?
-    s.lists[to].push(to_head, move x)
+    s.lists[to].push(to_head, x, s.list_fill)
     changed(mut s, a.at(1))
     touch(mut s, a.at(2))
     notify(mut s, 'l', if from_head { "lpop" } else { "rpop" }, a.at(1))

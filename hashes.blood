@@ -1,22 +1,7 @@
 namespace bredis
 
-/// The value of field `f` in the hash in `slot`.
-priv fn field(s: State, slot: u64, f: [u8]) -> Option<[u8]> from { s } {
-    let .Some(i) = s.hashes[slot].index_of_slice_opt(f) else { return .None }
-    .Some(s.hashes[slot].values_view()[i].view_of())
-}
-
 /// Sets field `f`. Whether it is new.
-priv fn set_field(mut s: State, slot: u64, f: [u8], v: [u8]) -> bool {
-    if s.hashes[slot].index_of_slice_opt(f) is .Some(i) {
-        let vs = s.hashes[slot].values_view_mut()
-        vs[i].clear()
-        vs[i].push_bytes(v)
-        return false
-    }
-    s.hashes[slot].insert(f.to_vec(), v.to_vec())
-    true
-}
+priv fn set_field(mut s: State, slot: u64, f: [u8], v: [u8]) -> bool { s.hashes[slot].set(f, v, s.hash_max) }
 
 priv fn hset(mut s: State, a: Args) -> Result<i64, Fail> {
     if a.len() % 2 != 0 { return .Err(.Msg(bad_arity(lower_str(a.at(0))))) }
@@ -43,7 +28,7 @@ priv fn cmd_hmset(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
 
 priv fn cmd_hsetnx(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let slot = slot_for(mut s, a.at(1), .Hash)?
-    let free = field(s, slot, a.at(2)) is .None
+    let free = !s.hashes[slot].has(a.at(2))
     if free {
         let _ = set_field(mut s, slot, a.at(2), a.at(3))
         changed(mut s, a.at(1))
@@ -55,10 +40,7 @@ priv fn cmd_hsetnx(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
 
 priv fn cmd_hget(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     if slot_of(mut s, a.at(1), .Hash)? is .Some(slot) {
-        if field(s, slot, a.at(2)) is .Some(v) {
-            r.bulk(v)
-            return .Ok(())
-        }
+        if s.hashes[slot].with(a.at(2), { v => r.bulk(v) }) { return .Ok(()) }
     }
     r.null()
     .Ok(())
@@ -68,14 +50,11 @@ priv fn cmd_hmget(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let slot = slot_of(mut s, a.at(1), .Hash)?
     r.array(a.len() - 2)
     for i in 2..a.len() {
-        let v: Option<[u8]> = match slot {
-            .Some(h) => field(s, h, a.at(i)),
-            .None => .None,
+        let found = match slot {
+            .Some(h) => s.hashes[h].with(a.at(i)) { v => r.bulk(v) },
+            .None => false,
         }
-        match v {
-            .Some(x) => r.bulk(x),
-            .None => r.null(),
-        }
+        if !found { r.null() }
     }
     .Ok(())
 }
@@ -84,7 +63,7 @@ priv fn cmd_hdel(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let n: i64 = 0
     if slot_of(mut s, a.at(1), .Hash)? is .Some(slot) {
         for i in 2..a.len() {
-            if s.hashes[slot].remove(a.at(i).to_vec()) is .Some(_) { n += 1 }
+            if s.hashes[slot].remove(a.at(i)) { n += 1 }
         }
         if n > 0 {
             changed(mut s, a.at(1))
@@ -107,7 +86,7 @@ priv fn cmd_hlen(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
 priv fn cmd_hexists(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let slot = slot_of(mut s, a.at(1), .Hash)?
     r.flag(match slot {
-        .Some(h) => field(s, h, a.at(2)) is .Some(_),
+        .Some(h) => s.hashes[h].has(a.at(2)),
         .None => false,
     })
     .Ok(())
@@ -115,10 +94,7 @@ priv fn cmd_hexists(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
 
 priv fn cmd_hstrlen(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     if slot_of(mut s, a.at(1), .Hash)? is .Some(slot) {
-        if field(s, slot, a.at(2)) is .Some(v) {
-            r.count(v.len())
-            return .Ok(())
-        }
+        if s.hashes[slot].with(a.at(2), { v => r.count(v.len()) }) { return .Ok(()) }
     }
     r.int(0)
     .Ok(())
@@ -129,12 +105,10 @@ priv fn cmd_hgetall(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         r.map(0)
         return .Ok(())
     }
-    let ks = s.hashes[slot].keys_view()
-    let vs = s.hashes[slot].values_view()
-    r.map(ks.len())
-    for i in 0..ks.len() {
-        r.bulk(ks[i])
-        r.bulk(vs[i])
+    r.map(s.hashes[slot].len())
+    s.hashes[slot].each { f, v =>
+        r.bulk(f)
+        r.bulk(v)
     }
     .Ok(())
 }
@@ -145,7 +119,7 @@ priv fn cmd_hkeys(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         return .Ok(())
     }
     r.array(s.hashes[slot].len())
-    for k in s.hashes[slot].keys_view() { r.bulk(k) }
+    s.hashes[slot].each { f, _ => r.bulk(f) }
     .Ok(())
 }
 
@@ -155,7 +129,7 @@ priv fn cmd_hvals(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         return .Ok(())
     }
     r.array(s.hashes[slot].len())
-    for v in s.hashes[slot].values_view() { r.bulk(v) }
+    s.hashes[slot].each { _, v => r.bulk(v) }
     .Ok(())
 }
 
@@ -163,7 +137,7 @@ priv fn cmd_hincrby(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let by = a.int(3)?
     let old: i64 = 0
     if slot_of(mut s, a.at(1), .Hash)? is .Some(h) {
-        if field(s, h, a.at(2)) is .Some(v) {
+        if s.hashes[h].get(a.at(2)) is .Some(v) {
             let .Some(n) = parse_int(v) else { return .Err(.Msg("ERR hash value is not an integer")) }
             old = n
         }
@@ -181,7 +155,7 @@ priv fn cmd_hincrbyfloat(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail
     let by = a.float(3)?
     let old: f64 = 0.0
     if slot_of(mut s, a.at(1), .Hash)? is .Some(h) {
-        if field(s, h, a.at(2)) is .Some(v) {
+        if s.hashes[h].get(a.at(2)) is .Some(v) {
             let .Some(x) = parse_float(v) else { return .Err(.Msg("ERR hash value is not a float")) }
             old = x
         }
@@ -200,31 +174,27 @@ priv fn cmd_hincrbyfloat(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail
 
 priv fn cmd_hscan(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let o = scan_opts(a, 2, false)?
-    let hits: Vec<u64> = []
+    let hits = Owned {}
     let next: u64 = 0
-    let slot = slot_of(mut s, a.at(1), .Hash)?
-    if slot is .Some(h) {
-        let ks = s.hashes[h].keys_view()
-        let (from, to) = scan_small(o, ks.len())
+    if slot_of(mut s, a.at(1), .Hash)? is .Some(h) {
+        let (from, to) = scan_small(o, s.hashes[h].len(), s.hashes[h].packed())
         next = from
-        for i in from..to {
-            if fits(o, ks[i]) { hits.push(i) }
+        s.hashes[h].walk(from, to) { f, v =>
+            if fits(o, f) {
+                hits.push(f)
+                hits.push(v)
+            }
         }
     }
     r.array(2)
     r.text("$next")
-    r.array(hits.len() * 2)
-    if slot is .Some(h) {
-        for i in hits {
-            r.bulk(s.hashes[h].keys_view()[i])
-            r.bulk(s.hashes[h].values_view()[i])
-        }
-    }
+    r.array(hits.args().len())
+    for i in 0..hits.args().len() { r.bulk(hits.args().at(i)) }
     .Ok(())
 }
 
 /// [[scan_span]], but a small collection comes back whole, as Redis's compact encodings do.
-priv fn scan_small(o: ScanOpts, n: u64) -> (u64, u64) { if n <= 128 { (0, n) } else { scan_span(o, n) } }
+priv fn scan_small(o: ScanOpts, n: u64, packed: bool) -> (u64, u64) { if packed || n <= 128 { (0, n) } else { scan_span(o, n) } }
 
 /// Random picks from `n` items: distinct for a positive `count`, with repeats for a negative one.
 priv fn picks(mut rng: std.rand.Rng, n: u64, count: i64) -> Vec<u64> {
@@ -266,15 +236,30 @@ priv fn cmd_hrandfield(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> 
     }
     let hits = picks(mut s.rng, s.hashes[h].len(), count)
     if a.len() == 2 {
-        r.bulk(s.hashes[h].keys_view()[hits[0]])
+        s.hashes[h].walk(hits[0], hits[0] + 1) { f, _ => r.bulk(f) }
         return .Ok(())
     }
     let pairs = a.len() == 4
     r.array(if pairs && !r.resp3 { hits.len() * 2 } else { hits.len() })
+    // A walk to each of many places in a pack would take too long.
+    let words = Owned {}
+    if s.hashes[h].packed() {
+        s.hashes[h].each { f, v =>
+            words.push(f)
+            words.push(v)
+        }
+    }
     for i in hits {
         if pairs && r.resp3 { r.array(2) }
-        r.bulk(s.hashes[h].keys_view()[i])
-        if pairs { r.bulk(s.hashes[h].values_view()[i]) }
+        if s.hashes[h].packed() {
+            r.bulk(words.args().at(i * 2))
+            if pairs { r.bulk(words.args().at(i * 2 + 1)) }
+        } else {
+            s.hashes[h].walk(i, i + 1) { f, v =>
+                r.bulk(f)
+                if pairs { r.bulk(v) }
+            }
+        }
     }
     .Ok(())
 }

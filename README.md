@@ -21,7 +21,7 @@ Each compares against real Redis, and clears the servers it is pointed at.
 | | |
 |---|---|
 | `blood test` | unit tests |
-| `python3 tests/compare.py REDIS_PORT BREDIS_PORT 30000 1` | 945 scripted replies, then random commands (count, seed) |
+| `python3 tests/compare.py REDIS_PORT BREDIS_PORT 30000 1` | 947 scripted replies, then random commands (count, seed) |
 | `python3 tests/network.py REDIS_PORT BREDIS_PORT` | split packets, auth, RESP3, blocking, kills, limits |
 | `python3 tests/persist.py REDIS_SERVER BREDIS` | each reads the other's files; crashes and torn logs |
 | `python3 tests/crash.py BREDIS_PORT` | extreme arguments and damaged data; it must survive |
@@ -35,35 +35,40 @@ medians of 3 to 5 alternating rounds on a machine with other apps open. Single r
 
 | requests/s | Redis | bredis | |
 |---|---:|---:|---:|
-| SET, 16 pipelined | 933k | 1,674k | 1.79x |
-| GET, 16 pipelined | 775k | 1,490k | 1.92x |
-| INCR, 16 pipelined | 941k | 1,322k | 1.40x |
-| LPUSH, 16 pipelined | 1,105k | 1,720k | 1.56x |
-| RPUSH, 16 pipelined | 1,345k | 1,724k | 1.28x |
-| LPOP, 16 pipelined | 1,203k | 1,633k | 1.36x |
-| RPOP, 16 pipelined | 1,286k | 1,839k | 1.43x |
-| SADD, 16 pipelined | 1,048k | 1,504k | 1.43x |
-| HSET, 16 pipelined | 854k | 1,524k | 1.78x |
-| SPOP, 16 pipelined | 1,196k | 1,900k | 1.59x |
-| ZADD, 16 pipelined | 305k | 786k | 2.58x |
-| ZPOPMIN, 16 pipelined | 1,282k | 1,839k | 1.43x |
-| MSET, 16 pipelined | 183k | 558k | 3.05x |
-| LRANGE_100, 16 pipelined | 120k | 121k | 1.01x |
-| LRANGE_300, 16 pipelined | 31k | 41k | 1.33x |
+| SET, 16 pipelined | 1,264k | 2,174k | 1.72x |
+| GET, 16 pipelined | 1,338k | 2,036k | 1.52x |
+| INCR, 16 pipelined | 1,301k | 1,806k | 1.39x |
+| LPUSH, 16 pipelined | 1,465k | 2,005k | 1.37x |
+| RPUSH, 16 pipelined | 1,544k | 2,073k | 1.34x |
+| LPOP, 16 pipelined | 1,363k | 2,041k | 1.50x |
+| RPOP, 16 pipelined | 1,408k | 1,848k | 1.31x |
+| SADD, 16 pipelined | 1,282k | 1,923k | 1.50x |
+| HSET, 16 pipelined | 1,026k | 1,914k | 1.87x |
+| SPOP, 16 pipelined | 1,501k | 1,923k | 1.28x |
+| ZADD, 16 pipelined | 491k | 959k | 1.95x |
+| ZPOPMIN, 16 pipelined | 1,590k | 1,932k | 1.21x |
+| MSET, 16 pipelined | 225k | 660k | 2.93x |
+| LRANGE_100, 16 pipelined | 115k | 123k | 1.07x |
+| LRANGE_300, 16 pipelined | 36k | 41k | 1.14x |
 
-One request at a time, the two are level (0.87x to 1.09x, `MSET` 1.39x): nearly all the time goes to
-the operating system's network calls.
+One request at a time, the two are level (0.93x to 1.17x, `MSET` 1.33x): nearly all the time goes to
+the operating system's network calls. Small collections are searched from end to end, as in Redis. At
+their largest, `HGET` and `ZADD` ran at 1.2x to 2x Redis's speed and `ZRANK` at 0.85x.
 
-bredis needs more memory. It has none of Redis's compact encodings for small collections:
+Memory for the same data, the whole process:
 
 | | Redis | bredis | |
 |---|---:|---:|---:|
-| 1M strings | 108 MB | 213 MB | 2.0x |
-| 1M hash fields | 76 MB | 197 MB | 2.6x |
-| 1M set members | 58 MB | 116 MB | 2.0x |
-| 1M sorted members | 114 MB | 170 MB | 1.5x |
-| 1M list items | 15 MB | 77 MB | 5.3x |
-| 100k small hashes | 34 MB | 354 MB | 10.5x |
+| 1M strings | 109 MB | 78 MB | 0.7x |
+| 1M hash fields | 76 MB | 78 MB | 1.0x |
+| 1M set members | 60 MB | 58 MB | 1.0x |
+| 1M sorted members | 113 MB | 107 MB | 0.9x |
+| 1M list items | 14 MB | 15 MB | 1.0x |
+| 100k small hashes | 33 MB | 50 MB | 1.5x |
+
+Small collections are packed in Redis's own listpack and intset layouts, up to the same limits
+(`hash-max-listpack-entries` and the like). In larger ones, and for keys, each name and value share one
+record on a page of records of that size.
 
 ## What is missing
 

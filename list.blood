@@ -1,120 +1,274 @@
 namespace bredis
 
-/// A list as two stacks back to back: `front` holds the head reversed, `back` the tail. Both ends
-/// push and pop in constant time, and any index is one read.
+/// A list as a chain of packs, each filled up to `list-max-listpack-size`: Redis's quicklist.
 pub struct List {
-    front: Vec<Vec<u8>> = []
-    back: Vec<Vec<u8>> = []
+    nodes: Vec<Pack> = []
+    n: u64 = 0
 }
 
-pub fn List.len(l: List) -> u64 { l.front.len() + l.back.len() }
+pub fn List.len(l: List) -> u64 { l.n }
 
-pub fn List.at(l: List, i: u64) -> [u8] from { l } {
-    let f = l.front.len()
-    if i < f { l.front[f - 1 - i].view_of() } else { l.back[i - f].view_of() }
+/// Whether `size` more bytes fit in `p`: for a negative `fill` by bytes, 4 kB for -1 and twice as
+/// much for each below it, otherwise by count, in at most 8 kB.
+priv fn fits_in(p: Pack, size: u64, fill: i64) -> bool {
+    // Counted as Redis counts it, so that lists split at the same places.
+    let after = p.body.len() + size + 15
+    if fill < 0 { after <= 2048 << std.num.min(fill.abs().to_u64(), 5) } else { after <= 8192 && p.n.to_i64() < fill }
 }
 
-pub fn List.set(mut l: List, i: u64, move x: Vec<u8>) {
-    let f = l.front.len()
-    if i < f { l.front[f - 1 - i] = move x } else { l.back[i - f] = move x }
-}
-
-pub fn List.push(mut l: List, head: bool, move x: Vec<u8>) {
-    if head { l.front.push(move x) } else { l.back.push(move x) }
+pub fn List.push(mut l: List, head: bool, x: [u8], fill: i64) {
+    let k = l.nodes.len()
+    let i = if head || k == 0 { 0 } else { k - 1 }
+    l.n += 1
+    if k > 0 && fits_in(l.nodes[i], x.len(), fill) {
+        if head { l.nodes[i].insert(0, x) } else { l.nodes[i].add(x) }
+        return
+    }
+    let p = Pack {}
+    p.add(x)
+    if k == 0 { l.nodes = [move p] } else { l.nodes.insert(if head { 0 } else { k }, move p) ?? () }
 }
 
 /// Takes the first or last item; the list must not be empty.
 pub fn List.pop(mut l: List, head: bool) -> Vec<u8> {
-    if head {
-        if l.front.len() == 0 { refill(mut l.front, mut l.back) }
-        l.front.try_pop() ?? []
-    } else {
-        if l.back.len() == 0 { refill(mut l.back, mut l.front) }
-        l.back.try_pop() ?? []
-    }
+    let i = if head { 0 } else { l.nodes.len() - 1 }
+    let end = l.nodes[i].body.len()
+    let at = if head { 0 } else { l.nodes[i].before(end) }
+    let x = l.nodes[i].owned(at)
+    if head { end = l.nodes[i].item(0).next }
+    l.nodes[i].cut(at, end, 1)
+    l.n -= 1
+    if l.nodes[i].n == 0 { let _ = l.nodes.try_remove(i) }
+    x
 }
 
-/// Moves the half of `full` nearest to the empty stack over to it, so that alternating pops from
-/// both ends stay cheap.
-priv fn refill(mut empty: Vec<Vec<u8>>, mut full: Vec<Vec<u8>>) {
-    let n = (full.len() + 1) / 2
-    empty.reserve(n)
-    let i = n
-    while i > 0 {
-        i -= 1
-        empty.push(std.mem.take(mut full[i]))
+/// Item `i`'s pack, and its number there. The length gives the place after the last item.
+priv fn List.locate(l: List, i: u64) -> (u64, u64) {
+    let left = i
+    if i > l.n / 2 {
+        let back = l.n - i
+        let k = l.nodes.len()
+        loop {
+            k -= 1
+            if back <= l.nodes[k].n { return (k, l.nodes[k].n - back) }
+            back -= l.nodes[k].n
+        }
     }
-    full.drop_front(n)
+    let k: u64 = 0
+    while left >= l.nodes[k].n {
+        left -= l.nodes[k].n
+        k += 1
+    }
+    (k, left)
 }
 
-/// Puts `x` before index `i`, which may be the length.
-pub fn List.insert(mut l: List, i: u64, move x: Vec<u8>) {
-    let f = l.front.len()
-    if i <= f { l.front.insert(f - i, move x) ?? () } else { l.back.insert(i - f, move x) ?? () }
+pub fn List.at(l: List, i: u64) -> Vec<u8> {
+    let (k, j) = l.locate(i)
+    l.nodes[k].owned(l.nodes[k].seek(j))
+}
+
+/// Puts `x` in place of item `i`.
+pub fn List.set(mut l: List, i: u64, x: [u8], fill: i64) {
+    let (k, j) = l.locate(i)
+    let at = l.nodes[k].seek(j)
+    let it = l.nodes[k].item(at)
+    // What doesn't fit goes in afresh, which may split the pack.
+    if x.len() <= it.to - it.from || l.nodes[k].n == 1 || fits_in(l.nodes[k], x.len(), fill) { return l.nodes[k].set(at, x) }
+    l.nodes[k].cut(at, it.next, 1)
+    l.n -= 1
+    l.insert(i, x, fill)
+}
+
+/// Puts `x` before item `i`, which may be the length.
+pub fn List.insert(mut l: List, i: u64, x: [u8], fill: i64) {
+    if i == 0 || i == l.n { return l.push(i == 0, x, fill) }
+    let (k, j) = l.locate(i)
+    l.n += 1
+    let at = l.nodes[k].seek(j)
+    if fits_in(l.nodes[k], x.len(), fill) { return l.nodes[k].insert(at, x) }
+    if j > 0 && j < l.nodes[k].n {
+        let end = l.nodes[k].body.len()
+        let moved = l.nodes[k].n - j
+        let tail = Pack { body: l.nodes[k].body.view_range(at, end).to_vec(), n: moved }
+        l.nodes[k].cut(at, end, moved)
+        l.nodes.insert(k + 1, move tail) ?? ()
+        if fits_in(l.nodes[k], x.len(), fill) { return l.nodes[k].add(x) }
+        k += 1
+    } else if j == 0 && k > 0 && fits_in(l.nodes[k - 1], x.len(), fill) {
+        return l.nodes[k - 1].add(x)
+    } else if j > 0 {
+        k += 1
+    }
+    let p = Pack {}
+    p.add(x)
+    l.nodes.insert(k, move p) ?? ()
 }
 
 /// Keeps items `from` up to, not including, `to`.
 pub fn List.keep(mut l: List, from: u64, to: u64) {
-    let f = l.front.len()
-    if to > f { l.back.truncate(to - f) } else { l.back.clear() }
-    if from > f { l.back.drop_front(from - f) }
-    if from >= f { l.front.clear() } else { l.front.truncate(f - from) }
-    if to < f { l.front.drop_front(f - to) }
+    if from >= to {
+        l = List {}
+        return
+    }
+    if to < l.n {
+        let (k, j) = l.locate(to)
+        let end = l.nodes[k].body.len()
+        let at = l.nodes[k].seek(j)
+        l.nodes[k].cut(at, end, l.nodes[k].n - j)
+        l.nodes.truncate(if j == 0 { k } else { k + 1 })
+    }
+    l.n = to
+    if from > 0 {
+        let (k, j) = l.locate(from)
+        l.nodes[k].cut(0, l.nodes[k].seek(j), j)
+        l.nodes.drop_front(k)
+    }
+    l.n = to - from
+}
+
+/// Visits `n` items from item `from`.
+pub fn List.walk(l: List, from: u64, n: u64, f: |[u8]| -> ()) {
+    if n == 0 { return }
+    let (k, j) = l.locate(from)
+    let at = l.nodes[k].seek(j)
+    let tmp: Vec<u8> = []
+    let left = n
+    loop {
+        let it = l.nodes[k].item(at)
+        f(l.nodes[k].word(it, mut tmp))
+        left -= 1
+        if left == 0 { return }
+        at = it.next
+        if at == l.nodes[k].body.len() {
+            k += 1
+            at = 0
+        }
+    }
+}
+
+/// Calls `hit` with the place of each item equal to `x`, from the tail when `back`, until it
+/// answers false, among the first `most` items.
+pub fn List.search(l: List, x: [u8], back: bool, most: u64, hit: |u64| -> bool) {
+    let w = Want.of(x)
+    let k: u64 = if back && l.nodes.len() > 0 { l.nodes.len() - 1 } else { 0 }
+    let at: u64 = if back && l.nodes.len() > 0 { l.nodes[k].body.len() } else { 0 }
+    for step in 0..std.num.min(l.n, most) {
+        if back {
+            if at == 0 {
+                k -= 1
+                at = l.nodes[k].body.len()
+            }
+            at = l.nodes[k].before(at)
+        } else if at == l.nodes[k].body.len() {
+            k += 1
+            at = 0
+        }
+        let it = l.nodes[k].item(at)
+        if l.nodes[k].holds(it, w) && !hit(if back { l.n - 1 - step } else { step }) { return }
+        if !back { at = it.next }
+    }
 }
 
 /// Removes up to `limit` items equal to `x` (all when 0), from the tail when `back`.
 pub fn List.remove(mut l: List, x: [u8], limit: u64, back: bool) -> u64 {
-    let n = l.len()
+    let w = Want.of(x)
+    // From the tail, the first matches stay: all but the last `limit`.
+    let skip: u64 = 0
+    if back && limit > 0 {
+        l.search(x, false, l.n) { _ =>
+            skip += 1
+            true
+        }
+        skip -= std.num.min(skip, limit)
+    }
     let gone: u64 = 0
-    let kept: Vec<bool> = Vec.filled(n, true)
-    for step in 0..n {
-        let i = if back { n - 1 - step } else { step }
-        if (limit == 0 || gone < limit) && l.at(i).eq(x) {
-            kept[i] = false
-            gone += 1
+    for p in mut l.nodes {
+        let at: u64 = 0
+        while at < p.body.len() && (limit == 0 || gone < limit) {
+            let it = p.item(at)
+            if !p.holds(it, w) {
+                at = it.next
+            } else if skip > 0 {
+                skip -= 1
+                at = it.next
+            } else {
+                p.cut(at, it.next, 1)
+                gone += 1
+            }
         }
     }
-    if gone == 0 { return 0 }
-    let f = l.front.len()
-    let i: u64 = f
-    l.front.retain { _ =>
-        i -= 1
-        kept[i]
-    }
-    i = f
-    l.back.retain { _ =>
-        i += 1
-        kept[i - 1]
-    }
+    l.nodes.retain { p => p.n > 0 }
+    l.n -= gone
     gone
 }
 
-test "a list works from both ends" {
-    let l = List {}
-    for i in 0..10i64 { l.push(i % 2 == 0, int_bytes(i)) }
-    // 8 6 4 2 0 1 3 5 7 9
-    assert l.len() == 10
-    assert l.at(0).eq(b"8") && l.at(4).eq(b"0") && l.at(9).eq(b"9")
-    l.insert(5, b"x")
-    l.insert(1, b"y")
-    l.insert(12, b"z")
-    assert l.at(1).eq(b"y") && l.at(6).eq(b"x") && l.at(12).eq(b"z")
-    l.keep(1, 12)
-    assert l.len() == 11 && l.at(0).eq(b"y") && l.at(10).eq(b"9")
-    l.keep(7, 11)
-    assert l.len() == 4 && l.at(0).eq(b"3")
-    assert l.pop(true).view_of().eq(b"3") && l.pop(true).view_of().eq(b"5")
-    assert l.pop(false).view_of().eq(b"9") && l.pop(false).view_of().eq(b"7")
-    assert l.len() == 0
-}
-
-test "remove counts from either end" {
-    let l = List {}
-    for c in b"abcabca" { l.push(c == 'b', [c]) }
-    // b b a c a c a
-    assert l.remove(b"a", 1, true) == 1
-    assert l.len() == 6 && l.at(5).eq(b"c")
-    assert l.remove(b"b", 0, false) == 2
-    assert l.remove(b"z", 0, false) == 0
-    assert l.len() == 4 && l.at(0).eq(b"a") && l.at(1).eq(b"c")
+test "a list behaves like a plain one at any pack size" {
+    for fill in [-1i64, 1, 4, 100] {
+        let l = List {}
+        let plain: Vec<Vec<u8>> = []
+        let rng = std.rand.seeded(11)
+        for step in 0..3000u64 {
+            let x = if rng.below(4) == 0 { Vec.filled(rng.below(600), 'x') } else { int_bytes(rng.below(8).to_i64()) }
+            let n = plain.len()
+            let i = rng.below(n + 1)
+            match rng.below(12) {
+                0 | 1 | 2 => {
+                    l.push(false, x, fill)
+                    plain.push(x.clone())
+                },
+                3 | 4 | 5 => {
+                    l.push(true, x, fill)
+                    plain.insert(0, x.clone()) ?? ()
+                },
+                6 | 7 => {
+                    l.insert(i, x, fill)
+                    plain.insert(i, x.clone()) ?? ()
+                },
+                8 => if i < n {
+                    l.set(i, x, fill)
+                    plain[i] = x.clone()
+                },
+                9 => if n > 0 {
+                    let head = i % 2 == 0
+                    let want = (if head { plain.try_remove(0) } else { plain.try_pop() }) ?? []
+                    assert l.pop(head) == want
+                },
+                10 => if step % 5 == 0 {
+                    let limit = rng.below(3)
+                    let back = i % 2 == 0
+                    let gone: u64 = 0
+                    let j: u64 = 0
+                    while j < plain.len() {
+                        let at = if back { plain.len() - 1 - j } else { j }
+                        if plain[at] == x && (limit == 0 || gone < limit) {
+                            let _ = plain.try_remove(at)
+                            gone += 1
+                        } else {
+                            j += 1
+                        }
+                    }
+                    assert l.remove(x, limit, back) == gone
+                },
+                _ => if step % 40 == 0 {
+                    let to = i + rng.below(n - i + 1)
+                    l.keep(i, to)
+                    plain.truncate(to)
+                    plain.drop_front(std.num.min(i, to))
+                },
+            }
+            assert l.len() == plain.len()
+            if plain.len() > 0 {
+                let k = rng.below(plain.len())
+                assert l.at(k) == plain[k]
+            }
+        }
+        let same: u64 = 0
+        l.walk(0, l.len()) { x =>
+            if x.eq(plain[same]) { same += 1 }
+        }
+        assert same == plain.len() && same > 20
+        let empty: u64 = 0
+        for p in l.nodes { if p.n == 0 { empty += 1 } }
+        assert empty == 0
+    }
 }
