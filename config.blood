@@ -127,6 +127,14 @@ priv fn apply_config(mut s: State) {
     s.zset_max = Limits { n: limit_of(s, "zset-max-listpack-entries"), size: limit_of(s, "zset-max-listpack-value"), key: s.key }
     s.list_fill = std.num.parse_i64(setting(s, "list-max-listpack-size")) ?? -2
     s.maxmemory = memory(setting(s, "maxmemory")) ?? 0
+    // The dataset counter is only maintained while maxmemory is set.
+    // Seed it here so the one O(n) measure lands on CONFIG SET/startup,
+    // not on the first write over the cap.
+    if s.maxmemory == 0 {
+        s.data_bytes_ok = false
+    } else if !s.data_bytes_ok && s.dbs.len() > 0 {
+        let _ = dataset_bytes(mut s)
+    }
     s.policy = setting(s, "maxmemory-policy")
     s.samples = std.num.max(limit_of(s, "maxmemory-samples"), 1)
     s.backlog_cap = memory(setting(s, "repl-backlog-size")) ?? 1048576

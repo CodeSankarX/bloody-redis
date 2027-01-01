@@ -328,6 +328,9 @@ priv fn flush_db(mut s: State, i: u64) {
     }
     s.dirty += n
     s.cur = cur
+    // Whole-DB removal bypasses per-command accounting; reseed lazily.
+    // (Also covers RDB load and cluster reset, which flush first.)
+    s.data_bytes_ok = false
 }
 
 priv fn flush_mode(a: Args) -> Result<(), Fail> {

@@ -792,6 +792,11 @@ priv fn cron(mut s: State, io: Sockets, mut d: Disk) needs { std.sys.Fs, std.sys
     replay_paused(mut s)
     // A replica does not expire keys itself; the primary sends DEL.
     if s.master_host.len() == 0 { sweep(mut s) }
+    // Bounded eviction pass, as Redis's eviction time proc: converges on
+    // maxmemory even when no writes are arriving to trigger it.
+    if s.maxmemory > 0 && s.data_bytes_ok && s.data_bytes > s.maxmemory {
+        let _ = evict_pass(mut s)
+    }
     s.pid = std.os.current_pid().to_u64()
     s.rss = std.perf.rss_bytes() ?? 0
     s.peak = std.num.max(std.perf.peak_rss_bytes() ?? 0, s.rss)
@@ -868,7 +873,13 @@ priv fn sweep(mut s: State) {
                 let i = s.rng.below(left)
                 if s.dbs[db].until(i) <= s.now {
                     let k = s.dbs[db].expires.name(i).to_vec()
+                    // Keep the maxmemory dataset counter honest: this
+                    // removal happens outside command dispatch accounting.
+                    let weight = if s.data_bytes_ok { key_bytes(s, db, k) } else { 0 }
                     let _ = find(mut s, k)
+                    if weight > 0 && s.dbs[db].map.find(k) is .None {
+                        data_bytes_add(mut s, -(weight.to_i64()))
+                    }
                     gone += 1
                 }
             }
