@@ -467,7 +467,7 @@ priv fn keys_of(s: State, a: Args, from: u64) -> Result<Vec<u64>, Fail> {
     let out: Vec<u64> = []
     // Commands that say how many keys they take, and where.
     let count_at: u64 = match c.name {
-        "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "blmpop" | "bzmpop" | "zunionstore" | "zinterstore" | "zdiffstore" => 2,
+        "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" | "blmpop" | "bzmpop" | "zunionstore" | "zinterstore" | "zdiffstore" => 2,
         "lmpop" | "zmpop" | "zunion" | "zinter" | "zdiff" | "sintercard" | "zintercard" => 1,
         _ => 0,
     }
@@ -727,6 +727,15 @@ priv fn cmd_acl(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         let hits: Vec<str> = []
         for c in s.commands.specs {
             if words_of(c.cats).contains(lower_str(a.at(2))) { hits.push(c.name.clone()) }
+        }
+        // Container subcommands carry their own categories in Redis.
+        let want = lower_str(a.at(2))
+        for sub in ["function|load", "function|delete", "function|flush", "function|restore"] {
+            if want == "scripting" || want == "write" || want == "slow" { hits.push(sub.clone()) }
+        }
+        for sub in ["function|list", "function|dump", "function|stats", "function|kill", "function|help",
+                    "script|load", "script|exists", "script|flush", "script|kill", "script|debug", "script|help"] {
+            if want == "scripting" || want == "slow" { hits.push(sub.clone()) }
         }
         r.array(hits.len())
         for h in hits { r.text(h) }

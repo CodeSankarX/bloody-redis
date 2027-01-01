@@ -134,6 +134,12 @@ pub struct State {
     /// Loaded scripts by SHA-1, and the interpreter they share.
     scripts: Map<str, Script> = Map.new()
     vm: Option<lua.Vm> = .None
+    /// Function libraries (`FUNCTION LOAD`), in load order; callbacks live in the VM registry.
+    libraries: Vec<Library> = []
+    /// True only while the server itself is registering or calling a function, so scripts
+    /// can't reach the registry helpers.
+    fn_admin: bool = false
+    fn_calling: bool = false
     watched: u64 = 0
     /// Clients with a blocked command, and keys that got data since they were last served.
     blocked: u64 = 0
@@ -232,6 +238,16 @@ pub struct State {
     master_last_data_at: i64 = 0
     last_ack_sent_at: i64 = 0
     master_link_down_since: i64 = 0
+    /// Coordinated failover (`FAILOVER`): 0 none, 1 waiting for sync, 2 in progress.
+    fo_state: u64 = 0
+    fo_host: str = ""
+    fo_port: u64 = 0
+    fo_deadline: i64 = 0
+    fo_force: bool = false
+    fo_prev_pause_until: i64 = 0
+    fo_prev_pause_write: bool = false
+    /// Our next PSYNC carries the FAILOVER flag (we are the old primary).
+    psync_failover: bool = false
 }
 
 @derive(Copy)

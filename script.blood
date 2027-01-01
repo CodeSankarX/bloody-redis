@@ -7,6 +7,12 @@ const SCRIPT_STEPS: u64 = 2500000000
 /// Runs `redis.call` on the server state a script was started on.
 priv layer ScriptHost(s: view std.sync.Shared<std.sync.Mutex<State>>): lua.Host needs { lua.Host } {
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> {
+        if name == "__fn_gate" {
+            return [std.sync.Shared.with_mutex(s) { st => lua.Value.Bool(st.fn_admin) }]
+        }
+        if name == "__fn_gate_call" {
+            return [std.sync.Shared.with_mutex(s) { st => lua.Value.Bool(st.fn_calling) }]
+        }
         if name == "__sha1hex" {
             let text: [u8] = if args.len() > 0 { lua.Value.as_bytes_view(args[0]) ?? [] } else { [] }
             return [lua.Value.from_str(std.enc.hex_str(std.crypto.sha1(text)))]
@@ -120,6 +126,8 @@ priv fn new_vm(s: State) -> lua.Vm fails { lua.Error } {
     let vm = lua.Vm.with_hash_key(s.key, lua.Limits { max_steps: SCRIPT_STEPS, max_mem_bytes: 1 << 30, max_tables: 1 << 24 })?
     vm.register_fn("__call")?
     vm.register_fn("__sha1hex")?
+    vm.register_fn("__fn_gate")?
+    vm.register_fn("__fn_gate_call")?
     let _ = vm.eval(PRELUDE)?
     vm
 }
@@ -256,12 +264,482 @@ priv fn cmd_script(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     } else if a.is(1, "flush") && a.len() <= 3 {
         if a.len() == 3 && !a.is(2, "sync") && !a.is(2, "async") { return .Err(.Msg("ERR SCRIPT FLUSH only support SYNC|ASYNC option")) }
         s.scripts = Map.new()
-        s.vm = .None
         r.ok()
     } else if a.is(1, "kill") && a.len() == 2 {
         return .Err(.Msg("NOTBUSY No scripts in execution right now."))
     } else {
         return sub_error(a, "SCRIPT", ["load", "exists", "flush", "kill"])
+    }
+    .Ok(())
+}
+
+/// One function in a library: its name, description and flags, as `FUNCTION LIST` shows them.
+/// The callback itself lives in the VM registry (see prelude.blood).
+pub struct FuncInfo {
+    name: Vec<u8> = []
+    desc: Vec<u8> = []
+    has_desc: bool = false
+    flags: Vec<Vec<u8>> = []
+}
+
+/// A library loaded by `FUNCTION LOAD`: its name, the exact code it came from, and its functions.
+pub struct Library {
+    name: Vec<u8> = []
+    code: Vec<u8> = []
+    funcs: Vec<FuncInfo> = []
+}
+
+/// Runs a chunk of the server's own Lua (registry helpers, a library body, a function call) on
+/// the shared VM, lending it the state as [[run_script]] does. `admin` opens the registry gate,
+/// `calling` the call gate; scripts themselves get neither.
+priv fn run_lua(mut s: State, src: Vec<u8>, admin: bool, calling: bool) -> Outcome needs { lua.Host } {
+    let out = Outcome {}
+    let chunk = try { lua.compile(src)? } catch { e => return Outcome { error: syntax_text(e.message) } }
+    let vm = std.mem.replace(mut s.vm, .None)
+    try {
+        let vm = match move vm {
+            .Some(x) => x,
+            .None => new_vm(s)?,
+        }
+        s.fn_admin = admin
+        s.fn_calling = calling
+        let husk = State.husk(s.key)
+        let shared = std.sync.Shared.new_mutex(std.mem.replace(mut s, move husk))
+        let got: Result<lua.Value, str> = try {
+            .Ok(hosted(mut vm, chunk, shared)?)
+        } catch { e => .Err(e.message.clone()) }
+        match move std.sync.Shared.try_unwrap_mutex(move shared) {
+            .Ok(back) => { let _ = std.mem.replace(mut s, move back) },
+            .Err(held) => {
+                std.sync.Shared.release_mutex(move held)
+                assert false
+            },
+        }
+        s.fn_admin = false
+        s.fn_calling = false
+        vm.collect()
+        s.vm = .Some(move vm)
+        match move got {
+            .Ok(v) => finish(v, "", mut out),
+            .Err(e) => out.error = "ERR $e",
+        }
+    } catch { e => out.error = "ERR ${e.message}" }
+    out
+}
+
+/// The library and function names Redis accepts: letters, numbers and underscores.
+priv fn fn_name_ok(w: [u8]) -> bool {
+    if w.len() == 0 { return false }
+    for c in w {
+        let ok = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Where the library called `name` sits, if it is loaded.
+priv fn library_at(s: State, name: [u8]) -> Option<u64> {
+    for i in 0..s.libraries.len() {
+        if s.libraries[i].name.view_of().eq(name) { return .Some(i) }
+    }
+    .None
+}
+
+/// The function called `name` and the library holding it, if any.
+priv fn function_at(s: State, name: [u8]) -> Option<(u64, u64)> {
+    for i in 0..s.libraries.len() {
+        for j in 0..s.libraries[i].funcs.len() {
+            if s.libraries[i].funcs[j].name.view_of().eq(name) { return .Some((i, j)) }
+        }
+    }
+    .None
+}
+
+/// Parses a library's first line (`#!lua name=...`): the library name and where the body starts,
+/// or the error Redis gives.
+priv fn library_head(code: [u8]) -> Result<(Vec<u8>, u64), str> {
+    let eol = std.bytes.find_byte(code, 0, code.len(), '\n')
+    let line = code[0..eol]
+    let line = if line.len() > 0 && line[line.len() - 1] == '\r' { line[0..line.len() - 1] } else { line }
+    if line.len() < 2 || line[0] != '#' || line[1] != '!' { return .Err("ERR Missing library metadata") }
+    let words = lossy(line[2..]).split(" ")
+    let engine = ""
+    let name = ""
+    for w in words {
+        if w.len() == 0 { continue }
+        if engine.len() == 0 {
+            engine = w.clone()
+            continue
+        }
+        if w.starts_with("name=") && name.len() == 0 {
+            name = w[5..].clone()
+        } else {
+            return .Err("ERR Invalid metadata value given: $w")
+        }
+    }
+    if engine.len() == 0 { return .Err("ERR Missing library metadata") }
+    if engine != "lua" { return .Err("ERR Engine '$engine' not found") }
+    if name.len() == 0 { return .Err("ERR Library name was not given") }
+    if !fn_name_ok(name) {
+        return .Err("ERR Library names can only contain letters, numbers, or underscores(_) and must be at least one character long")
+    }
+    .Ok((bytes_of(name), if eol < code.len() { eol + 1 } else { code.len() }))
+}
+
+/// Loads one library from its code, replacing the library of the same name when `replace`.
+/// Gives back the library name, or the error Redis gives; a failed load changes nothing.
+priv fn load_library(mut s: State, code: [u8], replace: bool) -> Result<Vec<u8>, str> needs { lua.Host } {
+    let (name, body_at) = match library_head(code) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e),
+    }
+    if !replace && library_at(s, name) is .Some(_) {
+        return .Err("ERR Library '${lossy(name)}' already exists")
+    }
+    let begin = bytes_of("return __run(function() __fn_begin(\"${lossy(name)}\") end)")
+    let _ = run_lua(mut s, begin, true, false)
+    // The leading newline keeps the body's line numbers as they are in the code as sent.
+    let src = b"\nreturn __run(function() ".to_vec()
+    src.push_bytes(code[body_at..])
+    src.push_str("\nend)")
+    let ran = run_lua(mut s, src, true, false)
+    if ran.error.len() > 0 {
+        let _ = run_lua(mut s, bytes_of("return __run(function() __fn_abort() end)"), true, false)
+        let why = ran.error.clone()
+        // A body that doesn't compile never ran: Redis says so without the registering wrapper.
+        if !why.starts_with("ERR") { return .Err("ERR Error compiling function: user_function:$why") }
+        let why = why.replace("user_script: [string]:", "user_function:").replace("user_script", "user_function")
+        return .Err("ERR Error registering functions: $why")
+    }
+    let done = run_lua(mut s, bytes_of("return __run(function() return __fn_commit() end)"), true, false)
+    if done.error.len() > 0 { return .Err(done.error.clone()) }
+    let funcs: Vec<FuncInfo> = []
+    if done.value is .Table(entries) {
+        for e in entries {
+            if e.value is .Table(parts) {
+                let info = FuncInfo {}
+                for p in parts {
+                    if p.key == .Num(1.0) { info.name = (lua.Value.as_bytes_view(p.value) ?? []).to_vec() }
+                    if p.key == .Num(2.0) && p.value is .Str(d) {
+                        info.desc = d.clone()
+                        info.has_desc = true
+                    }
+                    if p.key == .Num(3.0) && p.value is .Table(flags) {
+                        for f in flags {
+                            info.flags.push((lua.Value.as_bytes_view(f.value) ?? []).to_vec())
+                        }
+                    }
+                }
+                funcs.push(move info)
+            }
+        }
+    }
+    let lib = Library { name: name.clone(), code: code.to_vec(), funcs: move funcs }
+    match library_at(s, name) {
+        .Some(i) => { s.libraries[i] = move lib },
+        .None => s.libraries.push(move lib),
+    }
+    .Ok(name)
+}
+
+/// Drops every library, registry and metadata alike.
+priv fn flush_libraries(mut s: State) needs { lua.Host } {
+    if s.vm is .Some(_) {
+        let _ = run_lua(mut s, bytes_of("return __run(function() __fn_flush() end)"), true, false)
+    }
+    s.libraries = []
+}
+
+/// Puts the libraries back to `saved` (their codes reloaded), after a restore that failed partway.
+priv fn restore_libraries(mut s: State, saved: Vec<Library>) needs { lua.Host } {
+    flush_libraries(mut s)
+    for lib in saved {
+        let _ = load_library(mut s, lib.code, false)
+    }
+}
+
+/// `FCALL` and `FCALL_RO`.
+priv fn cmd_fcall(mut s: State, a: Args, read_only: bool, mut r: Reply) -> Result<(), Fail> needs { lua.Host } {
+    let .Some(keys) = parse_int(a.at(2)) else { return .Err(.Msg("ERR Bad number of keys provided")) }
+    let .Some((li, fi)) = function_at(s, a.at(1)) else { return .Err(.Msg("ERR Function not found")) }
+    if keys < 0 { return .Err(.Msg("ERR Number of keys can't be negative")) }
+    if keys.to_u64() > a.len() - 3 { return .Err(.Msg("ERR Number of keys can't be greater than number of args")) }
+    let no_writes = s.libraries[li].funcs[fi].flags.contains(b"no-writes".to_vec())
+    if read_only && !no_writes {
+        return .Err(.Msg("ERR Can not execute a script with write flag using *_ro command."))
+    }
+    if s.monitors > 0 { feed_monitors(mut s, a) }
+    let db = s.clients[s.cid].db
+    let was = s.in_script
+    let logged = std.mem.take(mut s.aof)
+    s.in_script = true
+    s.script_ro = read_only || no_writes
+    // KEYS and ARGV are set as globals for the call, as they are for scripts.
+    if s.vm is .None {
+        let _ = run_lua(mut s, bytes_of("return __run(function() return true end)"), false, false)
+    }
+    match std.mem.replace(mut s.vm, .None) {
+        .Some(vm) => {
+            vm.set_global("KEYS", list_of(a, 3, 3 + keys.to_u64())) ?? ()
+            vm.set_global("ARGV", list_of(a, 3 + keys.to_u64(), a.len())) ?? ()
+            s.vm = .Some(move vm)
+        },
+        .None => {},
+    }
+    let out = run_lua(mut s, bytes_of("return __run(function() return __fn_call(\"${lossy(a.at(1))}\", KEYS, ARGV) end)"), false, true)
+    s.in_script = was
+    s.script_ro = false
+    wrap_log(mut s, move logged)
+    s.clients[s.cid].db = db
+    s.cur = db
+    if out.error.len() > 0 {
+        let why = out.error.clone().replace("user_script: [string]:", "user_function:").replace("user_script", "user_function")
+        return .Err(.Msg("$why script: ${lossy(a.at(1))}, on @user_function."))
+    }
+    from_lua(out.value, mut r)
+    .Ok(())
+}
+
+priv fn cmd_fcall_rw(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> needs { lua.Host } {
+    cmd_fcall(mut s, a, false, mut r)
+}
+
+priv fn cmd_fcall_ro(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> needs { lua.Host } {
+    cmd_fcall(mut s, a, true, mut r)
+}
+
+/// The payload `FUNCTION DUMP` gives: each library's code behind opcode 245, then the RDB
+/// version and CRC, as in a snapshot.
+priv fn functions_payload(s: State) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for lib in s.libraries {
+        b.push_byte(245)
+        put_str(mut b, lib.code)
+    }
+    b.push_u16_le(RDB_VERSION.to_u16())
+    b.push_u64_le(crc64(b.view_of()))
+    b
+}
+
+/// The library codes in a `FUNCTION RESTORE` payload, or the error Redis gives.
+priv fn payload_libraries(d: [u8]) -> Result<Vec<Vec<u8>>, str> {
+    let n = d.len()
+    if n < 10 || std.bytes.load_u16_le(d, n - 10).to_u64() > RDB_VERSION || crc64(d[0..n - 8]) != std.bytes.load_u64_le(d, n - 8) {
+        return .Err("ERR DUMP payload version or checksum are wrong")
+    }
+    let codes: Vec<Vec<u8>> = []
+    let c = Cursor { b: d }
+    while n - c.i > 10 {
+        let kind = try { take_byte(mut c)? } catch { _ => return .Err("ERR can not read data type") }
+        if kind == 245 {
+            let code = try { take_str(mut c)? } catch { _ => return .Err("ERR Failed loading library payload") }
+            codes.push(code)
+        } else if kind == 246 {
+            // The 7.0 release-candidate form: name, engine, description flag and text, code.
+            let parts = try {
+                let name = take_str(mut c)?
+                let engine = take_str(mut c)?
+                let has_desc = take_len(mut c)?
+                if has_desc > 0 { let _ = take_str(mut c)? }
+                let blob = take_str(mut c)?
+                (name, engine, blob)
+            } catch { _ => return .Err("ERR Failed loading library payload") }
+            let code = bytes_of("#!${lossy(parts.1)} name=${lossy(parts.0)}\n")
+            code.push_bytes(parts.2)
+            codes.push(move code)
+        } else {
+            return .Err("ERR given type is not a function")
+        }
+    }
+    .Ok(move codes)
+}
+
+/// `FUNCTION` and its subcommands.
+priv fn cmd_function(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> needs { lua.Host } {
+    if a.is(1, "load") {
+        let replace = false
+        let code_at: u64 = 2
+        if a.len() > 3 {
+            for j in 2..a.len() - 1 {
+                if !a.is(j, "replace") { return .Err(.Msg("ERR Unknown option given: ${lossy(a.at(j))}")) }
+                replace = true
+            }
+            code_at = a.len() - 1
+        }
+        if a.len() < 3 { return .Err(.Msg(bad_arity("function|load"))) }
+        match load_library(mut s, a.at(code_at), replace) {
+            .Ok(name) => {
+                s.dirty += 1
+                rewrite(mut s, "FUNCTION", [b"LOAD", b"REPLACE", a.at(code_at)])
+                r.bulk(name)
+            },
+            .Err(why) => return .Err(.Msg(why)),
+        }
+    } else if a.is(1, "delete") {
+        if a.len() != 3 { return .Err(.Msg(bad_arity("function|delete"))) }
+        let .Some(i) = library_at(s, a.at(2)) else { return .Err(.Msg("ERR Library not found")) }
+        if s.vm is .Some(_) {
+            let _ = run_lua(mut s, bytes_of("return __run(function() return __fn_drop(\"${lossy(a.at(2))}\") end)"), true, false)
+        }
+        let _ = s.libraries.remove(i) ?? Library {}
+        s.dirty += 1
+        rewrite(mut s, "FUNCTION", [b"DELETE", a.at(2)])
+        r.ok()
+    } else if a.is(1, "list") {
+        let with_code = false
+        let pattern: Option<Vec<u8>> = .None
+        let i: u64 = 2
+        while i < a.len() {
+            if a.is(i, "withcode") && !with_code {
+                with_code = true
+                i += 1
+            } else if a.is(i, "libraryname") && pattern is .None {
+                if i + 1 >= a.len() { return .Err(.Msg("ERR library name argument was not given")) }
+                pattern = .Some(a.at(i + 1).to_vec())
+                i += 2
+            } else {
+                return .Err(.Msg("ERR Unknown argument ${lossy(a.at(i))}"))
+            }
+        }
+        let hits: Vec<u64> = []
+        for j in 0..s.libraries.len() {
+            let keep = match pattern {
+                .Some(p) => glob(p, s.libraries[j].name, false),
+                .None => true,
+            }
+            if keep { hits.push(j) }
+        }
+        r.array(hits.len())
+        for j in hits {
+            let lib = s.libraries[j]
+            r.map(if with_code { 4 } else { 3 })
+            r.text("library_name")
+            r.bulk(lib.name)
+            r.text("engine")
+            r.text("LUA")
+            r.text("functions")
+            r.array(lib.funcs.len())
+            for f in lib.funcs {
+                r.map(3)
+                r.text("name")
+                r.bulk(f.name)
+                r.text("description")
+                if f.has_desc { r.bulk(f.desc) } else { r.null() }
+                r.text("flags")
+                r.array(f.flags.len())
+                for flag in f.flags { r.status(lossy(flag)) }
+            }
+            if with_code {
+                r.text("library_code")
+                r.bulk(lib.code)
+            }
+        }
+    } else if a.is(1, "stats") {
+        if a.len() != 2 { return .Err(.Msg(bad_arity("function|stats"))) }
+        let count: u64 = 0
+        for lib in s.libraries { count += lib.funcs.len() }
+        r.map(2)
+        r.text("running_script")
+        r.null()
+        r.text("engines")
+        r.map(1)
+        r.text("LUA")
+        r.map(2)
+        r.text("libraries_count")
+        r.count(s.libraries.len())
+        r.text("functions_count")
+        r.count(count)
+    } else if a.is(1, "kill") {
+        if a.len() != 2 { return .Err(.Msg(bad_arity("function|kill"))) }
+        return .Err(.Msg("NOTBUSY No scripts in execution right now."))
+    } else if a.is(1, "flush") {
+        if a.len() > 3 { return .Err(.Msg("ERR unknown subcommand or wrong number of arguments for 'flush'. Try FUNCTION HELP.")) }
+        if a.len() == 3 && !a.is(2, "sync") && !a.is(2, "async") {
+            return .Err(.Msg("ERR FUNCTION FLUSH only supports SYNC|ASYNC option"))
+        }
+        flush_libraries(mut s)
+        s.dirty += 1
+        rewrite(mut s, "FUNCTION", [b"FLUSH"])
+        r.ok()
+    } else if a.is(1, "dump") {
+        if a.len() != 2 { return .Err(.Msg(bad_arity("function|dump"))) }
+        r.bulk(functions_payload(s).view_of())
+    } else if a.is(1, "restore") {
+        if a.len() < 3 || a.len() > 4 { return .Err(.Msg(bad_arity("function|restore"))) }
+        let policy = "append"
+        if a.len() == 4 {
+            if a.is(3, "append") {
+                policy = "append"
+            } else if a.is(3, "replace") {
+                policy = "replace"
+            } else if a.is(3, "flush") {
+                policy = "flush"
+            } else {
+                return .Err(.Msg("ERR Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE."))
+            }
+        }
+        let codes = match payload_libraries(a.at(2)) {
+            .Ok(c) => c,
+            .Err(why) => return .Err(.Msg(why)),
+        }
+        let saved = s.libraries.clone()
+        if policy == "flush" { flush_libraries(mut s) }
+        for code in codes {
+            match load_library(mut s, code, policy == "replace") {
+                .Ok(_) => {},
+                .Err(why) => {
+                    restore_libraries(mut s, saved)
+                    // Restore collisions are reported without the quotes LOAD uses.
+                    let why = why.replace("Library '", "Library ").replace("' already exists", " already exists")
+                    return .Err(.Msg(why))
+                },
+            }
+        }
+        s.dirty += 1
+        rewrite(mut s, "FUNCTION", [b"RESTORE", a.at(2), bytes_of(policy)])
+        r.ok()
+    } else if a.is(1, "help") && a.len() == 2 {
+        help(mut r, "FUNCTION", [
+            "LOAD [REPLACE] <FUNCTION CODE>",
+            "    Create a new library with the given library name and code.",
+            "DELETE <LIBRARY NAME>",
+            "    Delete the given library.",
+            "LIST [LIBRARYNAME PATTERN] [WITHCODE]",
+            "    Return general information on all the libraries:",
+            "    * Library name",
+            "    * The engine used to run the Library",
+            "    * Library description",
+            "    * Functions list",
+            "    * Library code (if WITHCODE is given)",
+            "    It also possible to get only function that matches a pattern using LIBRARYNAME argument.",
+            "STATS",
+            "    Return information about the current function running:",
+            "    * Function name",
+            "    * Command used to run the function",
+            "    * Duration in MS that the function is running",
+            "    If no function is running, return nil",
+            "    In addition, returns a list of available engines.",
+            "KILL",
+            "    Kill the current running function.",
+            "FLUSH [ASYNC|SYNC]",
+            "    Delete all the libraries.",
+            "    When called without the optional mode argument, the behavior is determined by the",
+            "    lazyfree-lazy-user-flush configuration directive. Valid modes are:",
+            "    * ASYNC: Asynchronously flush the libraries.",
+            "    * SYNC: Synchronously flush the libraries.",
+            "DUMP",
+            "    Return a serialized payload representing the current libraries, can be restored using FUNCTION RESTORE command",
+            "RESTORE <PAYLOAD> [FLUSH|APPEND|REPLACE]",
+            "    Restore the libraries represented by the given payload, it is possible to give a restore policy to",
+            "    control how to handle existing libraries (default APPEND):",
+            "    * FLUSH: delete all existing libraries.",
+            "    * APPEND: appends the restored libraries to the existing libraries. On collision, abort.",
+            "    * REPLACE: appends the restored libraries to the existing libraries, On collision, replace the old",
+            "      libraries with the new libraries (notice that even on this option there is a chance of failure",
+            "      in case of functions name collision with another library).",
+        ])
+    } else {
+        return sub_error(a, "FUNCTION", ["load", "delete", "list", "stats", "kill", "flush", "dump", "restore", "help"])
     }
     .Ok(())
 }
