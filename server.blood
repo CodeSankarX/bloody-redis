@@ -8,6 +8,7 @@ priv fn forget_client(mut s: State, i: u64) {
         for k in subscriptions(s.clients[i], kind) { leave_one(mut s, i, kind, k) }
     }
     if s.clients[i].monitor { s.monitors -= 1 }
+    if s.clients[i].tracking { s.tracking_clients -= 1 }
 }
 
 priv fn cmd_ping(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
@@ -40,7 +41,7 @@ priv fn cmd_reset(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
     let _ = end_multi(mut s)
     forget_client(mut s, c)
     let old = std.mem.replace(mut s.clients[c], Client {})
-    let fresh = Client { id: old.id, open: true, created: old.created, addr: old.addr, authed: !s.need_pass, last_at: s.now, pos: old.pos, start: old.start }
+    let fresh = Client { id: old.id, open: true, created: old.created, addr: old.addr, authed: !s.need_pass, last_at: s.now, pos: old.pos, start: old.start, tls: old.tls, lport: old.lport, poll_want: old.poll_want, stuck: old.stuck, tls_want: old.tls_want }
     s.clients[c] = move fresh
     r.resp3 = false
     r.status("RESET")
@@ -110,7 +111,7 @@ priv fn cmd_hello(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     if name is .Some(n) { s.clients[s.cid].name = n.clone() }
     s.clients[s.cid].resp3 = proto == 3
     r.resp3 = proto == 3
-    r.map(7)
+    r.map(if s.sentinel_mode { 6 } else { 7 })
     r.text("server")
     r.text("redis")
     r.text("version")
@@ -120,9 +121,11 @@ priv fn cmd_hello(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     r.text("id")
     r.count(s.clients[s.cid].id)
     r.text("mode")
-    r.text("standalone")
-    r.text("role")
-    r.text(if s.master_host.len() > 0 { "slave" } else { "master" })
+    r.text(if s.sentinel_mode { "sentinel" } else if s.cl_enabled { "cluster" } else { "standalone" })
+    if !s.sentinel_mode {
+        r.text("role")
+        r.text(if s.master_host.len() > 0 { "slave" } else { "master" })
+    }
     r.text("modules")
     r.array(0)
     .Ok(())
@@ -139,13 +142,15 @@ priv fn client_line(s: State, i: u64) -> str {
     if c.closing { flags.push("c") }
     if c.no_evict { flags.push("e") }
     if c.is_replica { flags.push("S") }
+    if c.cl_readonly { flags.push("r") }
+    if c.asking { flags.push("A") }
     if i.to_i64() == s.master_slot { flags.push("M") }
     if flags.len() == 0 { flags = "N" }
     let multi: i64 = if c.in_multi { c.queued.len().to_i64() } else { -1 }
     let age = (s.now - c.created) / 1000
     let idle = (s.now - c.last_at) / 1000
     let resp: u64 = if c.resp3 { 3 } else { 2 }
-    "id=${c.id} addr=${c.addr} laddr=127.0.0.1:${s.port} fd=${i + 8} name=${lossy(c.name)} age=$age idle=$idle flags=$flags db=${c.db} sub=${c.channels.len()} psub=${c.patterns.len()} ssub=${c.shards.len()} multi=$multi qbuf=${c.inbox.len()} qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=${c.outbox.len()} tot-mem=0 events=r cmd=${s.commands.specs[c.last_cmd].name} user=${c.user} redir=${c.track_redirect} resp=$resp"
+    "id=${c.id} addr=${c.addr} laddr=127.0.0.1:${if c.lport > 0 { c.lport } else { s.port }} fd=${i + 8} name=${lossy(c.name)} age=$age idle=$idle flags=$flags db=${c.db} sub=${c.channels.len()} psub=${c.patterns.len()} ssub=${c.shards.len()} multi=$multi qbuf=${c.inbox.len()} qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=${c.outbox.len()} tot-mem=0 events=r cmd=${s.commands.specs[c.last_cmd].name} user=${c.user} redir=${c.track_redirect} resp=$resp"
 }
 
 /// The client type `CLIENT LIST` and `CLIENT KILL` filter on.
@@ -298,6 +303,7 @@ priv fn cmd_client(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
         r.ok()
     } else if a.is(1, "tracking") && n >= 3 {
         if a.is(2, "off") && n == 3 {
+            if s.clients[c].tracking { s.tracking_clients -= 1 }
             s.clients[c].tracking = false
             s.clients[c].seen_keys = []
             s.clients[c].track_prefixes = []
@@ -322,6 +328,7 @@ priv fn cmd_client(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
             if redirect >= 0 && client_by_id(s, redirect) is .None {
                 return .Err(.Msg("ERR The client ID you want redirect to does not exist"))
             }
+            if !s.clients[c].tracking { s.tracking_clients += 1 }
             s.clients[c].tracking = true
             s.clients[c].track_redirect = redirect
             s.clients[c].track_prefixes = move prefixes
@@ -367,11 +374,11 @@ priv fn human_bytes(n: u64) -> str {
 
 const SECTIONS: [str; 9] = ["server", "clients", "memory", "persistence", "stats", "replication", "modules", "cluster", "keyspace"]
 
-priv fn info_section(s: State, name: str) -> str {
+priv fn info_section(mut s: State, name: str) -> str  {
     let up = (s.now - s.started) / 1000
     let aof: u64 = if s.aof_on { 1 } else { 0 }
     match name {
-        "server" => "# Server\r\nredis_version:$VERSION\r\nredis_git_sha1:00000000\r\nredis_git_dirty:0\r\nredis_build_id:0\r\nredis_mode:standalone\r\nos:${std.os.target()}\r\narch_bits:64\r\nmonotonic_clock:POSIX clock_gettime\r\nmultiplexing_api:kqueue\r\nprocess_id:${s.pid}\r\nprocess_supervised:no\r\nrun_id:${s.run_id}\r\ntcp_port:${s.port}\r\nserver_time_usec:${s.now_us}\r\nuptime_in_seconds:$up\r\nuptime_in_days:${up / 86400}\r\nhz:10\r\nconfigured_hz:10\r\nexecutable:bredis\r\nconfig_file:\r\nio_threads_active:0\r\n",
+        "server" => "# Server\r\nredis_version:$VERSION\r\nredis_git_sha1:00000000\r\nredis_git_dirty:0\r\nredis_build_id:0\r\nredis_mode:${if s.sentinel_mode { "sentinel" } else if s.cl_enabled { "cluster" } else { "standalone" }}\r\nos:${std.os.target()}\r\narch_bits:64\r\nmonotonic_clock:POSIX clock_gettime\r\nmultiplexing_api:kqueue\r\nprocess_id:${s.pid}\r\nprocess_supervised:no\r\nrun_id:${s.run_id}\r\ntcp_port:${s.port}\r\nserver_time_usec:${s.now_us}\r\nuptime_in_seconds:$up\r\nuptime_in_days:${up / 86400}\r\nhz:10\r\nconfigured_hz:10\r\nexecutable:bredis\r\nconfig_file:${s.sent_config_file}\r\nio_threads_active:0\r\n",
         "clients" => {
             let n: u64 = 0
             for c in s.clients {
@@ -385,11 +392,22 @@ priv fn info_section(s: State, name: str) -> str {
             let peak = s.peak
             "# Memory\r\nused_memory:$rss\r\nused_memory_human:${human_bytes(rss)}\r\nused_memory_rss:$rss\r\nused_memory_rss_human:${human_bytes(rss)}\r\nused_memory_peak:$peak\r\nused_memory_peak_human:${human_bytes(peak)}\r\nnumber_of_cached_scripts:${s.scripts.len()}\r\nmaxmemory:${s.maxmemory}\r\nmaxmemory_human:${human_bytes(s.maxmemory)}\r\nmaxmemory_policy:${s.policy}\r\nused_memory_dataset:${dataset_bytes(s)}\r\nmem_fragmentation_ratio:1.00\r\n"
         },
-        "persistence" => "# Persistence\r\nloading:0\r\nasync_loading:0\r\nrdb_changes_since_last_save:${s.dirty - s.dirty_at_save}\r\nrdb_bgsave_in_progress:0\r\nrdb_last_save_time:${s.last_save}\r\nrdb_last_bgsave_status:${if s.save_ok { "ok" } else { "err" }}\r\nrdb_saves:${s.saves}\r\naof_enabled:$aof\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:ok\r\naof_last_write_status:${if s.aof_ok { "ok" } else { "err" }}\r\n",
-        "stats" => "# Stats\r\ntotal_connections_received:${s.stat_connections}\r\ntotal_commands_processed:${s.stat_commands}\r\ninstantaneous_ops_per_sec:${s.ops}\r\nrejected_connections:${s.stat_rejected}\r\nsync_full:${s.sync_full}\r\nsync_partial_ok:${s.sync_partial_ok}\r\nsync_partial_err:${s.sync_partial_err}\r\nexpired_keys:${s.stat_expired}\r\nevicted_keys:${s.stat_evicted}\r\nkeyspace_hits:${s.stat_hits}\r\nkeyspace_misses:${s.stat_misses}\r\npubsub_channels:${s.channels.len()}\r\npubsub_patterns:${s.patterns}\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\ntotal_error_replies:${s.stat_errors}\r\n",
+        "persistence" => {
+            let saving: u64 = if s.child_pid > 0 && s.child_kind != 2 { 1 } else { 0 }
+            let rewriting: u64 = if s.child_pid > 0 && s.child_kind == 2 { 1 } else { 0 }
+            let scheduled: u64 = if s.rewrite_scheduled { 1 } else { 0 }
+            let cur_save: i64 = if saving == 1 { std.num.max((s.now - s.child_started) / 1000, 0) } else { -1 }
+            let cur_rewrite: i64 = if rewriting == 1 { std.num.max((s.now - s.child_started) / 1000, 0) } else { -1 }
+            let aof_size: u64 = if s.aof_on { s.aof_size + s.aof.len() } else { 0 }
+            let aof_base: u64 = if s.aof_on { s.aof_base } else { 0 }
+            "# Persistence\r\nloading:0\r\nasync_loading:0\r\nrdb_changes_since_last_save:${s.dirty - s.dirty_at_save}\r\nrdb_bgsave_in_progress:$saving\r\nrdb_last_save_time:${s.last_save}\r\nrdb_last_bgsave_status:${if s.save_ok { "ok" } else { "err" }}\r\nrdb_last_bgsave_time_sec:${s.last_bgsave_secs}\r\nrdb_current_bgsave_time_sec:$cur_save\r\nrdb_saves:${s.saves}\r\nrdb_last_cow_size:${s.cow_rdb}\r\naof_enabled:$aof\r\naof_rewrite_in_progress:$rewriting\r\naof_rewrite_scheduled:$scheduled\r\naof_last_rewrite_time_sec:${s.last_rewrite_secs}\r\naof_current_rewrite_time_sec:$cur_rewrite\r\naof_last_bgrewrite_status:${if s.aof_rewrite_ok { "ok" } else { "err" }}\r\naof_rewrites:${s.aof_rewrites}\r\naof_rewrites_consecutive_failures:${s.aof_rewrite_failures}\r\naof_last_write_status:${if s.aof_ok { "ok" } else { "err" }}\r\naof_last_cow_size:${s.cow_aof}\r\nmodule_fork_in_progress:0\r\nmodule_fork_last_cow_size:0\r\naof_current_size:$aof_size\r\naof_base_size:$aof_base\r\n"
+        },
+        "stats" => "# Stats\r\ntotal_connections_received:${s.stat_connections}\r\ntotal_commands_processed:${s.stat_commands}\r\ninstantaneous_ops_per_sec:${s.ops}\r\nrejected_connections:${s.stat_rejected}\r\nsync_full:${s.sync_full}\r\nsync_partial_ok:${s.sync_partial_ok}\r\nsync_partial_err:${s.sync_partial_err}\r\nexpired_keys:${s.stat_expired}\r\nevicted_keys:${s.stat_evicted}\r\nkeyspace_hits:${s.stat_hits}\r\nkeyspace_misses:${s.stat_misses}\r\npubsub_channels:${s.channels.len()}\r\npubsub_patterns:${s.patterns}\r\nlatest_fork_usec:${s.latest_fork_usec}\r\ntotal_forks:${s.total_forks}\r\ntotal_error_replies:${s.stat_errors}\r\n",
         "replication" => repl_info(s),
         "modules" => "# Modules\r\n",
-        "cluster" => "# Cluster\r\ncluster_enabled:0\r\n",
+        "cpu" => "# CPU\r\nused_cpu_sys:0.000000\r\nused_cpu_user:0.000000\r\nused_cpu_sys_children:0.000000\r\nused_cpu_user_children:0.000000\r\nused_cpu_sys_main_thread:0.000000\r\nused_cpu_user_main_thread:0.000000\r\n",
+        "sentinel" => sent_info_section(s),
+        "cluster" => if s.cl_enabled { "# Cluster\r\ncluster_enabled:1\r\n" } else { "# Cluster\r\ncluster_enabled:0\r\n" },
         "keyspace" => {
             let out = "# Keyspace\r\n"
             for i in 0..s.dbs.len() {
@@ -412,12 +430,17 @@ priv fn cmd_info(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     let all = a.len() == 1
     for i in 1..a.len() { all = all || a.is(i, "all") || a.is(i, "default") || a.is(i, "everything") }
     let out = ""
-    for name in SECTIONS {
+    let sections: Vec<str> = if s.sentinel_mode {
+        ["server", "clients", "stats", "cpu", "sentinel"]
+    } else {
+        ["server", "clients", "memory", "persistence", "stats", "replication", "modules", "cluster", "keyspace"]
+    }
+    for name in sections {
         let want = all
         for i in 1..a.len() { want = want || a.is(i, name) }
         if want {
             if out.len() > 0 { out.push("\r\n") }
-            out.push(info_section(s, name))
+            out.push(info_section(mut s, name))
         }
     }
     if r.resp3 {
@@ -497,16 +520,19 @@ priv fn keys_of(s: State, a: Args, from: u64) -> Result<Vec<u64>, Fail> {
 }
 
 priv fn cmd_command(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
-    let n = s.commands.specs.len()
+    if s.sentinel_mode { return cmd_command_sentinel(mut s, a, mut r) }
+    let live: Vec<u64> = []
+    for i in 0..s.commands.specs.len() { live.push(i) }
+    let n = live.len()
     if a.len() == 1 {
         r.array(n)
-        for i in 0..n { describe(s, i, mut r) }
+        for i in live { describe(s, i, mut r) }
     } else if a.is(1, "count") && a.len() == 2 {
         r.count(n)
     } else if a.is(1, "info") {
         r.array(if a.len() == 2 { n } else { a.len() - 2 })
         if a.len() == 2 {
-            for i in 0..n { describe(s, i, mut r) }
+            for i in live { describe(s, i, mut r) }
         }
         for j in 2..a.len() {
             match s.commands.find(a.at(j)) {
@@ -517,7 +543,7 @@ priv fn cmd_command(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     } else if a.is(1, "docs") {
         if a.len() == 2 {
             r.map(n)
-            for i in 0..n { describe_docs(s, i, mut r) }
+            for i in live { describe_docs(s, i, mut r) }
         } else {
             let hits: Vec<u64> = []
             for j in 2..a.len() {
@@ -529,6 +555,7 @@ priv fn cmd_command(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     } else if a.is(1, "list") && (a.len() == 2 || (a.len() == 5 && a.is(2, "filterby"))) {
         let hits: Vec<str> = []
         for c in s.commands.specs {
+            if c.name.len() == 0 { continue }
             let want = if a.len() == 2 {
                 true
             } else if a.is(3, "pattern") {
@@ -575,6 +602,15 @@ priv fn cmd_wait(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
 }
 
 priv fn cmd_role(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    if s.sentinel_mode {
+        r.array(2)
+        r.text("sentinel")
+        let names: Vec<str> = []
+        for m in s.sent_masters { if !m.gone { names.push(m.name.clone()) } }
+        r.array(names.len())
+        for n in names { r.text(n) }
+        return .Ok(())
+    }
     cmd_role_repl(mut s, a, mut r)
 }
 
@@ -871,12 +907,9 @@ priv fn cmd_lolwut(mut _s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
     .Ok(())
 }
 
-priv fn cmd_cluster(mut _s: State, _a: Args, mut _r: Reply) -> Result<(), Fail> { .Err(.Msg("ERR This instance has cluster support disabled")) }
-
-priv fn cmd_debug(mut _s: State, _a: Args, mut _r: Reply) -> Result<(), Fail> {
-    .Err(.Msg("ERR DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server."))
-}
-
+/// Modules are not supported in this release: MODULE LIST answers
+/// empty (as Redis with no modules loaded) and everything else gets
+/// Redis's module-command-not-allowed error.
 priv fn cmd_module(mut _s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     if a.is(1, "list") && a.len() == 2 {
         r.array(0)
@@ -885,23 +918,101 @@ priv fn cmd_module(mut _s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     .Err(.Msg("ERR MODULE command not allowed. If the enable-module-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server."))
 }
 
+priv fn cmd_debug(mut _s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
+    // DEBUG PROTOCOL replies with sample values of each RESP type, as
+    // Redis does. The rest of DEBUG stays gated off.
+    if a.len() == 3 && a.is(1, "protocol") {
+        match lower_str(a.at(2)) {
+            "string" => r.text("Hello World"),
+            "integer" => r.int(12345),
+            "double" => r.double(3.141),
+            "bignum" => {
+                if r.resp3 { r.buf.push_str("(1234567999999999999999999999999999999\r\n") }
+                else { r.text("1234567999999999999999999999999999999") }
+            },
+            "null" => r.null(),
+            "array" => { r.array(3); r.int(0); r.int(1); r.int(2) },
+            "set" => { r.set(3); r.int(0); r.int(1); r.int(2) },
+            "map" => {
+                r.map(3)
+                for j in 0..3 {
+                    r.int(j.to_i64())
+                    if r.resp3 { r.buf.push_str(if j == 1 { "#t\r\n" } else { "#f\r\n" }) }
+                    else { r.int(if j == 1 { 1 } else { 0 }) }
+                }
+            },
+            "attrib" => {
+                if r.resp3 {
+                    r.buf.push_str("|1\r\n$14\r\nkey-popularity\r\n*2\r\n$7\r\nkey:123\r\n:90\r\n")
+                }
+                r.text("Some real reply following the attribute")
+            },
+            "push" => {
+                if !r.resp3 { return .Err(.Msg("ERR RESP2 is not supported by this command")) }
+                r.buf.push_str(">2\r\n$16\r\nserver-cpu-usage\r\n:42\r\n")
+                r.text("Some real reply following the push reply")
+            },
+            "true" => if r.resp3 { r.buf.push_str("#t\r\n") } else { r.int(1) },
+            "false" => if r.resp3 { r.buf.push_str("#f\r\n") } else { r.int(0) },
+            "verbatim" => {
+                if r.resp3 { r.buf.push_str("=29\r\ntxt:This is a verbatim\nstring\r\n") }
+                else { r.text("This is a verbatim\nstring") }
+            },
+            _ => return .Err(.Msg("ERR Wrong protocol type name. Please use one of the following: string|integer|double|bignum|null|array|set|map|attrib|push|verbatim|true|false")),
+        }
+        return .Ok(())
+    }
+    .Err(.Msg("ERR DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server."))
+}
+
 priv fn cmd_replicaof(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     cmd_replicaof_repl(mut s, a, mut r)
 }
 
 priv fn cmd_save(mut s: State, _a: Args, mut _r: Reply) -> Result<(), Fail> {
+    if (s.child_pid > 0 && s.child_kind != 2) || s.bgsave_want {
+        return .Err(.Msg("ERR Background save already in progress"))
+    }
     s.ask = .Save
     .Ok(())
 }
 
 priv fn cmd_bgsave(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
     if a.len() > 2 || (a.len() == 2 && !a.is(1, "schedule")) { return .Err(.Syntax) }
+    let schedule = a.len() == 2
+    if (s.child_pid > 0 && s.child_kind != 2) || s.bgsave_want {
+        return .Err(.Msg("ERR Background save already in progress"))
+    }
+    if (s.child_pid > 0 && s.child_kind == 2) || s.rewrite_want || s.rewrite_scheduled || s.bgsave_scheduled {
+        if !schedule && ((s.child_pid > 0 && s.child_kind == 2) || s.rewrite_want) {
+            return .Err(.Msg("ERR Another child process is active (AOF?): can't BGSAVE right now. Use BGSAVE SCHEDULE in order to schedule a BGSAVE whenever possible."))
+        }
+        s.bgsave_scheduled = true
+        r.status("Background saving scheduled")
+        return .Ok(())
+    }
+    s.bgsave_want = true
+    s.want_order += 1
+    s.bgsave_order = s.want_order
     s.save_soon = true
     r.status("Background saving started")
     .Ok(())
 }
 
 priv fn cmd_bgrewriteaof(mut s: State, _a: Args, mut r: Reply) -> Result<(), Fail> {
+    if (s.child_pid > 0 && s.child_kind == 2) || s.rewrite_want {
+        return .Err(.Msg("ERR Background append only file rewriting already in progress"))
+    }
+    if s.child_pid > 0 || s.bgsave_want || s.bgsave_scheduled || s.rewrite_scheduled {
+        s.rewrite_scheduled = true
+        r.status("Background append only file rewriting scheduled")
+        return .Ok(())
+    }
+    // As in Redis, this also runs when appendonly is off: it writes a
+    // fresh base + manifest without enabling the log.
+    s.rewrite_want = true
+    s.want_order += 1
+    s.rewrite_order = s.want_order
     s.rewrite_soon = true
     r.status("Background append only file rewriting started")
     .Ok(())

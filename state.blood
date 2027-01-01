@@ -58,6 +58,10 @@ pub struct Client {
     mute: u8 = 0
     /// Replication: this connection is a replica of us (after PSYNC).
     is_replica: bool = false
+    /// Full sync snapshot being written by a child; stream bytes meanwhile
+    /// collect in `sync_buf` and follow the snapshot when it lands.
+    sync_pending: bool = false
+    sync_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     repl_ack: u64 = 0
     repl_listen_port: u64 = 0
     repl_capa: str = ""
@@ -67,6 +71,23 @@ pub struct Client {
     wait_need: u64 = 0
     wait_offset: u64 = 0
     wait_until: i64 = 0
+    /// TLS connection (see tls.blood): the SSL object lives in the event
+    /// loop's parallel table; this is what command handlers may see.
+    tls: bool = false
+    /// Local port accepted on (tls-port for TLS clients), for CLIENT LIST.
+    lport: u64 = 0
+    /// Handshake still running; no commands are read until it finishes.
+    tls_hs: bool = false
+    /// When an unfinished handshake is dropped (unix ms, 0 = none).
+    hs_deadline: i64 = 0
+    /// What the last SSL operation wants: 0 nothing, 1 read, 2 write.
+    tls_want: u8 = 0
+    /// Poll interest currently registered (1 readable, 2 writable).
+    poll_want: u8 = 0
+    /// Cluster: `ASKING` seen, cleared after the next command.
+    asking: bool = false
+    /// Cluster: `READONLY` seen; this client may read from a replica.
+    cl_readonly: bool = false
 }
 
 /// A command waiting for data. It runs again when one of its keys gets some.
@@ -149,6 +170,8 @@ pub struct State {
     shards: std.SecureMap<Vec<u8>, Vec<u64>>
     patterns: u64 = 0
     monitors: u64 = 0
+    /// Clients in CLIENT TRACKING mode; guards the per-write invalidation scan.
+    tracking_clients: u64 = 0
     /// Clients with output written outside their own turn.
     flush: Vec<u64> = []
     slowlog: Vec<SlowEntry> = []
@@ -164,11 +187,52 @@ pub struct State {
     stat_rejected: u64 = 0
     /// Commands a second, over the last [[cron]] step.
     ops: u64 = 0
-    /// A save or rewrite to do once the running commands are answered.
+    /// A save or rewrite to start once the running commands are answered:
+    /// these only ask the event loop to run `later`, which forks the child.
     save_soon: bool = false
     rewrite_soon: bool = false
     save_ok: bool = true
     saves: u64 = 0
+    /// The one snapshot child (BGSAVE, BGREWRITEAOF or a replication full
+    /// sync), as Redis runs at most one: its pid (0 = none), kind
+    /// (1 save, 2 rewrite, 3 sync), start, the dirty count at fork, the
+    /// temp file it writes, and the read end of its COW report pipe.
+    child_pid: i64 = 0
+    child_kind: u64 = 0
+    child_started: i64 = 0
+    child_dirty: u64 = 0
+    child_tmp: str = ""
+    child_cow_r: i64 = -1
+    /// Forks asked for but not yet made (the reply is already sent), and
+    /// ones scheduled behind the running child. Orders keep first-asked
+    /// first when both are queued in one batch.
+    bgsave_want: bool = false
+    rewrite_want: bool = false
+    bgsave_scheduled: bool = false
+    rewrite_scheduled: bool = false
+    want_order: u64 = 0
+    bgsave_order: u64 = 0
+    rewrite_order: u64 = 0
+    last_bgsave_secs: i64 = -1
+    last_rewrite_secs: i64 = -1
+    cow_rdb: u64 = 0
+    cow_aof: u64 = 0
+    aof_rewrite_ok: bool = true
+    aof_rewrites: u64 = 0
+    aof_rewrite_failures: u64 = 0
+    /// Auto-rewrite backoff after a failed rewrite (manual requests ignore it).
+    rewrite_retry_at: i64 = 0
+    /// Mirrors of the log's sizes for `INFO`, which only sees the state.
+    aof_size: u64 = 0
+    aof_base: u64 = 0
+    total_forks: u64 = 0
+    latest_fork_usec: u64 = 0
+    /// A full sync waiting for its fork, and the client/offset it serves.
+    sync_want: bool = false
+    sync_old: bool = false
+    sync_client: i64 = -1
+    sync_client_id: u64 = 0
+    sync_offset: u64 = 0
     /// When a save was last tried, in seconds.
     tried_save: i64 = 0
     ops_mark: u64 = 0
@@ -210,6 +274,16 @@ pub struct State {
     second_offset: i64 = -1
     repl_offset: u64 = 0
     backlog: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Dead prefix of `backlog` already trimmed away (see feed_backlog):
+    /// trimming advances this instead of shifting the whole buffer per write.
+    backlog_head: u64 = 0
+    /// Cached repl-backlog-size (apply_config), read on every write.
+    backlog_cap: u64 = 1048576
+    /// True once a replica has connected (or we follow a primary): only then
+    /// is the backlog fed, as in Redis, where it is created by the first
+    /// replica. Before that, writes only advance the offset (counted
+    /// arithmetically), so a standalone primary pays no serialisation cost.
+    backlog_active: bool = false
     backlog_first: u64 = 0
     repl_db: i64 = -1
     repl_defer: bool = false
@@ -248,6 +322,75 @@ pub struct State {
     fo_prev_pause_write: bool = false
     /// Our next PSYNC carries the FAILOVER flag (we are the old primary).
     psync_failover: bool = false
+    /// Previous tls-* values from a CONFIG SET, stashed so the event
+    /// loop can revert the set if building the new TLS contexts fails
+    /// (it runs before the reply is flushed; see perform in disk.blood).
+    tls_old: Vec<(str, str)> = []
+    /// The tls-port the listener is actually on (0 = no TLS listener),
+    /// so a CONFIG SET that moves it can be told apart from a no-op.
+    tls_listen_port: u64 = 0
+    /// Sentinel mode (see sentinel.blood).
+    sentinel_mode: bool = false
+    sent_masters: Vec<SentMaster> = []
+    sent_nodes: Vec<SentNode> = []
+    sent_links: Vec<SentLink> = []
+    sent_scripts: Vec<SentScript> = []
+    sent_epoch: u64 = 0
+    sent_announce_ip: str = ""
+    sent_announce_port: u64 = 0
+    sent_deny_scripts: bool = true
+    sent_user: str = ""
+    sent_pass: str = ""
+    sent_resolve_hostnames: bool = false
+    sent_announce_hostnames: bool = false
+    sent_config_file: str = ""
+    sent_log: Vec<str> = []
+    sent_def_down: i64 = 30000
+    sent_def_failover: i64 = 180000
+    sent_def_parallel: u64 = 1
+    sent_def_auth_user: str = ""
+    sent_def_auth_pass: str = ""
+    sent_def_notif: str = ""
+    sent_def_reconfig: str = ""
+    /// Cluster mode (see cluster.blood). `cl_nodes[cl_me]` is this node;
+    /// forgotten/reset nodes stay as `gone` tombstones so indices (and
+    /// bus link references) never move.
+    cl_enabled: bool = false
+    cl_nodes: Vec<ClNode> = []
+    cl_links: Vec<ClLink> = []
+    cl_me: u64 = 0
+    cl_current_epoch: u64 = 0
+    cl_last_vote_epoch: u64 = 0
+    cl_state_ok: bool = false
+    cl_size: u64 = 0
+    /// Slot -> owner node index, -1 unassigned; rebuilt from node bitmaps.
+    cl_owner: Vec<i64> = []
+    cl_migrating: Vec<i64> = []
+    cl_importing: Vec<i64> = []
+    /// Slots whose owner stopped claiming them (Redis owner_not_claiming).
+    cl_not_claiming: Vec<u8> = []
+    cl_sent: Vec<u64> = []
+    cl_received: Vec<u64> = []
+    cl_save_want: bool = false
+    cl_config_dirty: bool = false
+    cl_blacklist: Vec<(str, i64)> = []
+    /// Election (replica failover) state.
+    cl_auth_time: i64 = 0
+    cl_auth_count: u64 = 0
+    cl_auth_sent: bool = false
+    cl_auth_epoch: u64 = 0
+    cl_auth_rank: u64 = 0
+    /// Manual failover: deadline, master offset to reach, may-start.
+    cl_mf_end: i64 = 0
+    cl_mf_offset: i64 = -1
+    cl_mf_can_start: bool = false
+    cl_mf_force: bool = false
+    /// Slot of the running script/function's declared keys (-1 none),
+    /// and whether it may touch other slots.
+    cl_script_slot: i64 = -1
+    cl_script_cross: bool = false
+    cl_started: i64 = 0
+    cl_minority_since: i64 = 0
 }
 
 @derive(Copy)
@@ -259,6 +402,8 @@ pub enum Ask {
     Configure
     /// `MIGRATE`: the job is in [[State.migrate]]; only the event loop may dial out.
     Migrate
+    /// `CLUSTER SAVECONFIG`: write nodes.conf before replying.
+    ClusterSave
 }
 
 pub fn State.new(key: std.crypto.SipKey, seed: u64) -> State {
