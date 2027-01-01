@@ -6,6 +6,15 @@ pointed out the better name. The binary is still built as `bredis`. It speaks th
 
 ## Run
 
+With Homebrew (macOS arm64, Linux x86_64/arm64):
+
+```bash
+brew install CodeSankarX/tap/bloody-redis
+bloody-redis --port 6400
+```
+
+Or build from source with the [Blood](https://blood-lang.org) compiler:
+
 ```bash
 blood build -o bredis
 ./bredis --port 6400
@@ -414,3 +423,7 @@ Still missing:
 - RDB files from Redis versions before 7.0 that hold ziplists are refused.
 
 Unsupported commands and settings answer with an error.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
