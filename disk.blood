@@ -530,6 +530,11 @@ priv fn rewrite_done(mut s: State, mut d: Disk, base_size: u64) needs { std.sys.
         let w = words_of(line)
         if w.len() >= 6 && w[0] == "file" && w[1] != base && w[1] != incr && !w[1].contains("/") {
             std.sys.Fs.remove("$dir/${w[1]}") ?? ()
+            // A rewrite that a crash cut short left a base no manifest lists, perhaps half-written.
+            let lost = log_name(s, parse_u64(bytes_of(w[3])) ?? 0, "base.rdb")
+            for e in std.sys.Fs.list(dir) ?? [] {
+                if e.name == lost || e.name.contains("$lost.tmp-") { std.sys.Fs.remove("$dir/${e.name}") ?? () }
+            }
         }
     }
 }

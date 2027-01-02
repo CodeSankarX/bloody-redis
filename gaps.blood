@@ -293,14 +293,13 @@ priv fn default_user() -> User {
     User { name: "default", on: true, nopass: true, allkeys: true, allchannels: true, allcommands: true }
 }
 
-/// Keeps the default user in step with requirepass (CONFIG SET / --requirepass).
-priv fn sync_default_user(mut s: State) {
-    if s.users.len() == 0 { s.users.push(default_user()) }
+/// Gives the default user the password in requirepass, or none when that is empty. Only for when
+/// requirepass itself is set: at other times ACL SETUSER may have given the user passwords.
+priv fn apply_requirepass(mut s: State) {
     let pass = setting(s, "requirepass")
-    if pass.len() > 0 {
-        s.users[0].nopass = false
-        s.users[0].passwords = [std.enc.hex_str(std.crypto.sha256(pass))]
-    }
+    s.users[0].nopass = pass.len() == 0
+    s.users[0].passwords = []
+    if pass.len() > 0 { s.users[0].passwords.push(std.enc.hex_str(std.crypto.sha256(pass))) }
 }
 
 priv fn user_index(s: State, name: str) -> Option<u64> {

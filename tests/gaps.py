@@ -110,6 +110,23 @@ try:
     check("ACL LOG records denial", len(b.cmd("ACL", "LOG")) >= 1)
     a.close()
 
+    # The password: who gets in as it is set, changed through the ACL and removed, as real Redis has it
+    def who(port, *auth):
+        c = Client(port)
+        got = str(c.cmd("AUTH", *auth) if auth else c.cmd("PING"))
+        c.close()
+        return got.split()[0]
+    def password(c, port):
+        out = []
+        for words in (["CONFIG", "SET", "requirepass", "one"], ["ACL", "SETUSER", "default", ">two"],
+                      ["CONFIG", "SET", "timeout", "0"], ["CONFIG", "SET", "requirepass", ""],
+                      ["ACL", "SETUSER", "default", ">three"], ["CONFIG", "SET", "timeout", "0"],
+                      ["ACL", "SETUSER", "default", "nopass"]):
+            out.append((words, str(c.cmd(*words)), who(port), [who(port, w) for w in ("one", "two", "three")]))
+        return out
+    ours, real = password(b, 16499), password(r, 16498)
+    check("requirepass and ACL passwords as in Redis", ours == real, [p for p in zip(ours, real) if p[0] != p[1]])
+
     # COMMAND DOCS / key specs
     docs = b.cmd("COMMAND", "DOCS", "get", "set")
     check("COMMAND DOCS", isinstance(docs, list) and b"summary" in str(docs).encode())

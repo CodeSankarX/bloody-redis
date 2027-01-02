@@ -278,6 +278,17 @@ try:
     c = Client(port)
     check("crash during rewrite keeps writes", c.cmd("GET", "crashkey") == b"survived")
     check("crash dataset intact", c.cmd("DBSIZE") == 3001)
+    # What the cut-short rewrite left, whole or in part, goes with the next one; other files stay.
+    logs = os.path.join(d, "appendonlydir")
+    seq = int(manifest.split(" seq ")[-1].split()[0])
+    lost = os.path.join(logs, f"appendonly.aof.{seq}.base.rdb")
+    for f in (lost, lost + ".tmp-1", lost + ".bak"):
+        open(f, "w").close()
+    c.cmd("BGREWRITEAOF")
+    wait_info(c, lambda i: i["aof_rewrite_in_progress"] == "0" and int(i["aof_rewrites"]) >= 1, timeout=60)
+    want = sorted(["appendonly.aof.manifest", f"appendonly.aof.{seq + 1}.base.rdb",
+                   f"appendonly.aof.{seq + 1}.incr.aof", os.path.basename(lost) + ".bak"])
+    check("rewrite after a crash clears its leftovers", sorted(os.listdir(logs)) == want, str(os.listdir(logs)))
     c.close(); stop(p, port)
 
     # ---- 5. failed BGSAVE + stop-writes-on-bgsave-error ----

@@ -140,7 +140,7 @@ priv fn apply_config(mut s: State) {
     s.samples = std.num.max(limit_of(s, "maxmemory-samples"), 1)
     s.backlog_cap = memory(setting(s, "repl-backlog-size")) ?? 1048576
     let _ = parse_ob_limits(setting(s, "client-output-buffer-limit"), mut s.ob_hard, mut s.ob_soft, mut s.ob_secs)
-    sync_default_user(mut s)
+    if s.users.len() == 0 { s.users.push(default_user()) }
     s.need_pass = !(s.users.len() > 0 && s.users[0].on && s.users[0].nopass)
 }
 
@@ -389,6 +389,7 @@ priv fn start_with(mut s: State, name: str, v: str) -> Result<(), str> {
     match move got {
         .Ok(x) => {
             s.config.insert(name.clone(), move x)
+            if name == "requirepass" { apply_requirepass(mut s) }
             .Ok(())
         },
         .Err(e) => .Err(move e),
@@ -449,6 +450,7 @@ priv fn cmd_config(mut s: State, a: Args, mut r: Reply) -> Result<(), Fail> {
             if n.0 == "cluster-slave-validity-factor" { s.config.insert("cluster-replica-validity-factor", n.1.clone()) }
             if n.0 == "cluster-replica-validity-factor" { s.config.insert("cluster-slave-validity-factor", n.1.clone()) }
             if n.0.starts_with("cluster-") { s.cl_config_dirty = true }
+            if n.0 == "requirepass" { apply_requirepass(mut s) }
         }
         apply_config(mut s)
         s.ask = .Configure

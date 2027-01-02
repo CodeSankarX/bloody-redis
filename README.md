@@ -13,12 +13,16 @@ brew install CodeSankarX/tap/bloody-redis
 bloody-redis --port 6400
 ```
 
-Or build from source with the [Blood](https://blood-lang.org) compiler:
+Or build from source with the [Blood](https://blood-lang.org) compiler and OpenSSL 3. On macOS, where
+the linker has to be told where Homebrew keeps OpenSSL (`brew install openssl@3`):
 
 ```bash
-blood build -o bredis
+LIBRARY_PATH="$(brew --prefix openssl@3)/lib" blood build -o bredis
 ./bredis --port 6400
 ```
+
+On Linux, with the OpenSSL headers package (`libssl-dev` on Ubuntu), `blood build -o bredis` is enough.
+`blood test` needs the same.
 
 It listens on 127.0.0.1 only. Settings are given as flags, as for `redis-server` (`--appendonly yes`,
 `--save ""`, `--requirepass ...`, `--dir ...`); there is no config file. By default it saves

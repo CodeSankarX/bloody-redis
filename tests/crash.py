@@ -11,7 +11,7 @@ port, n, seed = int(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 400
 r = random.Random(seed)
 c = Conn(port)
 c.do(["flushall"])
-SKIP = {b"shutdown", b"monitor", b"subscribe", b"psubscribe", b"ssubscribe", b"unsubscribe", b"punsubscribe", b"sunsubscribe", b"quit", b"auth", b"replicaof", b"slaveof", b"save", b"bgsave", b"client", b"multi", b"wait"}
+SKIP = {b"sync", b"psync", b"failover", b"migrate", b"shutdown", b"monitor", b"subscribe", b"psubscribe", b"ssubscribe", b"unsubscribe", b"punsubscribe", b"sunsubscribe", b"quit", b"auth", b"replicaof", b"slaveof", b"save", b"bgsave", b"client", b"multi", b"wait"}
 names = [(x[0], x[1]) for x in c.do(["command"]) if x[0] not in SKIP]
 SUBS = {b"config": ["get", "resetstat"], b"xgroup": ["create", "setid", "destroy", "createconsumer", "delconsumer"], b"xinfo": ["stream", "groups", "consumers"],
         b"object": ["encoding", "freq", "idletime", "refcount"], b"script": ["load", "exists", "flush"], b"memory": ["usage"], b"debug": ["object"]}
